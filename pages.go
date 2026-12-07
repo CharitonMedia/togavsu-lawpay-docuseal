@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/CharitonMedia/togavsu/pkg/modulekit"
 )
 
 //go:embed web/pages.html
@@ -81,6 +83,10 @@ func (s *Server) page(f pageFunc) http.HandlerFunc {
 			return
 		}
 		d["Context"] = v.Token
+		d["CSRF"] = r.Header.Get(modulekit.FrameSessionCSRFHeader)
+		if r.Method == http.MethodPost {
+			d["CSRF"] = r.FormValue("csrf")
+		}
 		s.render(w, http.StatusOK, name, d)
 	}
 }
@@ -528,7 +534,12 @@ func (s *Server) setupTab(ctx context.Context, v viewer, r *http.Request) (strin
 	if !v.Has("admin") {
 		return "", nil, errForbidden
 	}
-	d := data{"Title": "LawPay and DocuSeal setup", "SettingsLink": settingsLink, "LawPay": "not checked", "Trust": "not checked", "DocuSeal": "not checked"}
+	st, err := s.settings(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	d := data{"Title": "LawPay and DocuSeal setup", "SettingsLink": settingsLink, "LawPay": "not checked", "Trust": "not checked", "DocuSeal": "not checked",
+		"LawPayBase": st.LawPayBase, "DocuSealBase": st.DocuSealBase}
 	if r.Method == http.MethodPost {
 		res, err := s.TestConnection(ctx, v)
 		if err != nil {
@@ -536,10 +547,6 @@ func (s *Server) setupTab(ctx context.Context, v viewer, r *http.Request) (strin
 		}
 		d["LawPay"], d["Trust"], d["DocuSeal"] = res.LawPay, res.Trust, res.DocuSeal
 	} else {
-		st, err := s.settings(ctx)
-		if err != nil {
-			return "", nil, err
-		}
 		ready := map[bool]string{true: "set", false: "not set up"}
 		d["LawPay"], d["Trust"], d["DocuSeal"] = ready[st.LawPayReady()], ready[st.TrustConfigured()], ready[st.DocuSealReady()]
 	}

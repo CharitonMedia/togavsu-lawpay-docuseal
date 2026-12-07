@@ -13,7 +13,7 @@ form.inline{display:inline}label{display:block;margin:8px 0 2px}input,select,tex
 
 {{define "bottom"}}</body></html>{{end}}
 
-{{define "ctx"}}<input type="hidden" name="context" value="{{.Context}}">{{end}}
+{{define "ctx"}}<input type="hidden" name="context" value="{{.Context}}"><input type="hidden" name="csrf" value="{{.CSRF}}">{{end}}
 
 {{define "notsetup"}}{{template "top" .}}
 <p>{{.Message}} An admin can finish the setup on the <a href="{{.SettingsLink}}" target="_top">module settings page</a>.</p>
@@ -161,6 +161,10 @@ form.inline{display:inline}label{display:block;margin:8px 0 2px}input,select,tex
 
 {{define "setup"}}{{template "top" .}}
 <p>LawPay: {{.LawPay}}. Trust: {{.Trust}}. DocuSeal: {{.DocuSeal}}.</p>
+<h2>Service addresses</h2>
+<p>LawPay API: <code>{{.LawPayBase}}</code></p>
+<p>DocuSeal: <code>{{.DocuSealBase}}</code></p>
+<p>A firm admin changes these addresses in <a href="{{.SettingsLink}}" target="_top">Admin &gt; Modules &gt; LawPay and DocuSeal &gt; Settings</a>.</p>
 <h2>Webhook addresses</h2>
 <p>In LawPay, add the webhook <code>https://YOUR-TOGAVSU-ADDRESS/hooks/lawpay-docuseal/lawpay?token=</code> followed by the LawPay webhook URL token from the module settings.</p>
 <p>In DocuSeal, add the webhook <code>https://YOUR-TOGAVSU-ADDRESS/hooks/lawpay-docuseal/docuseal</code> and set the header X-Webhook-Token to the DocuSeal webhook token from the module settings.</p>
