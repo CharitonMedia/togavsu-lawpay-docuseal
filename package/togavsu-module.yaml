@@ -13,6 +13,19 @@ container:
   digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
   port: 8080
   events: /events
+network:
+  - host_setting: lawpay_api_base
+    port: 443
+    reason: Charge, refund and check LawPay payments.
+  - host_setting: docuseal_base_url
+    port: 443
+    reason: Send documents for signature and fetch signed documents from the firm's DocuSeal, cloud or self-hosted.
+  - host: docuseal.com
+    reason: Download signed documents from DocuSeal's US cloud.
+    required: false
+  - host: docuseal.eu
+    reason: Download signed documents from DocuSeal's EU cloud.
+    required: false
 permissions:
   - scope: matters:read
     reason: Read the matter, client party, responsible attorney, billing type and fee agreement.
