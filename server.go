@@ -217,7 +217,9 @@ func (s *Server) docuseal(st Settings) adapters.DocuSeal {
 	if s.c.DocuSeal != nil {
 		return s.c.DocuSeal
 	}
-	return adapters.NewDocuSealHTTP(st.DocuSealBase, st.DocuSealKey, s.c.HTTP)
+	d := adapters.NewDocuSealHTTP(st.DocuSealBase, st.DocuSealKey, s.c.HTTP)
+	d.Logf = s.c.Logf
+	return d
 }
 
 func (s *Server) trustReady(ctx context.Context) bool {
