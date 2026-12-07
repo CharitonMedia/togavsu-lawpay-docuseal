@@ -34,6 +34,14 @@ An admin opens **Administrative > Modules and marketplace > LawPay and DocuSeal*
 | DocuSeal webhook token (secret) | The `X-Webhook-Token` value set in DocuSeal. |
 | Firm signer name and email | Who countersigns for the firm. |
 
+Enter the DocuSeal address and LawPay API address in these module settings. DocuSeal
+can be the cloud service or the firm's own server, including one on the firm's LAN.
+The module reaches only the configured service hosts and DocuSeal's cloud file hosts,
+`docuseal.com` and `docuseal.eu`. The cloud file hosts are used only with a DocuSeal
+cloud API address (`api.docuseal.com` or `api.docuseal.eu`). Document downloads and
+their redirects require HTTPS and must stay on those allowed hosts. Calls use the
+core's HTTP proxy. The client's browser loads the LawPay hosted fields script.
+
 Tunables, all with defaults: smallest and largest charge (100 and 5,000,000 cents),
 invoice payment destination (trust), pay page minutes (30), card attempts per window (3)
 and window minutes (10), sweep minutes (60), retries before an exception (3), pending ACH
@@ -87,11 +95,15 @@ skip locally and fail in CI. Two suites use it:
   `pkg/modulekit/coretest`, which creates and drops its own databases. Each test names
   the core items it needs; while the pinned core (go.mod) doesn't build one, the test
   skips with `needs CORE-NN`. `internal/coreitems` lists those items for the skips only;
-  drop an entry when the pin moves to a core that builds it. The install itself runs on
-  the pinned core today, with the pending parts held back.
+  drop an entry when the pin moves to a core that builds it. The pinned core also has
+  the package-build limitation described below.
 
-LawPay and DocuSeal are in-memory fakes (`fake/`). No test opens a network connection to
-LawPay, DocuSeal or anything else, and every key is built at runtime.
+LawPay and DocuSeal are in-memory fakes (`fake/`). Adapter tests also use a local
+transport or proxy. No test contacts the real providers, and every key is built at runtime.
+Live DocuSeal cloud file redirects to other storage hosts are untested without an account.
+
+The pinned core's module kit predates `network:` declarations. Its package-build tests
+currently reject that field. The declaration stays in the manifest for the current core.
 
 ## Packaging and signing
 

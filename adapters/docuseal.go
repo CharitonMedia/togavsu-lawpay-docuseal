@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -109,10 +110,12 @@ func DocuSealNotFound(err error) bool {
 	return errors.As(err, &de) && de.HTTPStatus == http.StatusNotFound
 }
 
-// DocuSealHTTP is the live adapter: X-Auth-Token on every call, base docuseal_base_url.
+// DocuSealHTTP is the live adapter: X-Auth-Token only on the docuseal_base_url host.
 type DocuSealHTTP struct {
 	Base, APIKey string
 	HTTP         *http.Client
+	// Logf logs download refusals without document URLs or credentials.
+	Logf func(format string, args ...any)
 }
 
 // NewDocuSealHTTP builds the live adapter from settings.
@@ -124,6 +127,46 @@ func NewDocuSealHTTP(base, key string, c *http.Client) *DocuSealHTTP {
 }
 
 func (d *DocuSealHTTP) raw(ctx context.Context, method, target string, body any) ([]byte, error) {
+	return d.request(ctx, method, target, body, false)
+}
+
+func (d *DocuSealHTTP) download(ctx context.Context, target string) ([]byte, error) {
+	return d.request(ctx, http.MethodGet, target, nil, true)
+}
+
+func (d *DocuSealHTTP) refuseDownload(reason string) error {
+	err := errors.New("docuseal: document download refused: " + reason)
+	logf := d.Logf
+	if logf == nil {
+		logf = log.Printf
+	}
+	logf("%s", err)
+	return err
+}
+
+func (d *DocuSealHTTP) checkDownloadURL(target *url.URL) error {
+	if target.Scheme != "https" {
+		return d.refuseDownload("HTTPS is required")
+	}
+	if target.User != nil {
+		return d.refuseDownload("URL credentials are not allowed")
+	}
+	base, err := url.Parse(d.Base)
+	if err != nil || base.Hostname() == "" || target.Hostname() == "" {
+		return d.refuseDownload("invalid DocuSeal base or document host")
+	}
+	host, baseHost := strings.ToLower(target.Hostname()), strings.ToLower(base.Hostname())
+	if host == baseHost {
+		return nil
+	}
+	if (baseHost == "api.docuseal.com" || baseHost == "api.docuseal.eu") &&
+		(host == "docuseal.com" || host == "docuseal.eu") {
+		return nil
+	}
+	return d.refuseDownload("host is outside the configured DocuSeal and allowed cloud file hosts")
+}
+
+func (d *DocuSealHTTP) request(ctx context.Context, method, target string, body any, downloading bool) ([]byte, error) {
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -137,16 +180,48 @@ func (d *DocuSealHTTP) raw(ctx context.Context, method, target string, body any)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target, rd)
 	if err != nil {
+		if downloading {
+			return nil, d.refuseDownload("invalid document URL")
+		}
 		return nil, err
 	}
-	// The API key goes only to DocuSeal's own host, never to a document URL elsewhere.
-	if base, err := url.Parse(d.Base); err == nil && base.Host == req.URL.Host {
-		req.Header.Set("X-Auth-Token", d.APIKey)
+	if downloading {
+		if err := d.checkDownloadURL(req.URL); err != nil {
+			return nil, err
+		}
 	}
+	// Reapply the base-host rule on every hop: net/http can otherwise copy this
+	// custom header to other hosts, including a redirect from the API itself.
+	setAuth := func(r *http.Request) {
+		r.Header.Del("X-Auth-Token")
+		if base, err := url.Parse(d.Base); err == nil && strings.EqualFold(base.Host, r.URL.Host) {
+			r.Header.Set("X-Auth-Token", d.APIKey)
+		}
+	}
+	setAuth(req)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	resp, err := d.HTTP.Do(req)
+	// Copy the client so its transport (including HTTPS_PROXY), existing time
+	// limits and caller redirect policy are preserved without mutating it.
+	client := *d.HTTP
+	client.CheckRedirect = func(r *http.Request, via []*http.Request) error {
+		if downloading {
+			if err := d.checkDownloadURL(r.URL); err != nil {
+				return err
+			}
+		}
+		setAuth(r)
+		if d.HTTP.CheckRedirect != nil {
+			return d.HTTP.CheckRedirect(r, via)
+		}
+		// Preserve net/http's default cap of ten redirects.
+		if len(via) >= decimalBase {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -280,7 +355,7 @@ func (d *DocuSealHTTP) CurrentPDF(ctx context.Context, id string) ([]byte, error
 	if len(s.Documents) == 0 || s.Documents[0].URL == "" {
 		return nil, errors.New("docuseal: the submission has no document")
 	}
-	return d.raw(ctx, http.MethodGet, s.Documents[0].URL, nil)
+	return d.download(ctx, s.Documents[0].URL)
 }
 
 // CompletedPDF downloads the combined document, else the first document.
@@ -300,7 +375,7 @@ func (d *DocuSealHTTP) CompletedPDF(ctx context.Context, id string) ([]byte, err
 	if target == "" {
 		return nil, errors.New("docuseal: the submission has no completed document")
 	}
-	return d.raw(ctx, http.MethodGet, target, nil)
+	return d.download(ctx, target)
 }
 
 // Archive archives the submission.

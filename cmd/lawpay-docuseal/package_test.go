@@ -72,8 +72,8 @@ func TestPackageBuildsAndVerifies(t *testing.T) {
 		for _, e := range b.unused {
 			t.Errorf("pending.yaml: %s (%s) holds nothing back; drop the entry", e.Part(), e.Core)
 		}
-		if len(b.held) == 0 {
-			t.Error("nothing held back, but the pinned core refuses parts of the package; is pending.yaml read?")
+		if len(b.held) != 0 {
+			t.Errorf("the new core accepts every package part; held back: %v", b.held)
 		}
 		v, _, err := modulekit.VerifyFile(b.signed, []modulekit.TrustedKey{modulekit.Trust(pub)})
 		if err != nil {
@@ -105,15 +105,12 @@ func TestPackageBuildsAndVerifies(t *testing.T) {
 func TestPackagePendingListIsChecked(t *testing.T) {
 	key, _ := keyFile(t)
 	files := packageFiles(t)
-	src := string(files[modulekit.PendingFile])
-	entry := "  - field: notifications\n    core: CORE-03\n    reason: Declares the exception and proposed refund notification kinds.\n"
-	if !strings.Contains(src, entry) {
-		t.Fatal("pending.yaml has no notifications entry to drop")
-	}
-	files[modulekit.PendingFile] = []byte(strings.Replace(src, entry, "", 1))
+	// Notifications are supported now. Keep refusal coverage with a future field
+	// absent from the pending list rather than depending on an obsolete refusal.
+	files[lawpaydocuseal.ManifestFile] = append(files[lawpaydocuseal.ManifestFile], []byte("future_payment_feature: true\n")...)
 	_, err := buildSigned(key, writeDir(t, files))
-	if err == nil || !strings.Contains(err.Error(), "togavsu-module.yaml notifications: unknown_field") {
-		t.Fatalf("a pending list without notifications: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "togavsu-module.yaml future_payment_feature: unknown_field") {
+		t.Fatalf("an unsupported field without a pending entry: %v", err)
 	}
 
 	files = packageFiles(t)

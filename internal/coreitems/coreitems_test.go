@@ -9,9 +9,8 @@ import (
 	lawpaydocuseal "github.com/CharitonMedia/togavsu-lawpay-docuseal"
 )
 
-// Install is exactly the core items package/pending.yaml names, and every part the
-// pinned core holds back waits on an item listed as unbuilt, so no criterion runs on a
-// core that still holds back part of the module.
+// Install prerequisites must be pending or accepted by the core. Every held part
+// must still name an unbuilt item so a criterion cannot run on a partial install.
 func TestInstallIsThePendingList(t *testing.T) {
 	files, err := lawpaydocuseal.Files()
 	if err != nil {
@@ -37,9 +36,13 @@ func TestInstallIsThePendingList(t *testing.T) {
 			}
 		}
 	}
+	built := map[string]bool{}
+	for _, item := range modulekit.Accepts().CoreItems {
+		built[item] = true
+	}
 	for _, item := range Install {
-		if !pending[item] {
-			t.Errorf("Install has %s, but no pending.yaml entry waits on it", item)
+		if !pending[item] && !built[item] {
+			t.Errorf("Install needs %s, but it is neither pending nor accepted by the core", item)
 		}
 	}
 	for _, h := range ip.Held {

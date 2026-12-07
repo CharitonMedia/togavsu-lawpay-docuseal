@@ -19,9 +19,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -795,6 +797,39 @@ func TestCoreInstall(t *testing.T) {
 	if r := c.ModuleClient(modID).Do(http.MethodPost, "/api/v1/modules/"+modID+"/context-tokens/verify", nil, coretest.ContextHeader, tok); r.Code != http.StatusOK || !strings.Contains(r.Body, c.Staff.ID) {
 		t.Fatalf("context verify: %d %s", r.Code, r.Body)
 	}
+	hosts := map[string]string{"lawpay_api_base": "https://lawpay.synthetic.example", "docuseal_base_url": "https://docuseal.synthetic.example"}
+	c.Admin.Must(http.StatusOK, http.MethodPut, "/api/v1/modules/"+modID+"/settings", hosts)
+	// The shipped module has no settings-write permission, including with an admin viewer.
+	for key := range hosts {
+		r := c.ModuleClient(modID).Do(http.MethodPut, "/api/v1/modules/"+modID+"/own-settings", map[string]string{key: "https://forged.synthetic.example"}, coretest.ContextHeader, c.ContextFor(coretest.Admin, modID, ""))
+		if r.Code != http.StatusForbidden || r.JSON["code"] != "scope_denied" {
+			t.Fatalf("module changed %s: %d %s", key, r.Code, r.Body)
+		}
+	}
+	adminPage := c.Admin.Must(http.StatusOK, http.MethodGet, "/admin?tab=modules", nil)
+	for key := range hosts {
+		if !strings.Contains(adminPage.Body, `name="setting:`+key+`"`) {
+			t.Fatalf("missing core admin setting %s", key)
+		}
+	}
+	page := c.Tab(coretest.Admin, modID, "setup", "")
+	for key, value := range hosts {
+		if !strings.Contains(page.Body, "<code>"+value+"</code>") || strings.Contains(page.Body, `name="`+key+`"`) {
+			t.Fatalf("service address is not read-only: %s", page.Body)
+		}
+	}
+	if !strings.Contains(page.Body, "Admin &gt; Modules") {
+		t.Fatal("setup has no admin settings pointer")
+	}
+	match := regexp.MustCompile(`name="csrf" value="([^"]+)"`).FindStringSubmatch(page.Body)
+	if len(match) != 2 {
+		t.Fatal("setup frame has no CSRF token")
+	}
+	form := url.Values{"context": {c.ContextFor(coretest.Admin, modID, "")}, "csrf": {html.UnescapeString(match[1])}}
+	if r := c.Admin.Do(http.MethodPost, "/m/"+modID+"/tab/setup", form, "X-CSRF-Token", ""); r.Code != http.StatusOK {
+		t.Fatalf("frame form: %d %s", r.Code, r.Body)
+	}
+	c.Admin.Must(http.StatusForbidden, http.MethodPost, "/m/"+modID+"/tab/setup", url.Values{"context": form["context"]})
 	c.Uninstall(modID, true)
 	if c.SchemaExists(modID) || len(c.Backups.Made()) != 1 {
 		t.Fatalf("uninstall left the schema or took %d backups", len(c.Backups.Made()))
