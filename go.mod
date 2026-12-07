@@ -3,7 +3,7 @@ module github.com/CharitonMedia/togavsu-lawpay-docuseal
 go 1.22
 
 require (
-	github.com/CharitonMedia/togavsu v0.0.0-20261114205059-0e111cae4ec9
+	github.com/CharitonMedia/togavsu v1.0.1-0.20261207165053-04a58e17b1de
 	github.com/jackc/pgx/v5 v5.7.2
 )
 
