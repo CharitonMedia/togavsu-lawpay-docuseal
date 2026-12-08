@@ -48,21 +48,27 @@ func TestCoreModPay34(t *testing.T) {
 	}
 }
 
-// MOD-PAY-35: an empty billing type is filled from the fee type; a set one is kept.
+// MOD-PAY-35: an empty flat fee is filled from a flat agreement; a set one is kept. The
+// core gives every matter a billing type, so the module never sets one there; the
+// fake-core suite covers a matter with none.
 func TestCoreModPay35(t *testing.T) {
 	e := newCoreEnv(t)
-	blank, _ := e.c.Matter("Estate of Lindqvist", "", map[string]any{"billing_type": nil})
-	e.draft(blank, "flat", 150000)
+	blank, _ := e.c.Matter("Estate of Lindqvist", "", map[string]any{"billing_type": "flat"})
+	id := e.draft(blank, "flat", 150000)
 	if m := e.matterRecord(blank); m["billing_type"] != "flat" || m["flat_fee_cents"] != 150000.0 {
-		t.Fatalf("blank matter %+v", m)
+		t.Fatalf("flat matter with no fee %+v", m)
 	}
-	e.draft(blank, "flat", 90000)
+	// One active agreement per matter: the second save edits the draft.
+	if r := e.api(http.MethodPost, "/api/agreements", coretest.Staff, map[string]any{"id": id, "fee_type": "flat", "amount_cents": 90000,
+		"services_description": "Representation in a synthetic dispute."}); r.status != http.StatusOK {
+		t.Fatalf("edit draft: %d %s", r.status, r.body)
+	}
 	if m := e.matterRecord(blank); m["flat_fee_cents"] != 150000.0 {
 		t.Fatalf("flat fee overwritten %+v", m)
 	}
 	// c.Open is hourly.
 	e.draft(e.matter, "flat", 150000)
-	if m := e.matterRecord(e.matter); m["billing_type"] != "hourly" || m["flat_fee_cents"] != nil {
+	if m := e.matterRecord(e.matter); m["billing_type"] != "hourly" || m["flat_fee_cents"] != 0.0 {
 		t.Fatalf("hourly matter %+v", m)
 	}
 }
@@ -74,6 +80,8 @@ func TestCoreModPay36(t *testing.T) {
 	// No email, phone or address: six fields. The core refuses malformed values at
 	// entry; the fake-core suite covers the module's own format checks.
 	id := e.draft(bare, "flat", 150000)
+	noAccess, _ := e.otherMatter("Nakamura")
+	other := e.draft(noAccess, "flat", 150000)
 	writes := e.tr.writes()
 	r := e.api(http.MethodPost, "/api/agreements/"+id+"/send", coretest.Staff, nil)
 	fields, _ := r.json(t)["fields"].([]any)
@@ -82,8 +90,6 @@ func TestCoreModPay36(t *testing.T) {
 	}
 	// The open matter's client has full details; a client contact with no portal user
 	// has no access.
-	noAccess, _ := e.otherMatter("Nakamura")
-	other := e.draft(noAccess, "flat", 150000)
 	r = e.api(http.MethodPost, "/api/agreements/"+other+"/send", coretest.Staff, nil)
 	if r.status != http.StatusUnprocessableEntity || r.str(t, "message") != "Give the client portal access first; they sign in the portal." {
 		t.Fatalf("access: %d %s", r.status, r.body)
@@ -105,10 +111,10 @@ func TestCoreModPay37(t *testing.T) {
 		t.Fatalf("submissions %d", len(e.ds.Requests))
 	}
 	want := map[string]map[string]string{
-		adapters.RoleClient: {"clientName": "Client Harlow", "clientAddress": "12 Synthetic Lane", "clientCityStateZip": "Springfield, IL 62701",
-			"clientPhone": "(217) 555-0142", "clientEmail": "cleo@client.example"},
+		adapters.RoleClient: {"clientName": "Client Harlow", "clientAddress": "12 Synthetic Lane, Unit 4", "clientCityStateZip": "Springfield, IL 62701",
+			"clientPhone": "+12175550142", "clientEmail": "cleo@client.example"},
 		adapters.RoleFirm: {"representationDescription": "Representation in a synthetic dispute.", "caseNumber": "CV-2026-0001", "newCase": "Yes",
-			"feeType": "Flat Fee", "feeAmount": "$1,500.00"},
+			"feeType": "Flat Fee", "feeAmount": "$1500.00"},
 	}
 	for _, sub := range e.ds.Requests[0].Submitters {
 		got := map[string]string{}
@@ -152,9 +158,15 @@ func TestCoreModPay37(t *testing.T) {
 	if !sentEvent || !mailEvent {
 		t.Fatalf("timeline %+v", e.timeline(e.matter))
 	}
-	hourly, _ := e.otherMatter("Petrov")
-	h := e.draft(hourly, "hourly", 300000)
-	e.api(http.MethodPost, "/api/agreements/"+h+"/send", coretest.Staff, nil)
+	// One active agreement per matter, and only the open matter's client can sign in:
+	// void the first, then send an hourly one there.
+	if r := e.api(http.MethodPost, "/api/signings/"+id+"/void", coretest.Staff, map[string]any{"reason": "Terms changed"}); r.status != http.StatusOK {
+		t.Fatalf("void: %d %s", r.status, r.body)
+	}
+	h := e.draft(e.matter, "hourly", 300000)
+	if r := e.api(http.MethodPost, "/api/agreements/"+h+"/send", coretest.Staff, nil); r.status != http.StatusOK {
+		t.Fatalf("hourly send: %d %s", r.status, r.body)
+	}
 	if len(e.ds.Requests) != 2 {
 		t.Fatalf("second submission missing: %d", len(e.ds.Requests))
 	}
@@ -346,7 +358,8 @@ func TestCoreModPay44(t *testing.T) {
 	if len(signed) != 1 || signed[0]["shared_with_client"] != true || signed[0]["status"] != "executed" {
 		t.Fatalf("signed files %+v", signed)
 	}
-	zone, _ := e.c.Admin.Must(http.StatusOK, http.MethodGet, "/api/v1/me", nil).JSON["time_zone"].(string)
+	// The firm's time zone, not a user's.
+	zone, _ := e.c.Admin.Must(http.StatusOK, http.MethodGet, "/api/v1/firm-profile", nil).JSON["time_zone"].(string)
 	loc, err := time.LoadLocation(zone)
 	if err != nil {
 		loc = time.UTC

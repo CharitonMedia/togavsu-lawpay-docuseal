@@ -164,18 +164,7 @@ func (s *Server) handleEvent(ctx context.Context, ev Event) error {
 	case "payment.refund_authorized":
 		return s.storeGrant(ctx, "refund", ev.RefundAuthorization, ev)
 	case "file.background_authorized":
-		g, ok := parseGrant(ev.BackgroundFileAuthorization, ev.TaskAuthorizationFromHeader)
-		if !ok {
-			return nil
-		}
-		matter := g.MatterID
-		if matter == "" {
-			matter = ev.MatterID
-		}
-		s.mu.Lock()
-		s.fileGrants[matter] = g.Credential
-		s.mu.Unlock()
-		s.grants.notify("file:" + matter)
+		// The core checks the grant on each upload; the delivery carries no secret.
 		return nil
 	case "invoice.sent":
 		return s.invoiceSent(ctx, ev.RecordID)

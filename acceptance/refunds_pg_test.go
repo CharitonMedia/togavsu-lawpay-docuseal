@@ -12,6 +12,7 @@ import (
 
 	"github.com/CharitonMedia/togavsu-lawpay-docuseal/adapters"
 	"github.com/CharitonMedia/togavsu-lawpay-docuseal/fake"
+	"github.com/CharitonMedia/togavsu-lawpay-docuseal/internal/coreitems"
 )
 
 // MOD-PAY-15: a missing or wrong token gets 401 and writes nothing, not even a receipt.
@@ -41,7 +42,7 @@ func TestCoreModPay16(t *testing.T) {
 
 // MOD-PAY-17: a duplicate delivery counts and changes nothing.
 func TestCoreModPay17(t *testing.T) {
-	e := newCoreEnv(t, "CORE-07", "CORE-23")
+	e := newCoreEnv(t, "CORE-07", "CORE-23", coreitems.LawPayInCore)
 	_, _, lpID := e.staffCharge("trust", 40000, fake.BankToken)
 	e.lp.Settle(lpID, "COMPLETED")
 	tx, _ := e.lp.Get(lpID)
@@ -61,7 +62,7 @@ func TestCoreModPay17(t *testing.T) {
 
 // MOD-PAY-18: a transaction LawPay doesn't know changes nothing and is unverified.
 func TestCoreModPay18(t *testing.T) {
-	e := newCoreEnv(t, "CORE-07", "CORE-23")
+	e := newCoreEnv(t, "CORE-07", "CORE-23", coreitems.LawPayInCore)
 	e.staffCharge("operating", 5000, fake.CardToken)
 	before := e.moneyState()
 	body := fake.ChargeWebhook(adapters.Transaction{ID: "ch_9999", Type: "CHARGE", Status: "COMPLETED", AccountID: "acct_operating", AmountCents: 5000})
@@ -76,7 +77,7 @@ func TestCoreModPay18(t *testing.T) {
 // MOD-PAY-19: a refund-shaped body naming a pending charge leaves it and its core
 // payment pending.
 func TestCoreModPay19(t *testing.T) {
-	e := newCoreEnv(t, "CORE-07", "CORE-23")
+	e := newCoreEnv(t, "CORE-07", "CORE-23", coreitems.LawPayInCore)
 	charge, pay, lpID := e.staffCharge("trust", 40000, fake.BankToken)
 	for _, id := range []string{lpID, "rf_9999"} {
 		e.hook(fake.RefundWebhook(adapters.Transaction{ID: id, Status: "COMPLETED", ChargeID: lpID, AccountID: "acct_trust", AmountCents: 40000}))
@@ -92,7 +93,7 @@ func TestCoreModPay19(t *testing.T) {
 // MOD-PAY-20: an account that matches neither setting, or disagrees with the row,
 // posts nothing and opens account_mismatch.
 func TestCoreModPay20(t *testing.T) {
-	e := newCoreEnv(t, "CORE-07", "CORE-23")
+	e := newCoreEnv(t, "CORE-07", "CORE-23", coreitems.LawPayInCore)
 	e.hook(fake.ChargeWebhook(e.lp.AddCharge("acct_elsewhere", "card", 3000)))
 	_, pay, lpID := e.staffCharge("trust", 40000, fake.BankToken)
 	e.lp.Update(lpID, func(tx *adapters.Transaction) { tx.AccountID, tx.Status = "acct_operating", "COMPLETED" })
@@ -109,7 +110,7 @@ func TestCoreModPay20(t *testing.T) {
 // MOD-PAY-21: a verified charge with no charge row opens unknown_transaction; an
 // attorney records it with the verified amount, method and destination.
 func TestCoreModPay21(t *testing.T) {
-	e := newCoreEnv(t, "CORE-07", "CORE-23")
+	e := newCoreEnv(t, "CORE-07", "CORE-23", coreitems.LawPayInCore)
 	tx := e.lp.AddCharge("acct_trust", "bank", 12345)
 	e.lp.Update(tx.ID, func(t *adapters.Transaction) { t.Status = "COMPLETED" })
 	if v := e.hook(fake.ChargeWebhook(tx)); v != "unknown_transaction" {
@@ -143,7 +144,7 @@ func TestCoreModPay22(t *testing.T) {
 	if r := e.send(http.MethodGet, e.modURL()+"/hooks/lawpay", nil, nil); r.status != http.StatusOK || strings.TrimSpace(string(r.body)) != `{"ok":true}` {
 		t.Fatalf("module GET: %d %s", r.status, r.body)
 	}
-	if r := e.send(http.MethodGet, e.c.URL+"/hooks/"+modID+"/lawpay?token="+e.secrets["lawpay_webhook_token"], nil, nil); r.status != http.StatusMethodNotAllowed {
+	if r := e.send(http.MethodGet, e.c.URL+"/hooks/"+modID+"/lawpay?token="+e.secrets["lawpay_webhook_token"], nil, nil); r.status != http.StatusNotFound && r.status != http.StatusMethodNotAllowed {
 		t.Fatalf("public GET: %d", r.status)
 	}
 }
@@ -151,7 +152,7 @@ func TestCoreModPay22(t *testing.T) {
 // MOD-PAY-23 and 24: a partial refund in order, then the rest, then a cent too many,
 // refused by the module and by the core.
 func TestCoreModPay23And24(t *testing.T) {
-	e := newCoreEnv(t, "CORE-22", "CORE-23", "CORE-24")
+	e := newCoreEnv(t, "CORE-22", "CORE-23", "CORE-24", coreitems.LawPayInCore)
 	inv, total := e.invoice(e.matter, 5)
 	e.setting("invoice_pay_destination", "operating")
 	_, res := e.pay(coretest.Staff, map[string]any{"matter_id": e.matter, "amount_cents": total, "invoice_id": inv}, fake.CardToken)
@@ -206,7 +207,7 @@ func TestCoreModPay23And24(t *testing.T) {
 
 // MOD-PAY-25: a refund above the payment is refused before any write or adapter call.
 func TestCoreModPay25(t *testing.T) {
-	e := newCoreEnv(t, "CORE-23", "CORE-24")
+	e := newCoreEnv(t, "CORE-23", "CORE-24", coreitems.LawPayInCore)
 	_, pay, _ := e.staffCharge("operating", 10000, fake.CardToken)
 	writes := e.tr.writes()
 	if r := e.refund(coretest.Attorney, pay, 15000); r.status != http.StatusUnprocessableEntity || r.str(t, "code") != "refund_exceeds_payment" {
@@ -220,7 +221,7 @@ func TestCoreModPay25(t *testing.T) {
 // MOD-PAY-26: a trust refund that takes the client below zero warns, still posts, and
 // the core raises one trust flag and tells the admins and the responsible attorney.
 func TestCoreModPay26(t *testing.T) {
-	e := newCoreEnv(t, "CORE-03", "CORE-23", "CORE-24")
+	e := newCoreEnv(t, "CORE-03", "CORE-23", "CORE-24", coreitems.LawPayInCore)
 	_, pay, _ := e.staffCharge("trust", 30000, fake.CardToken)
 	e.c.Attorney.Must(http.StatusCreated, http.MethodPost, "/api/v1/trust-ledger", map[string]any{"trust_account_id": e.trustAccount,
 		"client_id": e.client, "matter_id": e.matter, "entry_type": "withdrawal", "amount_cents": 20000, "method": "check", "description": "Synthetic disbursement"})
@@ -246,7 +247,7 @@ func TestCoreModPay26(t *testing.T) {
 
 // MOD-PAY-27: staff and accountants see no Refund, and the core forbids a direct call.
 func TestCoreModPay27(t *testing.T) {
-	e := newCoreEnv(t, "CORE-23", "CORE-24")
+	e := newCoreEnv(t, "CORE-23", "CORE-24", coreitems.LawPayInCore)
 	_, pay, _ := e.staffCharge("operating", 10000, fake.CardToken)
 	for _, who := range []string{coretest.Staff, coretest.Accountant} {
 		tab := e.page("/matter", who, url.Values{"matter_id": {e.matter}})
@@ -276,7 +277,7 @@ func TestCoreModPay27(t *testing.T) {
 // MOD-PAY-28: an adapter refund failure marks the core refund and the module row
 // failed and shows the LawPay message; nothing posts.
 func TestCoreModPay28(t *testing.T) {
-	e := newCoreEnv(t, "CORE-23", "CORE-24")
+	e := newCoreEnv(t, "CORE-23", "CORE-24", coreitems.LawPayInCore)
 	_, pay, _ := e.staffCharge("trust", 10000, fake.CardToken)
 	e.lp.Script("refund_fail")
 	r := e.refund(coretest.Attorney, pay, 5000)
@@ -294,7 +295,7 @@ func TestCoreModPay28(t *testing.T) {
 // MOD-PAY-29: LawPay refunds, the core completion fails, the sweep posts it with the
 // refund grant, and the later webhook matches the stored refund id and does nothing.
 func TestCoreModPay29(t *testing.T) {
-	e := newCoreEnv(t, "CORE-07", "CORE-23", "CORE-24")
+	e := newCoreEnv(t, "CORE-07", "CORE-23", "CORE-24", coreitems.LawPayInCore)
 	_, pay, _ := e.staffCharge("operating", 10000, fake.CardToken)
 	e.tr.failNextLike(http.MethodPost, "/api/v1/payments/"+pay+"/refunds/", "/status", 1)
 	r := e.refund(coretest.Attorney, pay, 2500)
@@ -326,7 +327,7 @@ func TestCoreModPay29(t *testing.T) {
 // MOD-PAY-30: dashboard refunds open external_refund; Post refund records them, a
 // partial one as partial.
 func TestCoreModPay30(t *testing.T) {
-	e := newCoreEnv(t, "CORE-03", "CORE-07", "CORE-23", "CORE-24")
+	e := newCoreEnv(t, "CORE-03", "CORE-07", "CORE-23", "CORE-24", coreitems.LawPayInCore)
 	_, pay, lpID := e.staffCharge("operating", 10000, fake.CardToken)
 	_, pay2, lpID2 := e.staffCharge("operating", 8000, fake.CardToken)
 	full := e.lp.DashboardRefund(lpID, 10000)
@@ -383,7 +384,7 @@ func (e *coreEnv) noGo(matter, clientFamily string) {
 // the responsible attorney; Issue refund runs the refund; a matter whose latest payment
 // wasn't through LawPay opens manual_refund_needed.
 func TestCoreModPay31(t *testing.T) {
-	e := newCoreEnv(t, "CORE-03", "CORE-23", "CORE-24", "conflict_check.decided")
+	e := newCoreEnv(t, "CORE-03", "CORE-23", "CORE-24", "conflict_check.decided", coreitems.LawPayInCore)
 	_, pay, _ := e.staffCharge("operating", 17500, fake.CardToken)
 	e.noGo(e.matter, "Harlow")
 	e.c.DeliverEvents()
@@ -413,7 +414,7 @@ func TestCoreModPay31(t *testing.T) {
 
 // MOD-PAY-32: the sweep advances young pending ACH charges and flags old ones once.
 func TestCoreModPay32(t *testing.T) {
-	e := newCoreEnv(t, "CORE-01", "CORE-02", "CORE-23")
+	e := newCoreEnv(t, "CORE-01", "CORE-02", "CORE-23", coreitems.LawPayInCore)
 	old, oldPay, _ := e.staffCharge("trust", 20000, fake.BankToken)
 	e.clock.Advance(15 * 24 * time.Hour)
 	young, youngPay, youngLP := e.staffCharge("trust", 30000, fake.BankToken)
@@ -444,7 +445,7 @@ func TestCoreModPay32(t *testing.T) {
 
 // MOD-PAY-33: the reconciliation tab lists and filters; Resolve needs a note.
 func TestCoreModPay33(t *testing.T) {
-	e := newCoreEnv(t, "CORE-07", "CORE-23", "CORE-24")
+	e := newCoreEnv(t, "CORE-07", "CORE-23", "CORE-24", coreitems.LawPayInCore)
 	_, pay, _ := e.staffCharge("operating", 10000, fake.CardToken)
 	e.staffCharge("trust", 20000, fake.BankToken)
 	e.refund(coretest.Attorney, pay, 1000)

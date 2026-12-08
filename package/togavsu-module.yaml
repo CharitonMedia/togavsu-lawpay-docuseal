@@ -33,6 +33,8 @@ permissions:
     reason: Save fee agreement drafts and status, and fill an empty billing type from the fee type.
   - scope: contacts:read
     reason: Read the client's name, email, phone and address to prefill the DocuSeal form.
+  - scope: profile:read
+    reason: Know which contact a signed-in client is, so they see only their own agreements and payments.
   - scope: invoices:read
     reason: Show the invoice balance on a pay page and keep pay links current.
   - scope: payments:read

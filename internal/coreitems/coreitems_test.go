@@ -75,3 +75,20 @@ func TestSkipNeedsCore24ForTheInstall(t *testing.T) {
 		t.Fatalf("Skip(CORE-01) = %q", why)
 	}
 }
+
+// Unbuilt follows the pinned core: an item the core lists as built is never counted as
+// unbuilt, so moving the pin can't leave criteria skipping for items that have landed.
+func TestUnbuiltFollowsTheCore(t *testing.T) {
+	for _, item := range modulekit.Accepts().CoreItems {
+		if _, ok := Unbuilt[item]; ok {
+			t.Errorf("the core builds %s, but Unbuilt still counts it", item)
+		}
+	}
+	got := unbuilt([]string{"CORE-01"})
+	if _, ok := got["CORE-01"]; ok {
+		t.Errorf("an accepted item is unbuilt: %v", got)
+	}
+	if _, ok := got["CORE-24"]; !ok {
+		t.Errorf("an item the core doesn't list is built: %v", got)
+	}
+}

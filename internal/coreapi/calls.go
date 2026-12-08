@@ -17,8 +17,8 @@ type ViewerInfo struct {
 	Roles    []string `json:"roles"`
 	Module   string   `json:"module"`
 	MatterID *string  `json:"matter_id"`
-	// ContactID is a client viewer's linked contact. The verify answer must carry it for
-	// client tokens; no CORE item names it yet (see the README's core gaps).
+	// ContactID is a client viewer's linked contact. The core's verify answer doesn't
+	// carry it, so the module reads it with MyContact (getMeContact).
 	ContactID string `json:"contact_id"`
 }
 
@@ -52,6 +52,15 @@ func (c *Client) Verify(ctx context.Context, token string) (ViewerInfo, error) {
 	var v ViewerInfo
 	err := c.Do(ctx, http.MethodPost, Path("/api/v1/modules", c.Module, "context-tokens", "verify"), Viewer(token), nil, &v)
 	return v, err
+}
+
+// MyContact reads a client viewer's linked contact (getMeContact, profile:read).
+func (c *Client) MyContact(ctx context.Context, a Auth) (string, error) {
+	var out struct {
+		ContactID string `json:"contact_id"`
+	}
+	err := c.Do(ctx, http.MethodGet, "/api/v1/me/contact", a, nil, &out)
+	return out.ContactID, err
 }
 
 // SettingValue is one module setting as the module's own token reads it (secrets included).
@@ -247,6 +256,12 @@ type Details struct {
 	Address      ContactAddress
 }
 
+// current is true for a detail row with no end: the core writes "" there, and null is
+// read the same way.
+func current(effectiveTo *string) bool {
+	return effectiveTo == nil || *effectiveTo == ""
+}
+
 // ContactDetails reads a contact's current primary email, phone and address.
 func (c *Client) ContactDetails(ctx context.Context, a Auth, contact string) (Details, error) {
 	q := "?" + url.Values{"contact_id": {contact}}.Encode()
@@ -256,7 +271,7 @@ func (c *Client) ContactDetails(ctx context.Context, a Auth, contact string) (De
 		return d, err
 	}
 	for _, e := range emails.Data {
-		if e.EffectiveTo == nil && (e.Primary || d.Email == "") {
+		if current(e.EffectiveTo) && (e.Primary || d.Email == "") {
 			d.Email = e.Email
 		}
 	}
@@ -265,7 +280,7 @@ func (c *Client) ContactDetails(ctx context.Context, a Auth, contact string) (De
 		return d, err
 	}
 	for _, p := range phones.Data {
-		if p.EffectiveTo == nil && (p.Primary || d.Phone == "") {
+		if current(p.EffectiveTo) && (p.Primary || d.Phone == "") {
 			d.Phone = p.E164
 		}
 	}
@@ -275,7 +290,7 @@ func (c *Client) ContactDetails(ctx context.Context, a Auth, contact string) (De
 	}
 	found := false
 	for _, ad := range addrs.Data {
-		if ad.EffectiveTo == nil && (ad.Primary || !found) {
+		if current(ad.EffectiveTo) && (ad.Primary || !found) {
 			d.Address, found = ad, true
 		}
 	}
@@ -549,7 +564,8 @@ func (c *Client) Event(ctx context.Context, a Auth, action, recordType, recordID
 // Notify sends a notification to an audience on a matter (CORE-03). matter may be empty for
 // the admins audience.
 func (c *Client) Notify(ctx context.Context, a Auth, kind, title, link, audience, matter string) error {
-	body := map[string]any{"kind": kind, "title": title, "link": link, "audience": audience}
+	// The core takes the full kind: the module id, a dot and the manifest's kind (CORE-03).
+	body := map[string]any{"kind": c.Module + "." + kind, "title": title, "link": link, "audience": audience}
 	if matter != "" {
 		body["matter_id"] = matter
 	}

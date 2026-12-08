@@ -330,9 +330,9 @@ func (e *coreEnv) configure() {
 func (e *coreEnv) clientDetails(contact string) {
 	e.t.Helper()
 	e.c.Admin.Must(http.StatusCreated, http.MethodPost, "/api/v1/contact-phones", map[string]any{"contact_id": contact, "label": "mobile",
-		"phone": "(217) 555-0142", "primary": true})
+		"phone": "+12175550142", "primary": true})
 	e.c.Admin.Must(http.StatusCreated, http.MethodPost, "/api/v1/contact-addresses", map[string]any{"contact_id": contact, "label": "home",
-		"primary": true, "line1": "12 Synthetic Lane", "city": "Springfield", "region": "IL", "postal_code": "62701", "country": "US"})
+		"primary": true, "line1": "12 Synthetic Lane", "line2": "Unit 4", "city": "Springfield", "region": "IL", "postal_code": "62701", "country": "US"})
 }
 
 func (e *coreEnv) newTrustAccount(active bool) string {
@@ -554,6 +554,18 @@ func (e *coreEnv) replenish(matter, contact string, cents int64) string {
 	return jsonStr(e.t, r.JSON, "id")
 }
 
+// clientMatter opens a second matter for the client who holds the portal login. The core
+// keeps one fee agreement per matter that isn't void, so a test that needs a second live
+// agreement for that client needs a second matter.
+func (e *coreEnv) clientMatter(name string) string {
+	e.t.Helper()
+	m := jsonStr(e.t, e.c.Admin.Must(http.StatusCreated, http.MethodPost, "/api/v1/matters", map[string]any{"name": name,
+		"practice_area_id": e.c.PracticeArea, "billing_type": "hourly", "responsible_attorney_user_id": e.c.Attorney.ID}).JSON, "id")
+	e.c.Admin.Must(http.StatusCreated, http.MethodPost, "/api/v1/matter-parties", map[string]any{"matter_id": m,
+		"contact_id": e.c.ClientContact, "role": "client", "primary": true})
+	return m
+}
+
 // otherMatter opens a matter for another client contact with a full address, and
 // returns the matter and the contact.
 func (e *coreEnv) otherMatter(family string) (string, string) {
@@ -563,12 +575,12 @@ func (e *coreEnv) otherMatter(family string) (string, string) {
 	return m, contact
 }
 
-// viewRows reads a published view as who, through an agent token holding only that
-// view's scope.
+// viewRows reads a published view as who, through who's own session, the way the
+// portal and the staff pages read it. The core refuses a client-owned API token a
+// views scope ("scope exceeds the owner"), so a session is the client's only way in.
 func (e *coreEnv) viewRows(view, record, who string) []map[string]any {
 	e.t.Helper()
-	agent := e.c.AgentToken(who, "views:"+modID+"."+view+":read")
-	r := agent.Do(http.MethodGet, "/api/v1/modules/"+modID+"/views/"+view+"?record_id="+url.QueryEscape(record), nil)
+	r := e.c.As(who).Do(http.MethodGet, "/api/v1/modules/"+modID+"/views/"+view+"?record_id="+url.QueryEscape(record), nil)
 	if r.Code != http.StatusOK {
 		e.t.Fatalf("view %s: %d %s", view, r.Code, r.Body)
 	}

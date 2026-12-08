@@ -105,8 +105,10 @@ func TestPGModPay49(t *testing.T) {
 	if s := status(); s != "completed" {
 		t.Fatalf("completed %v", s)
 	}
-	// Voiding and voided read void.
-	a2 := e.draft(e.matter.ID, "flat", 90000)
+	// Voiding and voided read void. The executed agreement stays active on its matter, so
+	// the void runs on a second one.
+	second := e.core.AddMatter(e.clientContact.ID, e.attorney.ID)
+	a2 := e.draft(second.ID, "flat", 90000)
 	g2 := e.api(http.MethodPost, "/api/agreements/"+a2+"/send", e.staff, nil).json(t)
 	file2 := g2["sent_file_id"].(string)
 	var during any
@@ -142,7 +144,9 @@ func TestPGModPay51(t *testing.T) {
 	e := newEnv(t)
 	_, a := e.sent()
 	e.dsHook(e.ds.Sign(e.ds.Last().ID, adapters.RoleClient, e.clock.Now()))
-	b := e.draft(e.matter.ID, "hourly", 200000)
+	// The core keeps one active agreement per matter, so b is on a second matter.
+	second := e.core.AddMatter(e.clientContact.ID, e.attorney.ID)
+	b := e.draft(second.ID, "hourly", 200000)
 	e.api(http.MethodPost, "/api/agreements/"+b+"/send", e.staff, nil)
 	walled := e.core.AddMatter(e.clientContact.ID, e.attorney.ID)
 	c := e.draft(walled.ID, "flat", 50000)
@@ -216,7 +220,7 @@ func mustFloat(s string) float64 {
 // MOD-PAY-53: decline and expiry.
 func TestPGModPay53(t *testing.T) {
 	e := newEnv(t)
-	_, g := e.sent()
+	declined, g := e.sent()
 	if !e.ds.Requests[0].ExpireAt.IsZero() || e.oneRow("signature_requests", g["sent_file_id"].(string), e.client)["expires_at"] != nil {
 		t.Fatal("expiry set with signing_expire_days 0")
 	}
@@ -232,7 +236,12 @@ func TestPGModPay53(t *testing.T) {
 		t.Fatalf("notifications %+v", notes)
 	}
 	e.setting("signing_expire_days", "30")
+	// The next draft on the matter voids the declined agreement in the core, which keeps
+	// one active agreement per matter.
 	a2 := e.draft(e.matter.ID, "flat", 90000)
+	if fa := e.core.FeeAgreementRecord(declined); fa.Status != "void" || fa.VoidReason != "The client declined to sign." {
+		t.Fatalf("declined agreement %+v", fa)
+	}
 	g2 := e.api(http.MethodPost, "/api/agreements/"+a2+"/send", e.staff, nil).json(t)
 	want := e.clock.Now().AddDate(0, 0, 30)
 	if got := e.ds.Requests[1].ExpireAt; !got.Equal(want) {
