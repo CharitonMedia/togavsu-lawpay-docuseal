@@ -1,6 +1,5 @@
-# LawPay and DocuSeal: card and ACH payments into operating and trust, refunds,
-# reconciliation, and DocuSeal e-signature for fee agreements. Fields tagged CORE-nn are
-# the module API update's manifest fields (docs/modules/CORE-CHANGES.md in core).
+# LawPay and DocuSeal for Togavsu: LawPay card and ACH payments into operating and trust
+# with refunds and reconciliation, and DocuSeal signing for fee agreements.
 id: lawpay-docuseal
 name: LawPay and DocuSeal
 version: "1.0.0"
@@ -16,7 +15,7 @@ container:
 network:
   - host_setting: lawpay_api_base
     port: 443
-    reason: Charge, refund and check LawPay payments.
+    reason: Make LawPay charges and refunds, and read transactions back for webhooks and reconciliation.
   - host_setting: docuseal_base_url
     port: 443
     reason: Send documents for signature and fetch signed documents from the firm's DocuSeal, cloud or self-hosted.
@@ -28,11 +27,11 @@ network:
     required: false
 permissions:
   - scope: matters:read
-    reason: Read the matter, client party, responsible attorney, billing type and fee agreement.
+    reason: Read the matter, client party, responsible attorney, billing type, and fee agreement.
   - scope: matters:write
     reason: Save fee agreement drafts and status, and fill an empty billing type from the fee type.
   - scope: contacts:read
-    reason: Read the client's name, email, phone and address to prefill the DocuSeal form.
+    reason: Read the client's name, email, phone, and address to prefill the DocuSeal form.
   - scope: invoices:read
     reason: Show the invoice balance on a pay page and keep pay links current.
   - scope: payments:read
@@ -50,31 +49,26 @@ permissions:
   - scope: files:write
     reason: Store the signed fee agreement PDF as a file record on the matter.
   - scope: events:read
-    reason: Receive invoice, payment, fee agreement, conflict and replenishment events and grants.
+    reason: Receive invoice, payment, fee agreement, conflict, and replenishment events and grants.
   - scope: events:write
     reason: Add fee agreement milestones to the case timeline.
   - scope: notifications:write
-    reason: Tell attorneys and admins about payment and signing exceptions.
+    reason: Tell admins and a matter's responsible attorney about payment and signing exceptions and proposed refunds.
   - scope: conflicts:read
     reason: Propose the consult fee refund when a conflict check ends in no go.
   - scope: mail:send
     reason: Email the client the signing link and void notices through system mail.
-  # CORE-02
   - scope: books:read
-    reason: Read invoice balances, payments and trust balances for the sweep and for events, when no one is signed in.
-  # CORE-14
+    reason: Read invoice balances, payments, and trust balances for the sweep and for events, when no one is signed in.
   - scope: client_access:read
     reason: Check that the client can sign in to the portal before sending a fee agreement.
-# CORE-23
 payment_processor:
   destinations: [operating, trust]
-# CORE-07
 inbound_webhooks:
   - id: lawpay
     path: /hooks/lawpay
   - id: docuseal
     path: /hooks/docuseal
-# CORE-03
 notifications:
   - kind: exception
     label: LawPay and signing exceptions
@@ -121,7 +115,7 @@ tabs:
     title: Payments and signing
     placement: matter
     path: /matter
-  # CORE-10: client tabs, kept out of the portal nav
+  # Client tabs, kept out of the portal nav
   - id: pay
     title: Pay
     placement: client
@@ -155,7 +149,6 @@ sidebar:
   - id: lawpay
     title: LawPay
     path: /tab/reconciliation
-    # CORE-08
     section: money
     icon: payment
     order: 400
@@ -167,21 +160,26 @@ help:
       keywords: [lawpay, docuseal, card, ach, settings, webhook]
       covers: [lawpay-docuseal.awaiting-signature, lawpay-docuseal.exceptions, /modules/lawpay-docuseal/tabs/setup]
       body: |
-        LawPay and DocuSeal takes card and ACH payments, issues refunds and sends fee
-        agreements for signature. Every payment and refund is a core record, so the
-        trust ledger, invoices and reports always agree with LawPay.
+        LawPay and DocuSeal takes card and ACH payments and sends fee agreements for
+        signature. Every payment and refund it makes is an ordinary Togavsu record, and
+        the reconciliation tab flags any LawPay transaction that doesn't match.
 
         **Setting it up** (Administrative > Modules and marketplace > LawPay and DocuSeal):
 
         1. Enter the LawPay secret key, public key, operating and trust account ids, and
-           pick the Togavsu trust account that LawPay trust deposits land in.
-        2. Enter the DocuSeal address, API key, webhook token, fee agreement template id
+           pick the Togavsu trust account that LawPay trust deposits land in. Set
+           **Togavsu Trust Account** under **Administrative > Payments** to the same
+           account; client deposits are refused when the two differ.
+        2. Enter the DocuSeal address, API key, webhook token, fee agreement template id,
            and the firm signer's name and email.
         3. Open **Money > LawPay**, then the **LawPay and DocuSeal setup** tab. Copy the two
            webhook addresses into LawPay and DocuSeal, and press **Test connection** for
            each service.
+        4. Under **Administrative > Payments**, set **Payment Processor** to LawPay and
+           DocuSeal. Until then, Togavsu refuses client payments through this module;
+           staff **Take payment** works either way.
 
-        Until every required setting is filled, pay pages, Take payment, Refund and Send
+        Until every required setting is filled, pay pages, Take payment, Refund, and Send
         say the service isn't set up and link back to the settings.
 
         **Widgets:** *Fee agreements awaiting signature* counts sent and client-signed
@@ -192,28 +190,27 @@ help:
       keywords: [charge, trust deposit, refund, partial]
       covers: [/modules/lawpay-docuseal/matter-items/take-payment, /modules/lawpay-docuseal/matter-items/refund]
       body: |
-        **Take payment** (matter screen > Actions > Take payment): pick operating or trust,
-        card or bank transfer (ACH), enter the amount and, for operating, an optional
-        invoice. The client's card or bank details go into LawPay's own fields; Togavsu
+        **Take payment** (matter screen > Actions > Take payment): pick operating or trust
+        and card or bank transfer (ACH), then enter the amount and, for operating, an
+        optional invoice. The client's card or bank details go into LawPay's own fields; Togavsu
         never sees them. A card payment is recorded at once. An ACH payment is recorded as
         pending and completes when LawPay settles it.
 
         **Refund** (matter screen > Actions > Refund, attorneys and admins only): pick a
         LawPay payment and enter all or part of it. A refund can't be more than what is
-        left on the payment. A trust refund that takes the client below zero shows the
-        resulting balance, still posts, and raises a trust flag. A check refund stays a
-        core trust refund.
+        left on the payment. A trust refund that takes the client below zero still posts,
+        with a trust flag; the result page shows the client's trust balance after it. A
+        check refund stays a core trust refund.
     - id: fee-agreement
       title: Sending a fee agreement
       keywords: [fee agreement, docuseal, sign, void, resend]
       covers: [/modules/lawpay-docuseal/matter-items/fee-agreement, /modules/lawpay-docuseal/tabs/agreements]
       body: |
-        **Fee agreement** (matter screen > Fee agreement panel): choose the fee type, enter
-        the amount and the services description (up to 4,000 characters), the case number
-        and whether it's a new case, then **Save draft**. A closed matter's panel is read
-        only.
+        **Fee agreement** (matter screen > Fee agreement panel): fill in the fee type, amount,
+        case number, new-case box, and a services description of up to 4,000 characters,
+        then press **Save draft**. A closed matter's panel is read only.
 
-        **Send fee agreement** needs the client's email, phone and full mailing address and
+        **Send fee agreement** needs the client's email, phone, full mailing address, and
         active portal access. The unsigned agreement is filed on the matter and shared with
         the client, and the client gets an email with a link to sign in the portal. The
         client signs first; the firm then countersigns in DocuSeal, and the signed PDF is
@@ -229,10 +226,11 @@ help:
       covers: [/modules/lawpay-docuseal/tabs/reconciliation]
       body: |
         **Money > LawPay** opens the reconciliation tab. It lists LawPay transactions with
-        the matter, amount, destination, state and a link to the core payment. Filter by
+        the matter, amount, destination, state, and a link to the core payment. Filter by
         state and kind.
 
-        **Exceptions** are what needs a person: a charge recorded late, a refund made in
+        **Exceptions** are what needs a person: a card charged at LawPay that Togavsu
+        couldn't record after its retries, a refund made in
         the LawPay dashboard (**Post refund**), an unknown transaction (pick the matter and
         contact, then **Record**), an account or amount mismatch, a signed PDF that
         couldn't be filed, or a signing error. Every open exception has **Resolve**, which

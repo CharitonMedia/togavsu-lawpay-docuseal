@@ -1,84 +1,123 @@
 # LawPay and DocuSeal for Togavsu
 
-A Togavsu module by Chariton Media. Free, licensed the same as Togavsu (see LICENSE).
+When a client presses **Pay** on an invoice in the Togavsu portal, LawPay charges their card or bank account and, by default, the money goes to the firm's LawPay trust account and becomes a Togavsu trust deposit. The invoice balance doesn't move until staff apply that trust money to it. Fee agreements go to the client through DocuSeal, and the signed PDF lands on the matter marked executed.
 
-It does two things:
+Staff take card or ACH payments into operating or trust from the matter screen. Refunds, full or partial, are for attorneys and admins. A reconciliation tab lists every LawPay transaction beside the Togavsu payment it became and pulls out anything that doesn't match.
 
-- **LawPay payments.** Clients pay invoices and make trust deposits from the client
-  portal, and staff take card or ACH payments on a matter. Each LawPay charge becomes a
-  core payment into the operating or trust account; refunds, full or partial, become
-  core payment refunds. A reconciliation tab lists every LawPay transaction and every
-  exception that needs a person.
-- **DocuSeal fee agreements.** Staff draft a fee agreement on the matter and send it for
-  signature. The client signs in the portal, the firm countersigns, and the executed PDF
-  is filed on the matter and shared with the client.
+Card and bank details go into LawPay's own fields in the browser, out of Togavsu's sight.
 
-Money never moves outside the core. The module runs in its own container, talks to the
-core only through the core API, and keeps its own records in its own schema, tied to core
-records by `ON DELETE RESTRICT` foreign keys. The full design is in [docs/SPEC.md](docs/SPEC.md).
+## Togavsu already has LawPay built in
 
-## Setup
+Togavsu takes LawPay card payments on its own. To hand payments to this module, set **Payment Processor** to **LawPay and DocuSeal** under **Administrative > Payments**. The switch applies to new payments. Before it, Togavsu refuses every client payment this module starts; staff **Take payment** works either way.
 
-An admin opens **Administrative > Modules and marketplace > LawPay and DocuSeal** and enters:
+The portal's **Pay**, **Make a deposit**, and **Sign** buttons also need the [Client Portal module](https://github.com/CharitonMedia/togavsu-client-portal).
 
-| Setting | What it is |
+Removing this module later starts in the same place. Set **Payment Processor** back to **LawPay (built in)**, then type `lawpay-docuseal` under **Remove** on the module's card. To erase the module's own records, pick **Delete data** at that step; Togavsu backs them up first. Otherwise they wait, locked, for a reinstall. The payments, refunds, and signed agreements it recorded are Togavsu's own records and files; neither choice deletes them.
+
+### Keep client invoice payments on trust
+
+The setting **Where a client's invoice payment lands** also offers `operating`, which sends the invoice along with the client's payment. Togavsu refuses any client payment that names an invoice, and the payment fails before LawPay charges anything. Leave the setting at `trust`.
+
+## What you need first
+
+Gather the keys and IDs in the required settings table from LawPay and DocuSeal (cloud or the firm's own server). You also need an active Togavsu trust account and working system mail, which carries signing invitations and void notices to clients.
+
+### The DocuSeal template
+
+Build the template in DocuSeal with two roles, `Client` and `Firm`. Togavsu fills these fields by name:
+
+| Role | Fields |
 | --- | --- |
-| LawPay secret key (secret) | The firm's LawPay API secret key. |
-| LawPay public key | For the hosted card and bank fields. |
-| LawPay operating account id, trust account id | The two LawPay deposit accounts. |
-| Togavsu trust account id | The core trust account LawPay trust deposits post to. It must be active. |
-| LawPay API address | Default `https://api.8am.com/v1`. |
-| LawPay hosted fields script address | Default `https://cdn.affinipay.com/hostedfields/1.5.3/fieldGen_1.5.3.js`. |
-| LawPay webhook URL token (secret) | Any long random value; it goes in the LawPay webhook URL. |
-| DocuSeal address, API key (secret), template id | The firm's DocuSeal and its fee agreement template. |
-| DocuSeal webhook token (secret) | The `X-Webhook-Token` value set in DocuSeal. |
-| Firm signer name and email | Who countersigns for the firm. |
+| `Client` (read-only, filled from the client's contact) | `clientName`, `clientAddress`, `clientCityStateZip`, `clientPhone`, `clientEmail` |
+| `Firm` | `representationDescription`, `caseNumber`, `newCase`, `feeType`, `feeAmount` |
 
-Enter the DocuSeal address and LawPay API address in these module settings. DocuSeal
-can be the cloud service or the firm's own server, including one on the firm's LAN.
-The module reaches only the configured service hosts and DocuSeal's cloud file hosts,
-`docuseal.com` and `docuseal.eu`. The cloud file hosts are used only with a DocuSeal
-cloud API address (`api.docuseal.com` or `api.docuseal.eu`). Document downloads and
-their redirects require HTTPS and must stay on those allowed hosts. Calls use the
-core's HTTP proxy. The client's browser loads the LawPay hosted fields script.
+The client signs first, in the portal, and DocuSeal sends the client no email. DocuSeal then emails the firm signer named in settings to countersign.
 
-Tunables, all with defaults: smallest and largest charge (100 and 5,000,000 cents),
-invoice payment destination (trust), pay page minutes (30), card attempts per window (3)
-and window minutes (10), sweep minutes (60), retries before an exception (3), pending ACH
-check days (14), and days before an unsigned agreement expires (0, never).
+## Install and set up
 
-Secrets are never stored in the module's tables, written to its logs or returned in a
-response. The module reads them from the core on each request. **Money > LawPay**, on the
-**LawPay and DocuSeal setup** tab, checks the connection: a LawPay read with the secret key, the trust account, and
-the DocuSeal template.
+1. As an admin, install **LawPay and DocuSeal** from the marketplace under **Administrative > Modules and marketplace**. **Install from a file** takes `lawpay-docuseal.signed.json` from the release page instead.
+2. Approve the permissions and the outside addresses. The install stops if a required permission is declined.
+3. Fill in the settings on the module's card (tables below).
+4. Under **Administrative > Payments**, set **Togavsu Trust Account** to the same trust account you named in the module's settings. A client deposit is refused when the two differ.
+5. Open **Money > LawPay**, then the **LawPay and DocuSeal setup** tab. Copy the two webhook addresses it shows into LawPay and DocuSeal, and press **Test connection** for each service.
+6. Back under **Administrative > Payments**, set **Payment Processor** to **LawPay and DocuSeal**.
 
-### Webhooks
+Until every required setting is filled, pay pages, **Take payment**, **Refund**, and **Send** say the service isn't set up and link back to settings.
 
-Register these with each service (the setup tab shows them with the firm's address):
+### Required settings
+
+| Setting | What goes in it |
+| --- | --- |
+| LawPay secret key | The firm's LawPay API secret key. Kept encrypted |
+| LawPay public key for hosted fields | From LawPay |
+| LawPay operating account id, LawPay trust account id | The two LawPay deposit accounts |
+| Togavsu trust account id for LawPay trust deposits | The same active trust account as step 4 |
+| LawPay webhook URL token | A long random value you make up for the LawPay webhook address. Kept encrypted |
+| DocuSeal address | Your DocuSeal API address, cloud or self-hosted, even on the firm's network |
+| DocuSeal API key | Kept encrypted |
+| DocuSeal X-Webhook-Token value | The token you set on the DocuSeal webhook. Kept encrypted |
+| DocuSeal fee agreement template id | The template above |
+| Firm signer name, firm signer email | Who countersigns for the firm |
+
+### Webhook addresses
+
+The setup tab shows both with your address filled in:
 
 - LawPay: `https://<your Togavsu address>/hooks/lawpay-docuseal/lawpay?token=<LawPay webhook URL token>`
-- DocuSeal: `https://<your Togavsu address>/hooks/lawpay-docuseal/docuseal`, with the
-  header `X-Webhook-Token: <DocuSeal webhook token>`
+- DocuSeal: `https://<your Togavsu address>/hooks/lawpay-docuseal/docuseal`, sending the header `X-Webhook-Token: <DocuSeal webhook token>`
 
-The core forwards POSTs only. The module checks the token in constant time, stores each
-delivery once, and confirms every LawPay webhook with a live LawPay read before it changes
-anything. Core events to `/events` are checked by HMAC-SHA256 with a five-minute skew
-limit, and each event id is handled once.
+A request with a missing or wrong token changes nothing. Before a LawPay webhook changes anything, the module reads the transaction back from LawPay to confirm it. Report a webhook that changes a payment without passing both checks by the private route Togavsu's [SECURITY.md](https://github.com/CharitonMedia/togavsu/blob/main/SECURITY.md) gives. Card numbers, API keys, and webhook tokens stay out of every public [issue](https://github.com/CharitonMedia/togavsu-lawpay-docuseal/issues).
 
-## Where things are
+### Adjustable settings
 
-- Client portal: **Pay** (invoice or trust deposit) and **Sign** (fee agreement).
-- Matter screen: **Payments and signing** (client deposits on or off, proposed refunds),
-  **Actions > Take payment** and **Actions > Refund**, and the **Fee agreement** panel
-  (draft, Send for signature, Resend signing link, Void).
-- **Money > LawPay**: the **LawPay reconciliation**, **Fee agreements** and **LawPay and DocuSeal setup** tabs.
-- Dashboard widgets: agreements awaiting signature, and open exceptions.
-- Help pages are in the manifest under `help:`.
+| Setting | Default |
+| --- | --- |
+| Smallest charge in cents | 100 ($1.00) |
+| Largest charge in cents | 5,000,000 ($50,000.00) |
+| Where a client's invoice payment lands | trust |
+| Minutes a pay page stays valid | 30 |
+| Card attempts allowed per client per window | 3 |
+| Attempt window in minutes | 10 |
+| Minutes between reconciliation sweeps | 60 |
+| Automatic retries before an exception | 3 |
+| Days to keep checking a pending ACH charge | 14 |
+| Days before an unsigned fee agreement expires (0 never) | 0 |
+| LawPay API address | `https://api.8am.com/v1` |
+| LawPay hosted fields script address | `https://cdn.affinipay.com/hostedfields/1.5.3/fieldGen_1.5.3.js` |
 
-Agents use the module's own API under `/m/lawpay-docuseal/api/`, described by
-`/m/lawpay-docuseal/api/openapi.json` (source: `web/openapi.json`).
+The module reaches the LawPay API address and the DocuSeal address from settings, both on port 443. With DocuSeal's cloud (`api.docuseal.com` or `api.docuseal.eu`), it also downloads signed PDFs from `docuseal.com` or `docuseal.eu`; a firm running its own DocuSeal can decline those two addresses. The client's browser loads the LawPay hosted fields script directly.
 
-## Build and test
+## Using it
+
+**Take payment** (matter screen, **Actions**): pick operating or trust and card or ACH, then enter the amount. An operating payment can name an invoice. A card payment is recorded at once; an ACH payment stays pending until LawPay settles it.
+
+**Refund** (matter screen, **Actions**; attorneys and admins only): pick a LawPay payment and refund all or part of what's left on it. A trust refund that takes the client below zero still posts, with a trust flag; the result page shows the client's trust balance after it.
+
+**Fee agreement** (matter screen panel): fill in the fee type, amount, case number, new-case box, and a services description of up to 4,000 characters, then **Save draft**. **Send** needs the client's email, phone, full mailing address, and active portal access. It emails the client a link to sign in the portal. If that email fails, use **Resend signing link**. **Void** stops a sent agreement and tells the client.
+
+A conflict check that ends in no-go makes the module propose refunding the consultation fee, for an attorney or admin to act on.
+
+**Reconciliation** (**Money > LawPay**) lists every LawPay transaction with its matter, amount, destination, state, and Togavsu payment. Exceptions are what needs a person:
+
+- a card charged at LawPay that Togavsu couldn't record after its automatic retries
+- a refund made in the LawPay dashboard (**Post refund**)
+- an unknown transaction (pick the matter and contact, then **Record**)
+- an account or amount mismatch
+- a signed PDF that couldn't be filed, or a signing error
+
+**Resolve** closes an exception with a note. Admins get a notice for each new exception, and so does the matter's responsible attorney when the exception is on a matter. A signing error notifies only the responsible attorney, and a proposed consult refund does the same. [docs/SPEC.md](docs/SPEC.md), the full specification, describes each exception kind.
+
+## Limits
+
+- Saved cards, recurring charges, surcharges, and payment plans aren't supported.
+- Chargeback disputes stay in LawPay. A verified chargeback lands as an exception for an attorney to post.
+- For a check refund or check printing, use Togavsu's own trust refund.
+- DocuSeal is used for fee agreements only, and you build the template yourself.
+- The intake module takes intake-form consult fees. Posting to QuickBooks is the [QuickBooks Sync module's](https://github.com/CharitonMedia/togavsu-quickbooks) job.
+
+## Code and tests
+
+The OpenAPI document at `/m/lawpay-docuseal/api/openapi.json` covers the JSON calls under `/m/lawpay-docuseal/api/` that the screens use.
 
 ```
 go vet ./...
@@ -86,63 +125,6 @@ TOGAVSU_TEST_DATABASE_URL=postgres://postgres:pass@127.0.0.1:5432/togavsu_lawpay
 docker build -t togavsu-lawpay-docuseal .
 ```
 
-`TOGAVSU_TEST_DATABASE_URL` is a Postgres superuser URL. Without it the Postgres tests
-skip locally and fail in CI. Two suites use it:
+The tests charge and sign against stand-ins for LawPay and DocuSeal in `fake/`. Live DocuSeal cloud redirects to other storage hosts are untested. The `acceptance/` suites start a real core with coretest. What `TOGAVSU_TEST_DATABASE_URL` needs is in the [module kit's testing section](https://github.com/CharitonMedia/togavsu/blob/main/docs/modules/MODULE-KIT.md#testing-with-coretest).
 
-- `*_pg_test.go` at the root, one test per MOD-PAY criterion, against an in-process fake
-  core (`internal/fakecore`) in the URL's database.
-- `acceptance/`, the same criteria against the real core through the module kit's
-  `pkg/modulekit/coretest`, which creates and drops its own databases. Each test names
-  the core items it needs; while the pinned core (go.mod) doesn't build one, the test
-  skips with `needs CORE-NN`. `internal/coreitems` lists those items for the skips only;
-  drop an entry when the pin moves to a core that builds it. The pinned core also has
-  the package-build limitation described below.
-
-LawPay and DocuSeal are in-memory fakes (`fake/`). Adapter tests also use a local
-transport or proxy. No test contacts the real providers, and every key is built at runtime.
-Live DocuSeal cloud file redirects to other storage hosts are untested without an account.
-
-The pinned core's module kit predates `network:` declarations. Its package-build tests
-currently reject that field. The declaration stays in the manifest for the current core.
-
-## Packaging and signing
-
-```
-lawpay-docuseal package -key signing.key -out lawpay-docuseal.signed.json [-dir package]
-```
-
-The key file holds a base64 Ed25519 seed; keep the release key out of the repository. The
-command builds with the core's public module kit (`modulekit.BuildInstallable`): it holds
-back each part `package/pending.yaml` lists that the pinned core refuses, prints one line
-per held-back part with the core item it waits on, runs the core's install check on the
-rest, and archives and signs it, so the format, digest and signature are the core's own.
-It refuses, listing every refusal, a package the core would refuse once those parts are
-out, and prints a line for any pending entry that held nothing back. It prints the key id
-and public key to trust in the core. The core's own command builds the same signed file:
-
-```
-go run github.com/CharitonMedia/togavsu/cmd/togavsu-module package -installable -dir package -key signing.key -out lawpay-docuseal.signed.json
-```
-
-`package/pending.yaml` names each part of the spec the pinned core does not accept yet
-and the core item (docs/modules/CORE-CHANGES.md in the core) it waits on: the
-`payment_processor`, `inbound_webhooks` and `notifications` fields, the sidebar section,
-icon and order, the client tabs `pay` and `sign` and the home tabs' params, the
-`fee_agreement` extension, the scopes `books:read`, `mail:send` and `client_access:read`,
-and the two trailing migrations that add the foreign keys to core fee agreements
-(`0004_fee_agreement_links.sql`, CORE-22) and core payment refunds
-(`0005_payment_refund_link.sql`, CORE-22 and CORE-24). A part the core accepts stays in the package,
-so each returns on its own when its core item lands; migrations are held back whole and
-only after every migration that installs, so a firm that installs today takes them later
-as an update. The package tests build and sign with a generated key, verify the file and
-run the core's check on what it ships, and fail when the core refuses a part
-`pending.yaml` doesn't list or when an entry holds nothing back (delete it then).
-
-The image digest in the manifest stays a placeholder until the image is published.
-
-## Core requirements
-
-The module needs the core's module API update (docs/modules/CORE-CHANGES.md in the core):
-processor payment grants, refund grants and background file grants delivered as events,
-the inbound webhook route, notification kinds, tabs, widgets and published views. Where
-it reads a field or calls an operation the core doesn't have yet, docs/SPEC.md says so.
+`lawpay-docuseal package -key signing.key -out lawpay-docuseal.signed.json` packs the package compiled into the binary; add `-dir <directory>` to pack a different one. The [module kit](https://github.com/CharitonMedia/togavsu/blob/main/docs/modules/MODULE-KIT.md#cmdtogavsu-module) walks through making the key file.
