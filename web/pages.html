@@ -6,7 +6,6 @@ body{font-family:system-ui,sans-serif;margin:16px;color:#1d2433;background:#fff}
 table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #e3e6ec}
 .warn{background:#fff4e0;border:1px solid #e6b450;padding:8px 12px}.err{color:#a8231a}.muted{color:#69707d}
 form.inline{display:inline}label{display:block;margin:8px 0 2px}input,select,textarea{font:inherit}
-.hosted{border:1px solid #c5cad3;padding:8px;min-height:20px;margin-bottom:6px}
 </style></head><body>
 <h1>{{.Title}}</h1>
 {{end}}
@@ -25,70 +24,12 @@ form.inline{display:inline}label{display:block;margin:8px 0 2px}input,select,tex
 {{if .Back}}<p><a href="{{.Back}}" target="_top">Back</a></p>{{end}}
 {{template "bottom" .}}{{end}}
 
-{{define "payamount"}}{{template "top" .}}
-<form method="post" action="{{.Action}}">{{template "ctx" .}}
-<input type="hidden" name="purpose" value="trust_deposit"><input type="hidden" name="matter_id" value="{{.MatterID}}">
-<input type="hidden" name="return_to" value="{{.Back}}">
-<label for="amount">Amount (from {{dollars .Min}} to {{dollars .Max}})</label>
-<input id="amount" name="amount" inputmode="decimal" required>
-<p><button type="submit">Continue</button></p>
-</form>
-<p><a href="{{.Back}}" target="_top">Back</a></p>
-{{template "bottom" .}}{{end}}
-
-{{define "payfields"}}{{template "top" .}}
-<p>Amount: <strong>{{dollars .Intent.AmountCents}}</strong>{{if eq .Intent.Destination "trust"}} to the firm's trust account{{end}}.</p>
-<form id="pay-form" method="post" action="{{.Action}}" data-public-key="{{.Intent.PublicKey}}" data-hosted-fields="{{.HostedFields}}">
-{{template "ctx" .}}<input type="hidden" name="intent_id" value="{{.Intent.ID}}"><input type="hidden" name="token" value="">
-<input type="hidden" name="return_to" value="{{.Back}}">
-<label>Card number</label><div class="hosted" id="card-number"></div>
-<label>Expiration</label><div class="hosted" id="card-exp"></div>
-<label>Security code</label><div class="hosted" id="card-cvv"></div>
-<p id="pay-error" class="err"></p>
-<p><button type="submit">Pay {{dollars .Intent.AmountCents}}</button></p>
-</form>
-<p class="muted">This page expires at {{.Expires}}.</p>
-<p><a href="{{.Back}}" target="_top">Back</a></p>
-<script src="{{.Static}}/static/hostedfields.js"></script>
-{{template "bottom" .}}{{end}}
-
-{{define "payresult"}}{{template "top" .}}
-<p class="{{if .Error}}err{{end}}">{{.Result.Message}}</p>
-{{if .Result.LawPayChargeID}}<p>LawPay transaction: {{.Result.LawPayChargeID}}</p>{{end}}
-<p><a href="{{.Back}}" target="_top">Back</a></p>
-{{template "bottom" .}}{{end}}
-
 {{define "sign"}}{{template "top" .}}
 {{if eq .Signing.State "sent"}}
 <p>Your fee agreement is ready to sign. It opens in a new window.</p>
 <p><a href="{{.URL}}" target="_blank" rel="noopener">Sign</a></p>
 {{else}}<p>Status: {{.Signing.Label}}</p>{{end}}
 <p><a href="{{.Back}}" target="_top">Back</a></p>
-{{template "bottom" .}}{{end}}
-
-{{define "charge"}}{{template "top" .}}
-<form method="post" action="charge">{{template "ctx" .}}
-<input type="hidden" name="matter_id" value="{{.MatterID}}">
-<label for="amount">Amount</label><input id="amount" name="amount" inputmode="decimal" required>
-<label for="destination">Deposit to</label>
-<select id="destination" name="destination"><option value="operating">Operating</option><option value="trust">Trust</option></select>
-<label for="invoice">Invoice (operating only, optional)</label>
-<select id="invoice" name="invoice_id"><option value="">None</option>{{range .Invoices}}<option value="{{.ID}}">{{.Number}} ({{dollars .BalanceDueCents}} due)</option>{{end}}</select>
-<p><button type="submit">Continue to card or bank details</button></p>
-</form>
-{{template "bottom" .}}{{end}}
-
-{{define "refund"}}{{template "top" .}}
-{{if not .CanRefund}}<p>Only attorneys and admins can refund a payment.</p>{{else}}
-<p>Payment {{.Payment.ReferenceNumber}}: {{dollars .Payment.AmountCents}}, {{dollars .Left}} left to refund.</p>
-{{if .Warning}}<p class="warn">{{.Warning}}</p>{{end}}
-<form method="post" action="refund">{{template "ctx" .}}
-<input type="hidden" name="payment_id" value="{{.Payment.ID}}">
-<label for="amount">Amount</label><input id="amount" name="amount" value="{{plain .Amount}}" inputmode="decimal" required>
-<label for="reason">Reason</label><input id="reason" name="reason">
-<p><button type="submit">Refund</button></p>
-</form>
-<p class="muted">For a refund by check, use the trust refund in Togavsu.</p>{{end}}
 {{template "bottom" .}}{{end}}
 
 {{define "panel"}}{{template "top" .}}
@@ -122,54 +63,27 @@ form.inline{display:inline}label{display:block;margin:8px 0 2px}input,select,tex
 {{end}}
 {{template "bottom" .}}{{end}}
 
-{{define "matter"}}{{template "top" .}}
-<h2>LawPay payments</h2>
-<table><tr><th>Date</th><th>Amount</th><th>To</th><th>State</th><th></th></tr>
-{{range .Transactions}}<tr><td>{{.CreatedAt.Format "2006-01-02"}}</td><td>{{dollars .AmountCents}}</td><td>{{.Destination}}</td><td>{{.State}}</td>
-<td>{{if and $.CanRefund (eq .Kind "charge") .PaymentID}}<a href="matter/refund?payment_id={{.PaymentID}}&amp;context={{$.Context}}">Refund</a>{{end}}</td></tr>{{end}}
-</table>
-{{range .Proposed}}<p class="warn">Proposed refund of {{dollars .AmountCents}}: {{.Reason}}
-{{if $.CanRefund}}<form class="inline" method="post" action="matter/issue">{{template "ctx" $}}<input type="hidden" name="refund_id" value="{{.ID}}"><button>Issue refund</button></form>{{end}}</p>{{end}}
-<h2>Client trust deposits</h2>
-<form method="post" action="matter/deposits">{{template "ctx" .}}<input type="hidden" name="matter_id" value="{{.MatterID}}">
-<input type="hidden" name="enabled" value="{{if .DepositsOn}}false{{else}}true{{end}}">
-<p>Client deposits are {{if .DepositsOn}}on{{else}}off{{end}}. <button>Turn {{if .DepositsOn}}off{{else}}on{{end}}</button></p></form>
-{{template "bottom" .}}{{end}}
-
 {{define "agreements"}}{{template "top" .}}
 <table><tr><th>Matter</th><th>Status</th><th>Sent</th></tr>
 {{range .Signings}}<tr><td>{{.MatterID}}</td><td>{{.Label}}</td><td>{{if .SentAt}}{{.SentAt.Format "2006-01-02"}}{{end}}</td></tr>{{end}}
 </table>
-{{template "bottom" .}}{{end}}
-
-{{define "reconciliation"}}{{template "top" .}}
-<h2>Exceptions</h2>
-{{range .Exceptions}}<section><p><strong>{{.Title}}</strong>{{if .AmountCents}}: {{dollars .AmountCents}}{{end}}. {{.Detail}}</p>
-{{if eq .Kind "unknown_transaction"}}<form method="post" action="record">{{template "ctx" $}}<input type="hidden" name="exception_id" value="{{.ID}}">
-<input name="matter_id" placeholder="Matter id" required><input name="contact_id" placeholder="Contact id" required><button>Record payment</button></form>{{end}}
-{{if eq .Kind "external_refund"}}<form method="post" action="post-refund">{{template "ctx" $}}<input type="hidden" name="exception_id" value="{{.ID}}"><button>Post refund</button></form>{{end}}
+{{if .ShowExceptions}}<h2>Signing exceptions</h2>
+{{range .Exceptions}}<section><p><strong>{{.Title}}</strong>. {{.Detail}}</p>
 <form method="post" action="resolve">{{template "ctx" $}}<input type="hidden" name="exception_id" value="{{.ID}}">
 <input name="note" placeholder="How was it resolved?" required><button>Resolve</button></form></section>
-{{else}}<p class="muted">No open exceptions.</p>{{end}}
-<h2>LawPay transactions</h2>
-<table><tr><th>Kind</th><th>Matter</th><th>Amount</th><th>To</th><th>State</th><th>Payment</th></tr>
-{{range .Transactions}}<tr><td>{{.Kind}}</td><td>{{.MatterID}}</td><td>{{dollars .AmountCents}}</td><td>{{.Destination}}</td><td>{{.State}}</td>
-<td>{{if .PaymentLink}}<a href="{{.PaymentLink}}" target="_top">Open</a>{{end}}</td></tr>{{end}}
-</table>
-{{range .Funded}}<form method="post" action="reopen">{{template "ctx" $}}<input type="hidden" name="invoice_id" value="{{.}}"><button>Reopen online payment</button></form>{{end}}
+{{else}}<p class="muted">No open signing exceptions.</p>{{end}}{{end}}
 {{template "bottom" .}}{{end}}
 
 {{define "setup"}}{{template "top" .}}
-<p>LawPay: {{.LawPay}}. Trust: {{.Trust}}. DocuSeal: {{.DocuSeal}}.</p>
-<h2>Service addresses</h2>
-<p>LawPay API: <code>{{.LawPayBase}}</code></p>
+<p>DocuSeal: {{.DocuSeal}}.</p>
+<p>Card and bank payments, refunds and payment fixes run through the LawPay built into Togavsu (Administrative &gt; Payments) and the LawPay dashboard. This module handles fee agreement signing only.</p>
+<h2>Service address</h2>
 <p>DocuSeal: <code>{{.DocuSealBase}}</code></p>
-<p>A firm admin changes these addresses in <a href="{{.SettingsLink}}" target="_top">Admin &gt; Modules &gt; LawPay and DocuSeal &gt; Settings</a>.</p>
-<h2>Webhook addresses</h2>
-<p>In LawPay, add the webhook <code>https://YOUR-TOGAVSU-ADDRESS/hooks/lawpay-docuseal/lawpay?token=</code> followed by the LawPay webhook URL token from the module settings.</p>
+<p>A firm admin changes this address in <a href="{{.SettingsLink}}" target="_top">Admin &gt; Modules &gt; DocuSeal signing &gt; Settings</a>.</p>
+<h2>Webhook address</h2>
 <p>In DocuSeal, add the webhook <code>https://YOUR-TOGAVSU-ADDRESS/hooks/lawpay-docuseal/docuseal</code> and set the header X-Webhook-Token to the DocuSeal webhook token from the module settings.</p>
 <form method="post" action="setup">{{template "ctx" .}}<button>Test connection</button></form>
-<p>Change the keys and accounts on the <a href="{{.SettingsLink}}" target="_top">module settings page</a>.</p>
+<p>Change the key, template and signer on the <a href="{{.SettingsLink}}" target="_top">module settings page</a>.</p>
 {{template "bottom" .}}{{end}}
 
 {{define "widget_awaiting"}}{{template "top" .}}

@@ -2,6 +2,7 @@ package lawpaydocuseal
 
 import (
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -43,14 +44,16 @@ func ParseDollars(s string) (int64, error) {
 	return w*centsPerDollar + f, nil
 }
 
-// plainDollars formats cents as 1234.56 for a form field.
-func plainDollars(c int64) string {
-	return strconv.FormatInt(c/centsPerDollar, decimalBase) + "." + leftPad(strconv.FormatInt(c%centsPerDollar, decimalBase))
-}
-
-func leftPad(s string) string {
-	if len(s) < centDigits {
-		return "0" + s
+// dollars formats cents as $1,234.56 (negative as -$1,234.56).
+func dollars(c int64) string {
+	sign := ""
+	if c < zero {
+		sign, c = "-", -c
 	}
-	return s
+	whole, frac := c/centsPerDollar, c%centsPerDollar
+	s := strconv.FormatInt(whole, decimalBase)
+	for i := len(s) - thousandsGroup; i > zero; i -= thousandsGroup {
+		s = s[:i] + "," + s[i:]
+	}
+	return fmt.Sprintf("%s$%s.%02d", sign, s, frac)
 }

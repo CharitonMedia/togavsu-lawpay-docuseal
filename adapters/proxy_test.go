@@ -17,9 +17,6 @@ import (
 func TestOutboundHTTPSProxy(t *testing.T) {
 	if os.Getenv("DOCUSEAL_PROXY_TEST_CHILD") == "1" {
 		ctx := context.Background()
-		if _, err := NewLawPayHTTP("https://lawpay.invalid/v1", t.Name(), nil).Transaction(ctx, "42"); err == nil {
-			t.Fatal("LawPay unexpectedly passed the refusing proxy")
-		}
 		d := NewDocuSealHTTP("https://api.docuseal.com", t.Name(), nil)
 		if err := d.Template(ctx, 1); err == nil {
 			t.Fatal("DocuSeal API unexpectedly passed the refusing proxy")
@@ -56,7 +53,7 @@ func TestOutboundHTTPSProxy(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	for _, host := range []string{"lawpay.invalid:443", "api.docuseal.com:443", "docuseal.com:443"} {
+	for _, host := range []string{"api.docuseal.com:443", "docuseal.com:443"} {
 		if connects[host] != 1 {
 			t.Errorf("proxy CONNECT count for %s: %d, want 1", host, connects[host])
 		}
