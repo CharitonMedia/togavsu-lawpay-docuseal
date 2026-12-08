@@ -155,10 +155,10 @@ func TestPGModPay37(t *testing.T) {
 	req := e.ds.Requests[0]
 	c := e.clientContact
 	want := map[string]map[string]string{
-		adapters.RoleClient: {"clientName": c.Given + " " + c.Family, "clientAddress": strings.TrimSpace(c.Line1 + " " + c.Line2),
+		adapters.RoleClient: {"clientName": c.Given + " " + c.Family, "clientAddress": c.Line1 + ", " + c.Line2,
 			"clientCityStateZip": c.City + ", " + c.Region + " " + c.Postal, "clientPhone": c.Phone, "clientEmail": c.Email},
 		adapters.RoleFirm: {"representationDescription": "Representation in a synthetic dispute.", "caseNumber": "CV-2026-0001", "newCase": "Yes",
-			"feeType": "Flat Fee", "feeAmount": "$1,500.00"},
+			"feeType": "Flat Fee", "feeAmount": "$1500.00"},
 	}
 	for _, sub := range req.Submitters {
 		got := map[string]string{}

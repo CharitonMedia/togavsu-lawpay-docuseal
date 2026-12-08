@@ -292,15 +292,15 @@ func (q *request) contactRows() (int, any, error) {
 		if ct.Email == "" {
 			return http.StatusOK, map[string]any{"data": []any{}}, nil
 		}
-		row = map[string]any{"email": ct.Email, "primary": true, "effective_to": nil}
+		row = map[string]any{"email": ct.Email, "primary": true, "effective_to": ""}
 	case strings.HasSuffix(q.r.URL.Path, "phones"):
 		if ct.Phone == "" {
 			return http.StatusOK, map[string]any{"data": []any{}}, nil
 		}
-		row = map[string]any{"e164": ct.Phone, "primary": true, "effective_to": nil}
+		row = map[string]any{"e164": ct.Phone, "primary": true, "effective_to": ""}
 	default:
 		row = map[string]any{"line1": ct.Line1, "line2": ct.Line2, "city": ct.City, "region": ct.Region, "postal_code": ct.Postal,
-			"primary": true, "effective_to": nil}
+			"primary": true, "effective_to": ""}
 	}
 	return http.StatusOK, map[string]any{"data": []any{row}}, nil
 }

@@ -304,7 +304,7 @@ func (c *Core) AddContact(given, family string) *Contact {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ct := &Contact{ID: c.newID("con"), Given: given, Family: family, Email: strings.ToLower(given) + "@example.test", Phone: "+15555550100",
-		Line1: "100 Main St", City: "Springfield", Region: "IL", Postal: "62701"}
+		Line1: "100 Main St", Line2: "Unit 4", City: "Springfield", Region: "IL", Postal: "62701"}
 	c.contacts[ct.ID] = ct
 	c.mirror("contacts", ct.ID)
 	return ct

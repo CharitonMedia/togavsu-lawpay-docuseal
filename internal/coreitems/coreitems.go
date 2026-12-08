@@ -2,20 +2,20 @@
 // repository) this module needs and which of them the pinned core (go.mod) does not build
 // yet, so the tests that run on the real core can skip a criterion until its items land.
 // It is for skipping tests only: what the package holds back is package/pending.yaml's
-// business (modulekit.Installable). The kit can't report which CORE items a core builds,
-// so Unbuilt is kept by hand.
+// business (modulekit.Installable). Unbuilt is read from the core's own list of the items
+// it builds (modulekit.Accepts).
 package coreitems
 
 import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/CharitonMedia/togavsu/pkg/modulekit"
 )
 
-// Unbuilt is every core change this module needs that the pinned core does not build,
-// with what it adds. Remove an entry when the go.mod pin moves to a core that builds it;
-// each criterion whose items are then all built runs on the next test run.
-var Unbuilt = map[string]string{
+// needs is every core change this module needs, with what it adds.
+var needs = map[string]string{
 	"CORE-01": "service calls with no viewer",
 	"CORE-02": "books:read and the books reader",
 	"CORE-03": "module notification kinds and createNotification audiences",
@@ -31,9 +31,35 @@ var Unbuilt = map[string]string{
 	"CORE-23": "payment processors (manifest payment_processor, processor grants)",
 	"CORE-24": "payment refunds",
 	"CORE-25": "the fee agreement signature callback",
-	// No item in CORE-CHANGES.md emits this event; the core's conflict decision is an
-	// attorney-only audit change with action conflict.decided.
-	"conflict_check.decided": "a core conflict_check.decided event with the check's decision",
+}
+
+// noCoreItem is what the module waits on that no CORE item builds. The core records a
+// conflict decision per hit as conflict_check.decided keyed to the matter, and a No-Go
+// as conflict.no_go, which modules don't receive; core runs the No-Go refund itself.
+var noCoreItem = map[string]string{
+	"conflict_check.decided": "a core conflict_check.decided event with the check's no-go decision",
+}
+
+// Unbuilt is every core change this module needs that the pinned core does not build,
+// with what it adds. It is read from the core itself (modulekit.Accepts), so moving the
+// go.mod pin runs every criterion whose items the new core builds.
+var Unbuilt = unbuilt(modulekit.Accepts().CoreItems)
+
+func unbuilt(accepted []string) map[string]string {
+	built := map[string]bool{}
+	for _, item := range accepted {
+		built[item] = true
+	}
+	out := map[string]string{}
+	for item, what := range needs {
+		if !built[item] {
+			out[item] = what
+		}
+	}
+	for item, what := range noCoreItem {
+		out[item] = what
+	}
+	return out
 }
 
 // Install is every core item a part of the package waits on: each core item

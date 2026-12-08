@@ -49,12 +49,18 @@ func TestPGMigrationsShape(t *testing.T) {
 	if core == 0 {
 		t.Fatal("no foreign keys to core found")
 	}
-	// The keys the trailing migrations 0004 and 0005 add once their core items land.
-	for _, k := range [][2]string{{"agreement_details_fee_agreement_id_fkey", "core.fee_agreements"},
-		{"signings_fee_agreement_id_fkey", "core.fee_agreements"}, {"lawpay_refunds_core_refund_id_fkey", "core.payment_refunds"}} {
+	// The key the trailing migration 0005 adds.
+	for _, k := range [][2]string{{"lawpay_refunds_core_refund_id_fkey", "core.payment_refunds"}} {
 		if n := e.count(`SELECT count(*) FROM pg_constraint WHERE conname = $1 AND contype = 'f' AND confdeltype = 'r'
 			AND confrelid = $2::regclass AND connamespace = (SELECT oid FROM pg_namespace WHERE nspname = current_schema())`, k[0], k[1]); n != 1 {
 			t.Errorf("foreign key %s to %s missing", k[0], k[1])
+		}
+	}
+	// 0006 holds back the fee agreement keys 0004 adds: the core doesn't write
+	// core.fee_agreements, so they would refuse every draft.
+	for _, k := range []string{"agreement_details_fee_agreement_id_fkey", "signings_fee_agreement_id_fkey"} {
+		if n := e.count(`SELECT count(*) FROM pg_constraint WHERE conname = $1 AND connamespace = (SELECT oid FROM pg_namespace WHERE nspname = current_schema())`, k); n != 0 {
+			t.Errorf("foreign key %s is still there", k)
 		}
 	}
 	for _, v := range []string{"invoice_payability", "matter_payability", "signature_requests"} {
@@ -64,11 +70,11 @@ func TestPGMigrationsShape(t *testing.T) {
 	}
 }
 
-var statementRe = regexp.MustCompile(`(?s)^(CREATE TABLE|CREATE INDEX|CREATE UNIQUE INDEX|CREATE VIEW|ALTER TABLE \w+ ADD CONSTRAINT \w+\s+FOREIGN KEY)\s`)
+var statementRe = regexp.MustCompile(`(?s)^((CREATE TABLE|CREATE INDEX|CREATE UNIQUE INDEX|CREATE VIEW|ALTER TABLE \w+ ADD CONSTRAINT \w+\s+FOREIGN KEY)\s|ALTER TABLE \w+ DROP CONSTRAINT IF EXISTS \w+$)`)
 
 // Migrations hold only CREATE TABLE, INDEX and VIEW statements, and the foreign keys to
 // core records that wait on a core item, added in their own trailing migration
-// (package/pending.yaml).
+// (package/pending.yaml), and the drop of such a key the core can't back yet.
 func TestMigrationsOnlyCreate(t *testing.T) {
 	files, err := Files()
 	if err != nil {

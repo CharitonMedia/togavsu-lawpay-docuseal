@@ -330,9 +330,9 @@ func (e *coreEnv) configure() {
 func (e *coreEnv) clientDetails(contact string) {
 	e.t.Helper()
 	e.c.Admin.Must(http.StatusCreated, http.MethodPost, "/api/v1/contact-phones", map[string]any{"contact_id": contact, "label": "mobile",
-		"phone": "(217) 555-0142", "primary": true})
+		"phone": "+12175550142", "primary": true})
 	e.c.Admin.Must(http.StatusCreated, http.MethodPost, "/api/v1/contact-addresses", map[string]any{"contact_id": contact, "label": "home",
-		"primary": true, "line1": "12 Synthetic Lane", "city": "Springfield", "region": "IL", "postal_code": "62701", "country": "US"})
+		"primary": true, "line1": "12 Synthetic Lane", "line2": "Unit 4", "city": "Springfield", "region": "IL", "postal_code": "62701", "country": "US"})
 }
 
 func (e *coreEnv) newTrustAccount(active bool) string {

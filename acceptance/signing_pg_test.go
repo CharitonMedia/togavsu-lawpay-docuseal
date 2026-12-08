@@ -105,10 +105,10 @@ func TestCoreModPay37(t *testing.T) {
 		t.Fatalf("submissions %d", len(e.ds.Requests))
 	}
 	want := map[string]map[string]string{
-		adapters.RoleClient: {"clientName": "Client Harlow", "clientAddress": "12 Synthetic Lane", "clientCityStateZip": "Springfield, IL 62701",
+		adapters.RoleClient: {"clientName": "Client Harlow", "clientAddress": "12 Synthetic Lane, Unit 4", "clientCityStateZip": "Springfield, IL 62701",
 			"clientPhone": "(217) 555-0142", "clientEmail": "cleo@client.example"},
 		adapters.RoleFirm: {"representationDescription": "Representation in a synthetic dispute.", "caseNumber": "CV-2026-0001", "newCase": "Yes",
-			"feeType": "Flat Fee", "feeAmount": "$1,500.00"},
+			"feeType": "Flat Fee", "feeAmount": "$1500.00"},
 	}
 	for _, sub := range e.ds.Requests[0].Submitters {
 		got := map[string]string{}

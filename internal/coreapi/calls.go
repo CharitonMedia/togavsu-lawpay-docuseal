@@ -247,6 +247,12 @@ type Details struct {
 	Address      ContactAddress
 }
 
+// current is true for a detail row with no end: the core writes "" there, and null is
+// read the same way.
+func current(effectiveTo *string) bool {
+	return effectiveTo == nil || *effectiveTo == ""
+}
+
 // ContactDetails reads a contact's current primary email, phone and address.
 func (c *Client) ContactDetails(ctx context.Context, a Auth, contact string) (Details, error) {
 	q := "?" + url.Values{"contact_id": {contact}}.Encode()
@@ -256,7 +262,7 @@ func (c *Client) ContactDetails(ctx context.Context, a Auth, contact string) (De
 		return d, err
 	}
 	for _, e := range emails.Data {
-		if e.EffectiveTo == nil && (e.Primary || d.Email == "") {
+		if current(e.EffectiveTo) && (e.Primary || d.Email == "") {
 			d.Email = e.Email
 		}
 	}
@@ -265,7 +271,7 @@ func (c *Client) ContactDetails(ctx context.Context, a Auth, contact string) (De
 		return d, err
 	}
 	for _, p := range phones.Data {
-		if p.EffectiveTo == nil && (p.Primary || d.Phone == "") {
+		if current(p.EffectiveTo) && (p.Primary || d.Phone == "") {
 			d.Phone = p.E164
 		}
 	}
@@ -275,7 +281,7 @@ func (c *Client) ContactDetails(ctx context.Context, a Auth, contact string) (De
 	}
 	found := false
 	for _, ad := range addrs.Data {
-		if ad.EffectiveTo == nil && (ad.Primary || !found) {
+		if current(ad.EffectiveTo) && (ad.Primary || !found) {
 			d.Address, found = ad, true
 		}
 	}
