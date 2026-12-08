@@ -106,6 +106,17 @@ func TestPGSigningExceptionsOnAgreements(t *testing.T) {
 	if len(ex) != 1 || ex[0]["signing_id"] != g["id"] {
 		t.Fatalf("exceptions %+v", ex)
 	}
+	// A payment exception left from before 2.0.0 stays as history and is never listed.
+	if _, err := e.db.Exec(`INSERT INTO exceptions (id, kind, transaction_id, detail, status, created_at)
+		VALUES ('old', 'charged_unrecorded', 'ch_old', 'history', 'open', now())`); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(e.openExceptions("charged_unrecorded")); n != 0 {
+		t.Fatalf("payment exceptions listed: %d", n)
+	}
+	if n := len(e.openExceptions("")); n != 1 {
+		t.Fatalf("all kinds: %d", n)
+	}
 	notes, _, _ := e.core.Snapshot()
 	if len(notes) != 1 || !strings.Contains(notes[0].Link, "/modules/lawpay-docuseal/agreements?kind=signed_pdf_failed") {
 		t.Fatalf("notifications %+v", notes)

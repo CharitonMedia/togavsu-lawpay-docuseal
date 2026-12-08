@@ -56,9 +56,15 @@ func (s *Server) Exceptions(ctx context.Context, v viewer, kind, status string) 
 	}
 	q := `SELECT id, kind, COALESCE(matter_id, ''), COALESCE(signing_id, ''), transaction_id, detail, status, resolution_note,
 		created_at, resolved_at FROM exceptions WHERE status = $1 AND kind = ANY($2)`
+	// Payment exception rows from before 2.0.0 stay as history and are never listed.
 	kinds := signingKinds
 	if kind != "" {
-		kinds = []string{kind}
+		kinds = nil
+		for _, k := range signingKinds {
+			if k == kind {
+				kinds = []string{kind}
+			}
+		}
 	}
 	args := []any{status, kinds}
 	rows, err := s.c.DB.QueryContext(ctx, q+` ORDER BY created_at`, args...)
