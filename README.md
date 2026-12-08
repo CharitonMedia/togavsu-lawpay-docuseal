@@ -1,71 +1,97 @@
 # DocuSeal signing for Togavsu
 
-A Togavsu module by Chariton Media. Free, licensed the same as Togavsu (see LICENSE).
+Staff draft a fee agreement on the matter and send it through DocuSeal. The client signs in the Togavsu portal, the firm countersigns, and the executed PDF is filed on the matter and shared with the client.
 
-**DocuSeal fee agreements.** Staff draft a fee agreement on the matter and send it for
-signature. The client signs in the portal, the firm countersigns, and the executed PDF is
-filed on the matter and shared with the client.
+The module touches no payments. Card and bank payments, refunds, and payment fixes run through the LawPay built into Togavsu (**Administrative > Payments**) and the LawPay dashboard.
 
-The module touches no payments. Card and bank payments, refunds and payment fixes run
-through the LawPay built into Togavsu (**Administrative > Payments**) and the LawPay
-dashboard. Version 2.0.0 removed the module's own LawPay charges, refunds, reconciliation
-and payment pages; migration `0007_drop_payments.sql` drops their tables. The module id
-stays `lawpay-docuseal`, as installs and other modules know it by that id.
+The module runs in its own container, talks to the core only through the core API, and keeps its records in its own schema, tied to core records by `ON DELETE RESTRICT` foreign keys. [docs/SPEC.md](docs/SPEC.md) is the full design. It's free and licensed the same as Togavsu (see LICENSE).
 
-The module runs in its own container, talks to the core only through the core API, and
-keeps its own records in its own schema, tied to core records by `ON DELETE RESTRICT`
-foreign keys. The full design is in [docs/SPEC.md](docs/SPEC.md).
+## Version 2.0.0 dropped payments
 
-## Setup
+Version 2.0.0 removed the module's own LawPay charges, refunds, reconciliation, and payment pages; migration `0007_drop_payments.sql` drops their tables. The module id stays `lawpay-docuseal`, because installs and other modules already know it by that id.
 
-An admin opens **Administrative > Modules and marketplace > DocuSeal signing** and enters:
+The portal's **Sign** button also needs the [Client Portal module](https://github.com/CharitonMedia/togavsu-client-portal).
 
-| Setting | What it is |
+To remove this module, type `lawpay-docuseal` under **Remove** on its card. To erase the module's own records, pick **Delete data** at that step; Togavsu backs them up first. Otherwise they wait, locked, for a reinstall. The signed agreements it filed are Togavsu's own records and files; neither choice deletes them.
+
+## What you need first
+
+Gather the keys and IDs in the required settings table from DocuSeal, cloud or the firm's own server. You also need working system mail, which carries signing invitations and void notices to clients.
+
+### The DocuSeal template
+
+Build the template in DocuSeal with two roles, `Client` and `Firm`. Togavsu fills these fields by name:
+
+| Role | Fields |
 | --- | --- |
-| DocuSeal address, API key (secret), template id | The firm's DocuSeal and its fee agreement template. |
-| DocuSeal webhook token (secret) | The `X-Webhook-Token` value set in DocuSeal. |
-| Firm signer name and email | Who countersigns for the firm. |
+| `Client` (read-only, filled from the client's contact) | `clientName`, `clientAddress`, `clientCityStateZip`, `clientPhone`, `clientEmail` |
+| `Firm` | `representationDescription`, `caseNumber`, `newCase`, `feeType`, `feeAmount` |
 
-DocuSeal can be the cloud service or the firm's own server, including one on the firm's
-LAN. The module reaches only the configured DocuSeal host and DocuSeal's cloud file hosts,
-`docuseal.com` and `docuseal.eu`. The cloud file hosts are used only with a DocuSeal
-cloud API address (`api.docuseal.com` or `api.docuseal.eu`). Document downloads and their
-redirects require HTTPS and must stay on those allowed hosts. Calls use the core's HTTP
-proxy.
+The client signs first, in the portal, and DocuSeal sends the client no email. DocuSeal then emails the firm signer named in settings to countersign.
 
-Tunables, all with defaults: minutes between retries of a signed PDF that wasn't stored
-(60), retries before a signing exception (3), and days before an unsigned agreement
-expires (0, never).
+## Install and set up
 
-Secrets are never stored in the module's tables, written to its logs or returned in a
-response. The module reads them from the core on each request. The **DocuSeal setup** tab
-checks the connection with a read of the DocuSeal template.
+1. As an admin, install **DocuSeal signing** from the marketplace under **Administrative > Modules and marketplace**. **Install from a file** takes `lawpay-docuseal.signed.json` from the release page instead.
+2. Approve the permissions and the outside addresses. The install stops if a required permission is declined.
+3. Fill in the settings on the module's card (tables below).
+4. Open **Documents > Fee agreements**, then the **DocuSeal setup** tab. Copy the webhook address it shows into DocuSeal and press **Test connection**, which reads the DocuSeal template.
 
-### Webhooks
+Until every required setting is filled, **Send** says DocuSeal isn't set up and links back to settings.
 
-Register this with DocuSeal (the setup tab shows it with the firm's address):
+Secrets never land in the module's tables, its logs, or a response. The module reads them from the core on each request.
 
-- `https://<your Togavsu address>/hooks/lawpay-docuseal/docuseal`, with the header
-  `X-Webhook-Token: <DocuSeal webhook token>`
+### Required settings
 
-The core forwards POSTs only. The module checks the token in constant time and stores
-each delivery once. Core events to `/events` are checked by HMAC-SHA256 with a five-minute
-skew limit, and each event id is handled once.
+| Setting | What goes in it |
+| --- | --- |
+| DocuSeal address | Your DocuSeal API address, cloud or self-hosted, even on the firm's network |
+| DocuSeal API key | Kept encrypted |
+| DocuSeal X-Webhook-Token value | The token you set on the DocuSeal webhook. Kept encrypted |
+| DocuSeal fee agreement template id | The template above |
+| Firm signer name, firm signer email | Who countersigns for the firm |
 
-## Where things are
+### Webhook address
 
-- Client portal: **Sign** (fee agreement).
-- Matter screen: the **Fee agreement** panel (draft, Send for signature, Resend signing
-  link, Void) and **Actions > Send fee agreement**.
-- **Documents > Fee agreements**: the **Fee agreements** tab, with the open signing
-  exceptions and their Resolve form for attorneys and admins, and the **DocuSeal setup** tab.
-- Dashboard widgets: agreements awaiting signature, and signing exceptions.
-- Help pages are in the manifest under `help:`.
+The setup tab shows it with your address filled in:
 
-Agents use the module's own API under `/m/lawpay-docuseal/api/`, described by
-`/m/lawpay-docuseal/api/openapi.json` (source: `web/openapi.json`).
+- `https://<your Togavsu address>/hooks/lawpay-docuseal/docuseal`, sending the header `X-Webhook-Token: <DocuSeal webhook token>`
 
-## Build and test
+The core forwards POSTs only. The module checks the token in constant time and stores each delivery once; a request with a missing or wrong token changes nothing. Core events to `/events` are checked by HMAC-SHA256 with a five-minute skew limit, and each event id is handled once. Report a webhook that changes anything without the right token by the private route Togavsu's [SECURITY.md](https://github.com/CharitonMedia/togavsu/blob/main/SECURITY.md) gives. API keys and webhook tokens stay out of every public [issue](https://github.com/CharitonMedia/togavsu-lawpay-docuseal/issues).
+
+### Adjustable settings
+
+| Setting | Default |
+| --- | --- |
+| Days before an unsigned fee agreement expires (0 never) | 0 |
+| Minutes between retries of a signed PDF that wasn't stored | 60 |
+| Automatic retries before a signing exception | 3 |
+
+The module reaches the DocuSeal address from settings on port 443. With DocuSeal's cloud (`api.docuseal.com` or `api.docuseal.eu`), it also downloads signed PDFs from `docuseal.com` or `docuseal.eu`; a firm running its own DocuSeal can decline those two addresses. Document downloads and their redirects need HTTPS and must stay on those allowed hosts. Calls go through the core's HTTP proxy.
+
+## Using it
+
+**Fee agreement** (matter screen panel): fill in the fee type, amount, case number, new-case box, and a services description of up to 4,000 characters, then **Save draft**. A closed matter's panel is read only.
+
+**Send fee agreement** (the panel, or **Actions > Send fee agreement**) needs the client's email, phone, full mailing address, and active portal access. The unsigned agreement is filed on the matter and shared with the client, and the client gets an email with a link to sign in the portal. If that email fails, use **Resend signing link**. **Void** stops a sent agreement and tells the client.
+
+**Documents > Fee agreements** lists every agreement by state. Attorneys and admins also see the open signing exceptions there:
+
+- a signed PDF that couldn't be filed after the automatic retries
+- a DocuSeal submission left behind
+- a signing error, such as a client who declined
+
+**Resolve** closes an exception with a note. Admins get a notice for each new exception, and so does the matter's responsible attorney when the exception is on a matter. A signing error notifies only the responsible attorney.
+
+Two dashboard widgets: **Fee agreements awaiting signature** counts sent and client-signed agreements on matters you can see, and **Signing exceptions** (attorneys and admins) opens the Fee agreements tab at the line you click.
+
+## Limits
+
+- DocuSeal is used for fee agreements only, and you build the template yourself.
+- Payments, refunds, and trust deposits belong to Togavsu's built-in LawPay, not this module.
+
+## Code and tests
+
+The OpenAPI document at `/m/lawpay-docuseal/api/openapi.json` covers the JSON calls under `/m/lawpay-docuseal/api/` that the screens use.
 
 ```
 go vet ./...
@@ -73,58 +99,6 @@ TOGAVSU_TEST_DATABASE_URL=postgres://postgres:pass@127.0.0.1:5432/togavsu_lawpay
 docker build -t togavsu-lawpay-docuseal .
 ```
 
-`TOGAVSU_TEST_DATABASE_URL` is a Postgres superuser URL. Without it the Postgres tests
-skip locally and fail in CI. Two suites use it:
+The tests sign against an in-memory DocuSeal stand-in in `fake/`. Live DocuSeal cloud redirects to other storage hosts are untested. The root `*_pg_test.go` files run one test per signing criterion against a fake core; the `acceptance/` suites start a real core with coretest. What `TOGAVSU_TEST_DATABASE_URL` needs is in the [module kit's testing section](https://github.com/CharitonMedia/togavsu/blob/main/docs/modules/MODULE-KIT.md#testing-with-coretest).
 
-- `*_pg_test.go` at the root, one test per MOD-PAY signing criterion, against an in-process fake
-  core (`internal/fakecore`) in the URL's database.
-- `acceptance/`, the same criteria against the real core through the module kit's
-  `pkg/modulekit/coretest`, which creates and drops its own databases. Each test names
-  the core items it needs; while the pinned core (go.mod) doesn't build one, the test
-  skips with `needs CORE-NN`. `internal/coreitems` lists those items for the skips only;
-  drop an entry when the pin moves to a core that builds it. The pinned core also has
-  the package-build limitation described below.
-
-DocuSeal is an in-memory fake (`fake/`). Adapter tests also use a local transport or
-proxy. No test contacts the real provider, and every key is built at runtime.
-Live DocuSeal cloud file redirects to other storage hosts are untested without an account.
-
-The pinned core's module kit predates `network:` declarations. Its package-build tests
-currently reject that field. The declaration stays in the manifest for the current core.
-
-## Packaging and signing
-
-```
-lawpay-docuseal package -key signing.key -out lawpay-docuseal.signed.json [-dir package]
-```
-
-The key file holds a base64 Ed25519 seed; keep the release key out of the repository. The
-command builds with the core's public module kit (`modulekit.BuildInstallable`): it holds
-back each part `package/pending.yaml` lists that the pinned core refuses, prints one line
-per held-back part with the core item it waits on, runs the core's install check on the
-rest, and archives and signs it, so the format, digest and signature are the core's own.
-It refuses, listing every refusal, a package the core would refuse once those parts are
-out, and prints a line for any pending entry that held nothing back. It prints the key id
-and public key to trust in the core. The core's own command builds the same signed file:
-
-```
-go run github.com/CharitonMedia/togavsu/cmd/togavsu-module package -installable -dir package -key signing.key -out lawpay-docuseal.signed.json
-```
-
-`package/pending.yaml` names each part of the package the pinned core does not accept
-yet and the core item (docs/modules/CORE-CHANGES.md in the core) it waits on. The
-current core accepts every part, so the list is empty. A part held back returns on its
-own when its core item lands; migrations are held back whole and only after every
-migration that installs, so a firm that installs early takes them later as an update.
-The package tests build and sign with a generated key, verify the file and run the
-core's check on what it ships, and fail when the core refuses a part `pending.yaml`
-doesn't list or when an entry holds nothing back (delete it then).
-
-The image digest in the manifest stays a placeholder until the image is published.
-
-## Core requirements
-
-The module needs the core's module API update (docs/modules/CORE-CHANGES.md in the core):
-background file grants delivered as events, the inbound webhook route, notification
-kinds, tabs, widgets and published views. Where it reads a field or calls an operation
-the core doesn't have yet, docs/SPEC.md says so.
+`lawpay-docuseal package -key signing.key -out lawpay-docuseal.signed.json` packs the package compiled into the binary; add `-dir <directory>` to pack a different one. The [module kit](https://github.com/CharitonMedia/togavsu/blob/main/docs/modules/MODULE-KIT.md#cmdtogavsu-module) walks through making the key file. `package/pending.yaml` lists parts the pinned core doesn't accept yet; the current core accepts every part, so it's empty.
