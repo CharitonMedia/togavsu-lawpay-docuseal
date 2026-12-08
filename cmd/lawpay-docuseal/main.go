@@ -1,4 +1,4 @@
-// Command lawpay-docuseal runs the LawPay and DocuSeal module, or packages it.
+// Command lawpay-docuseal runs the DocuSeal signing module (module id lawpay-docuseal), or packages it.
 //
 //	lawpay-docuseal serve -core http://core:8080 -secrets /run/secrets -db-host postgres:5432 -db-name togavsu
 //	lawpay-docuseal package -key signing.key -out lawpay-docuseal.signed.json [-dir package]
@@ -8,7 +8,7 @@
 //
 // Secrets come from the Docker secrets the core hands the supervisor: togavsu_api_token,
 // togavsu_webhook_secret, togavsu_db_role, togavsu_db_password and togavsu_db_schema.
-// LawPay and DocuSeal keys are module settings an admin enters at runtime; the module
+// DocuSeal keys are module settings an admin enters at runtime; the module
 // reads them from the core and never from its environment.
 package main
 

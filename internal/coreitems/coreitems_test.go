@@ -63,11 +63,11 @@ func TestSkipNeedsCore24ForTheInstall(t *testing.T) {
 	if why := Skip(); why != "needs CORE-24 for the install" {
 		t.Fatalf("Skip() = %q", why)
 	}
-	if why := Skip("CORE-23"); why != "needs CORE-24 for the install" {
-		t.Fatalf("Skip(CORE-23) = %q", why)
+	if why := Skip("CORE-25"); why != "needs CORE-24 for the install" {
+		t.Fatalf("Skip(CORE-25) = %q", why)
 	}
 	Unbuilt = map[string]string{}
-	if why := Skip("CORE-23"); why != "" {
+	if why := Skip("CORE-25"); why != "" {
 		t.Fatalf("with every item built: %q", why)
 	}
 	Unbuilt = map[string]string{"CORE-01": "x", "CORE-24": "y"}

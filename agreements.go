@@ -92,7 +92,7 @@ func closedMatter() *appError {
 
 // SaveDraft creates or changes a draft and fills an empty billing type (U12, NULL-only).
 func (s *Server) SaveDraft(ctx context.Context, v viewer, req AgreementRequest) (Agreement, error) {
-	if !v.canCharge() {
+	if !v.canEdit() {
 		return Agreement{}, errForbidden
 	}
 	if _, ok := feeTypes[req.FeeType]; !ok {
@@ -344,7 +344,7 @@ func (s *Server) Send(ctx context.Context, v viewer, agreementID string) (Signin
 	if !st.DocuSealReady() {
 		return Signing{}, errNoDocuSeal
 	}
-	if !v.canCharge() {
+	if !v.canEdit() {
 		return Signing{}, errForbidden
 	}
 	fa, err := s.core.GetFeeAgreement(ctx, v.auth(), agreementID)
@@ -539,7 +539,7 @@ func (s *Server) invite(ctx context.Context, v viewer, signing, matter, client, 
 
 // Resend mails the same signing link again; no new submission.
 func (s *Server) Resend(ctx context.Context, v viewer, id string) (Signing, error) {
-	if !v.canCharge() {
+	if !v.canEdit() {
 		return Signing{}, errForbidden
 	}
 	g, found, err := s.signingBy(ctx, "id", id)
@@ -570,7 +570,7 @@ func (s *Server) Void(ctx context.Context, v viewer, id, reason string) (Signing
 	if !st.DocuSealReady() {
 		return Signing{}, errNoDocuSeal
 	}
-	if !v.canCharge() {
+	if !v.canEdit() {
 		return Signing{}, errForbidden
 	}
 	reason = strings.TrimSpace(reason)

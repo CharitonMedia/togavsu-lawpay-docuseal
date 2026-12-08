@@ -1,9 +1,8 @@
 // Package fakecore is an in-process stand-in for the Togavsu core API, serving the
 // operations this module calls: the current contract plus the CORE items the module
 // builds against (CORE-01 service calls, CORE-02 books reads, CORE-03 notifications,
-// CORE-04 mail, CORE-07 inbound hooks, CORE-10/12 client reads, CORE-14 client access,
-// CORE-22 linkable records, CORE-23 processor payments, CORE-24 refunds and CORE-25 the
-// signature callback). It keeps records in memory, mirrors record ids into stub core.*
+// CORE-04 mail, CORE-07 inbound hooks, CORE-10 client reads, CORE-14 client access,
+// CORE-22 linkable records and CORE-25 the signature callback). It keeps records in memory, mirrors record ids into stub core.*
 // tables so the module's ON DELETE RESTRICT keys work, signs event deliveries as the core
 // does, and logs every call so tests can assert what the module did and didn't call.
 package fakecore
@@ -20,7 +19,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -70,29 +68,6 @@ type (
 		ID, Given, Family, Email, Phone    string
 		Line1, Line2, City, Region, Postal string
 	}
-	Invoice struct {
-		ID, MatterID, Number, Status string
-		TotalCents, PaidCents        int64
-	}
-	Payment struct {
-		ID, ContactID, MatterID, Destination, Method, Reference, Status, Source string
-		InvoiceID, TrustAccountID, ReplenishmentID                              string
-		AmountCents, RefundedCents                                              int64
-		Created                                                                 time.Time
-		body                                                                    string
-	}
-	Refund struct {
-		ID, PaymentID, Reason, Reference, Status, Source string
-		AmountCents                                      int64
-	}
-	TrustEntry struct {
-		ID, MatterID, ClientID, AccountID, Type, PaymentID string
-		Cents                                              int64
-	}
-	Replenishment struct {
-		ID, MatterID, ClientID, Status string
-		AmountCents                    int64
-	}
 	FeeAgreement struct {
 		ID, MatterID, FeeType, Description, Status, SignedOn, VoidReason, SignedFileID, SignatureModule string
 		AmountCents                                                                                     *int64
@@ -110,19 +85,6 @@ type (
 	Event struct {
 		Action, RecordType, RecordID, MatterID, Summary string
 		ClientVisible                                   bool
-	}
-	TrustFlag struct {
-		MatterID     string
-		BalanceCents int64
-	}
-	grant struct {
-		Kind, MatterID, ContactID, Destination, InvoiceID, InitID, PaymentID, RefundID string
-		AmountCents                                                                    int64
-	}
-	initialization struct {
-		ID, PaymentID string
-		grant         grant
-		created       bool
 	}
 )
 
@@ -152,28 +114,17 @@ type Core struct {
 		UserID string
 		Active bool
 	}
-	invoices   map[string]*Invoice
-	payments   map[string]*Payment
-	refunds    map[string]*Refund
-	trust      []TrustEntry
-	accounts   map[string]bool
-	repl       map[string]*Replenishment
 	fees       map[string]*FeeAgreement
 	files      map[string]*File
 	uploads    map[string][]byte
-	inits      map[string]*initialization
-	grants     map[string]grant
 	fileGrants map[string]bool   // matter id -> an active background publication grant
-	conflicts  map[string]string // conflict check id -> matter id, for a no_go check
 	idem       map[string]string // idempotency key -> response id
 	failNext   map[string]int
-	holdGrant  bool
 
 	Calls         []Call
 	Notifications []Notification
 	Mails         []Mail
 	Events        []Event
-	TrustFlags    []TrustFlag
 	Deliveries    []string // event actions delivered to the module
 }
 
@@ -192,9 +143,8 @@ func New(db *sql.DB, now func() time.Time) *Core {
 		contacts: map[string]*Contact{}, access: map[string]struct {
 			UserID string
 			Active bool
-		}{}, invoices: map[string]*Invoice{}, payments: map[string]*Payment{}, refunds: map[string]*Refund{},
-		accounts: map[string]bool{}, repl: map[string]*Replenishment{}, fees: map[string]*FeeAgreement{}, files: map[string]*File{},
-		uploads: map[string][]byte{}, inits: map[string]*initialization{}, grants: map[string]grant{}, fileGrants: map[string]bool{}, conflicts: map[string]string{},
+		}{}, fees: map[string]*FeeAgreement{}, files: map[string]*File{},
+		uploads: map[string][]byte{}, fileGrants: map[string]bool{},
 		idem: map[string]string{}, failNext: map[string]int{}}
 	c.Token = "module-token-" + c.run
 	c.Secret = "webhook-secret-" + c.run
@@ -367,119 +317,6 @@ func (c *Core) Wall(matter string, allowed ...string) {
 	c.walls[matter] = w
 }
 
-// AddTrustAccount adds an active (or inactive) trust account.
-func (c *Core) AddTrustAccount(active bool) string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	id := c.newID("tra")
-	c.accounts[id] = active
-	c.mirror("trust_accounts", id)
-	return id
-}
-
-// AddInvoice adds a sent invoice of total cents on a matter.
-func (c *Core) AddInvoice(matter string, total int64) *Invoice {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	inv := &Invoice{ID: c.newID("inv"), MatterID: matter, Number: fmt.Sprintf("INV-%04d", c.seq), Status: "sent", TotalCents: total}
-	c.invoices[inv.ID] = inv
-	c.mirror("invoices", inv.ID)
-	return inv
-}
-
-// InvoiceRecord returns an invoice as stored.
-func (c *Core) InvoiceRecord(id string) Invoice {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return *c.invoices[id]
-}
-
-// SetInvoice changes an invoice.
-func (c *Core) SetInvoice(id string, f func(*Invoice)) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	f(c.invoices[id])
-}
-
-// AddReplenishment adds an active replenishment request.
-func (c *Core) AddReplenishment(matter, client string, cents int64) *Replenishment {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	r := &Replenishment{ID: c.newID("rep"), MatterID: matter, ClientID: client, Status: "active", AmountCents: cents}
-	c.repl[r.ID] = r
-	return r
-}
-
-// ReplenishmentRecord returns a request as stored.
-func (c *Core) ReplenishmentRecord(id string) Replenishment {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return *c.repl[id]
-}
-
-// AddTrustEntry posts a trust ledger row (a deposit is positive).
-func (c *Core) AddTrustEntry(matter, client, account, typ string, cents int64) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.trust = append(c.trust, TrustEntry{ID: c.newID("tle"), MatterID: matter, ClientID: client, AccountID: account, Type: typ, Cents: cents})
-}
-
-// TrustEntries returns the ledger rows of a type.
-func (c *Core) TrustEntries(typ string) []TrustEntry {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var out []TrustEntry
-	for _, e := range c.trust {
-		if typ == "" || e.Type == typ {
-			out = append(out, e)
-		}
-	}
-	return out
-}
-
-// AddPayment adds a completed payment made outside the module (for no-go tests).
-func (c *Core) AddPayment(matter, contact, method string, cents int64, created time.Time) *Payment {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	p := &Payment{ID: c.newID("pay"), MatterID: matter, ContactID: contact, Method: method, AmountCents: cents, Destination: "operating",
-		Status: "completed", Source: "manual", Created: created}
-	c.payments[p.ID] = p
-	c.mirror("payments", p.ID)
-	return p
-}
-
-// PaymentRecord returns a payment as stored.
-func (c *Core) PaymentRecord(id string) Payment {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return *c.payments[id]
-}
-
-// Payments returns every payment.
-func (c *Core) Payments() []Payment {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var out []Payment
-	for _, p := range c.payments {
-		out = append(out, *p)
-	}
-	return out
-}
-
-// RefundsOf returns a payment's refunds.
-func (c *Core) RefundsOf(payment string) []Refund {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	var out []Refund
-	for _, r := range c.refunds {
-		if r.PaymentID == payment {
-			out = append(out, *r)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	return out
-}
-
 // FeeAgreementRecord returns an agreement as stored.
 func (c *Core) FeeAgreementRecord(id string) FeeAgreement {
 	c.mu.Lock()
@@ -514,31 +351,11 @@ func (c *Core) Files(matter string) []File {
 	return out
 }
 
-// AddConflictCheck adds a decided conflict check; noGo makes one hit no_go.
-func (c *Core) AddConflictCheck(matter string, noGo bool) string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	id := c.newID("cfc")
-	if noGo {
-		c.conflicts[id] = matter
-	} else {
-		c.conflicts[id] = "clear:" + matter
-	}
-	return id
-}
-
 // FailNext makes the next n calls of op fail with 500.
 func (c *Core) FailNext(op string, n int) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.failNext[op] += n
-}
-
-// HoldGrants stops grant deliveries (the module waits until its deadline).
-func (c *Core) HoldGrants(hold bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.holdGrant = hold
 }
 
 // CallCount counts calls of op (all calls with op "").
@@ -767,7 +584,7 @@ func (c *Core) caller(r *http.Request) (caller, error) {
 // hook is the public inbound route (CORE-07).
 func (c *Core) hook(w http.ResponseWriter, r *http.Request) {
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/hooks/"), "/")
-	paths := map[string]string{"lawpay": "/hooks/lawpay", "docuseal": "/hooks/docuseal"}
+	paths := map[string]string{"docuseal": "/hooks/docuseal"}
 	if len(parts) != hookParts || parts[hookModule] != ModuleID || paths[parts[hookID]] == "" {
 		http.NotFound(w, r)
 		return

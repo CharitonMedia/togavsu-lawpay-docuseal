@@ -9,5 +9,5 @@ const (
 	two
 )
 
-// decimalBase is the base LawPay and DocuSeal write numbers in.
+// decimalBase is the base DocuSeal writes numbers in.
 const decimalBase = two * (two*two + one)

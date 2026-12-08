@@ -3,7 +3,6 @@ package acceptance
 import (
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -11,60 +10,8 @@ import (
 	"github.com/CharitonMedia/togavsu/pkg/modulekit/coretest"
 
 	"github.com/CharitonMedia/togavsu-lawpay-docuseal/adapters"
-	"github.com/CharitonMedia/togavsu-lawpay-docuseal/fake"
 	"github.com/CharitonMedia/togavsu-lawpay-docuseal/internal/coreitems"
 )
-
-// MOD-PAY-48: invoice_payability through an invoice's life.
-func TestCoreModPay48(t *testing.T) {
-	e := newCoreEnv(t, "CORE-01", "CORE-02", "CORE-07", "CORE-10", "CORE-23", coreitems.LawPayInCore)
-	inv, total := e.invoice(e.matter, 5)
-	if n := e.count(`SELECT count(*) FROM payable_invoices WHERE invoice_id = $1`, inv); n != 1 {
-		t.Fatalf("rows %d", n)
-	}
-	if r := e.oneRow("invoice_payability", inv, coretest.ClientRole); r["payable"] != true || r["unpayable_reason"] != "" {
-		t.Fatalf("open %+v", r)
-	}
-	_, res := e.pay(coretest.ClientRole, map[string]any{"purpose": "invoice_pay", "invoice_id": inv}, fake.BankToken)
-	lpID := res.str(t, "lawpay_charge_id")
-	if r := e.oneRow("invoice_payability", inv, coretest.ClientRole); r["payable"] != false || r["unpayable_reason"] != "in_progress" || r["in_progress_cents"] != float64(total) {
-		t.Fatalf("pending %+v", r)
-	}
-	e.lp.Settle(lpID, "COMPLETED")
-	tx, _ := e.lp.Get(lpID)
-	e.hook(fake.ChargeWebhook(tx))
-	if r := e.oneRow("invoice_payability", inv, coretest.ClientRole); r["unpayable_reason"] != "in_progress" || r["in_progress_cents"] != float64(total) {
-		t.Fatalf("funded %+v", r)
-	}
-	if r := e.api(http.MethodPost, "/api/invoices/"+inv+"/reopen", coretest.Staff, nil); r.status != http.StatusNoContent {
-		t.Fatalf("reopen %d %s", r.status, r.body)
-	}
-	if r := e.oneRow("invoice_payability", inv, coretest.ClientRole); r["payable"] != true {
-		t.Fatalf("reopened %+v", r)
-	}
-	// Staff apply the trust funds; the core balance reaches zero.
-	e.c.Attorney.Must(http.StatusOK, http.MethodPost, "/api/v1/invoices/"+inv+"/apply-trust", map[string]any{"amount_cents": total})
-	e.deliver()
-	if r := e.oneRow("invoice_payability", inv, coretest.ClientRole); r["unpayable_reason"] != "zero_balance" {
-		t.Fatalf("paid %+v", r)
-	}
-	inv2, _ := e.invoice(e.matter, 2)
-	e.setting("lawpay_public_key", "")
-	if r := e.oneRow("invoice_payability", inv2, coretest.ClientRole); r["unpayable_reason"] != "not_configured" {
-		t.Fatalf("not configured %+v", r)
-	}
-	e.setting("lawpay_public_key", "pk_synthetic")
-	other, _ := e.otherMatter("Riley")
-	inv3, _ := e.invoice(other, 2)
-	if rows := e.viewRows("invoice_payability", inv3, coretest.ClientRole); len(rows) != 0 {
-		t.Fatalf("another client's invoice %+v", rows)
-	}
-	e.c.Attorney.Must(http.StatusOK, http.MethodPost, "/api/v1/invoices/"+inv2+"/void", map[string]any{"reason": "Synthetic"})
-	e.deliver()
-	if rows := e.viewRows("invoice_payability", inv2, coretest.ClientRole); len(rows) != 0 {
-		t.Fatalf("voided %+v", rows)
-	}
-}
 
 // signTab opens the client's sign tab as who.
 func (e *coreEnv) signTab(who, signing string) resp {
@@ -127,7 +74,7 @@ func TestCoreModPay49Unshared(t *testing.T) {
 func TestCoreModPay50(t *testing.T) {
 	e := newCoreEnv(t)
 	agent := e.c.AgentToken(coretest.Staff, "matters:read")
-	for _, view := range []string{"invoice_payability", "matter_payability", "signature_requests"} {
+	for _, view := range []string{"signature_requests"} {
 		if r := agent.Do(http.MethodGet, "/api/v1/modules/"+modID+"/views/"+view+"?record_id=x", nil); r.Code != http.StatusForbidden {
 			t.Fatalf("%s: %d %s", view, r.Code, r.Body)
 		}
@@ -174,39 +121,6 @@ func TestCoreModPay51(t *testing.T) {
 	}
 	if tab := e.page("/tab/agreements", coretest.Staff, url.Values{"state": {"sent"}}); tab.status != http.StatusOK || strings.Count(string(tab.body), "Awaiting client signature") != 1 {
 		t.Fatalf("tab %s", tab.body)
-	}
-}
-
-// MOD-PAY-52: matter_payability.
-func TestCoreModPay52(t *testing.T) {
-	e := newCoreEnv(t, coreitems.LawPayInCore)
-	if rows := e.viewRows("matter_payability", e.matter, coretest.ClientRole); len(rows) != 0 {
-		t.Fatalf("no row expected %+v", rows)
-	}
-	e.replenish(e.matter, e.client, 50000)
-	r := e.oneRow("matter_payability", e.matter, coretest.ClientRole)
-	min, _ := strconv.ParseFloat(manifestDefaults(t)["min_charge_cents"], 64)
-	if r["trust_deposits_enabled"] != true || r["minimum_deposit_cents"] != min {
-		t.Fatalf("on %+v", r)
-	}
-	if res := e.form("/matter/deposits", coretest.Staff, url.Values{"matter_id": {e.matter}, "enabled": {"false"}}); res.status != http.StatusOK {
-		t.Fatalf("off %d %s", res.status, res.body)
-	}
-	if r := e.oneRow("matter_payability", e.matter, coretest.ClientRole); r["trust_deposits_enabled"] != false {
-		t.Fatalf("off %+v", r)
-	}
-	e.replenish(e.matter, e.client, 10000)
-	if r := e.oneRow("matter_payability", e.matter, coretest.ClientRole); r["trust_deposits_enabled"] != false {
-		t.Fatalf("re-enabled %+v", r)
-	}
-	e.form("/matter/deposits", coretest.Staff, url.Values{"matter_id": {e.matter}, "enabled": {"true"}})
-	e.setting("core_trust_account_id", e.newTrustAccount(false))
-	if r := e.oneRow("matter_payability", e.matter, coretest.ClientRole); r["trust_deposits_enabled"] != false {
-		t.Fatalf("trust not ready %+v", r)
-	}
-	e.setting("core_trust_account_id", e.trustAccount)
-	if r := e.oneRow("matter_payability", e.matter, coretest.ClientRole); r["trust_deposits_enabled"] != true {
-		t.Fatalf("trust ready again %+v", r)
 	}
 }
 

@@ -2,6 +2,8 @@ package lawpaydocuseal
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,6 +15,41 @@ import (
 	"github.com/CharitonMedia/togavsu-lawpay-docuseal/adapters"
 	"github.com/CharitonMedia/togavsu-lawpay-docuseal/internal/coreapi"
 )
+
+// str reads the string (or number) at path in a parsed JSON object, or "".
+func str(m map[string]any, path ...string) string {
+	var cur any = m
+	for _, p := range path {
+		obj, ok := cur.(map[string]any)
+		if !ok {
+			return ""
+		}
+		cur = obj[p]
+	}
+	switch v := cur.(type) {
+	case string:
+		return v
+	case json.Number:
+		return v.String()
+	}
+	return ""
+}
+
+// first is the first non-empty str of paths.
+func first(m map[string]any, paths ...[]string) string {
+	for _, p := range paths {
+		if v := str(m, p...); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// DedupeKey is a receipt key: the SHA-256 of the bytes.
+func DedupeKey(body []byte) string {
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])
+}
 
 // DocuSealEvent is the part of a DocuSeal webhook body the module reads.
 type DocuSealEvent struct {

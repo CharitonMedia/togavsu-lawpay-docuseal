@@ -68,11 +68,3 @@ const (
 	hour   = two * three * ten * minute
 	day    = two * two * two * three * hour
 )
-
-// malformedKeep is how many bytes of an unparsable LawPay webhook body a receipt keeps.
-// No setting covers it.
-const malformedKeep = two * two * thousand
-
-// grantFallbackDays is how long a processor grant is kept when its event's expires_at
-// doesn't parse. No setting covers it.
-const grantFallbackDays = one
