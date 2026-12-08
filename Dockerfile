@@ -1,6 +1,6 @@
 # LawPay and DocuSeal module image. The entrypoint serves the module; the same binary
 # packages it with `lawpay-docuseal package`.
-FROM golang:1.22 AS build
+FROM golang:1.27 AS build
 WORKDIR /src
 COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/lawpay-docuseal ./cmd/lawpay-docuseal
