@@ -71,7 +71,8 @@ func TestPGModPay34(t *testing.T) {
 			t.Fatalf("%s: %d %s", name, r.status, r.body)
 		}
 	}
-	if r := e.api(http.MethodPost, "/api/agreements", e.staff, map[string]any{"matter_id": e.matter.ID, "fee_type": "flat",
+	// One active agreement per matter: the save at the limits edits the draft.
+	if r := e.api(http.MethodPost, "/api/agreements", e.staff, map[string]any{"id": id, "fee_type": "flat",
 		"amount_cents": 99999999, "services_description": strings.Repeat("a", 4000)}); r.status != http.StatusOK {
 		t.Fatalf("at the limits: %d %s", r.status, r.body)
 	}
@@ -89,13 +90,17 @@ func TestPGModPay34(t *testing.T) {
 // MOD-PAY-35: an empty billing type is filled; set ones are kept.
 func TestPGModPay35(t *testing.T) {
 	e := newEnv(t)
-	e.draft(e.matter.ID, "flat", 150000)
+	first := e.draft(e.matter.ID, "flat", 150000)
 	m := e.core.MatterRecord(e.matter.ID)
 	if m.BillingType == nil || *m.BillingType != "flat" || m.FlatFeeCents == nil || *m.FlatFeeCents != 150000 {
 		t.Fatalf("matter %+v", m)
 	}
-	// A flat matter with a flat fee keeps it.
-	e.draft(e.matter.ID, "flat", 90000)
+	// A flat matter with a flat fee keeps it. One active agreement per matter, so the
+	// second save edits the draft.
+	if r := e.api(http.MethodPost, "/api/agreements", e.staff, map[string]any{"id": first, "fee_type": "flat", "amount_cents": 90000,
+		"services_description": "Representation in a synthetic dispute."}); r.status != http.StatusOK {
+		t.Fatalf("edit draft: %d %s", r.status, r.body)
+	}
 	if m := e.core.MatterRecord(e.matter.ID); *m.FlatFeeCents != 150000 {
 		t.Fatalf("flat fee %d", *m.FlatFeeCents)
 	}
@@ -110,6 +115,14 @@ func TestPGModPay35(t *testing.T) {
 	e.draft(blank.ID, "hourly", 250000)
 	if m := e.core.MatterRecord(blank.ID); *m.BillingType != "hourly" || m.FlatFeeCents != nil {
 		t.Fatalf("blank matter %+v", m)
+	}
+	// The core writes 0 for a flat matter with no flat fee; that is empty too.
+	flat, none := "flat", int64(0)
+	unset := e.core.AddMatter(e.clientContact.ID, e.attorney.ID)
+	e.core.UpdateMatter(unset.ID, func(m *fakecore.Matter) { m.BillingType, m.FlatFeeCents = &flat, &none })
+	e.draft(unset.ID, "flat", 120000)
+	if m := e.core.MatterRecord(unset.ID); m.FlatFeeCents == nil || *m.FlatFeeCents != 120000 {
+		t.Fatalf("flat matter with no fee %+v", m)
 	}
 }
 
@@ -155,10 +168,10 @@ func TestPGModPay37(t *testing.T) {
 	req := e.ds.Requests[0]
 	c := e.clientContact
 	want := map[string]map[string]string{
-		adapters.RoleClient: {"clientName": c.Given + " " + c.Family, "clientAddress": strings.TrimSpace(c.Line1 + " " + c.Line2),
+		adapters.RoleClient: {"clientName": c.Given + " " + c.Family, "clientAddress": c.Line1 + ", " + c.Line2,
 			"clientCityStateZip": c.City + ", " + c.Region + " " + c.Postal, "clientPhone": c.Phone, "clientEmail": c.Email},
 		adapters.RoleFirm: {"representationDescription": "Representation in a synthetic dispute.", "caseNumber": "CV-2026-0001", "newCase": "Yes",
-			"feeType": "Flat Fee", "feeAmount": "$1,500.00"},
+			"feeType": "Flat Fee", "feeAmount": "$1500.00"},
 	}
 	for _, sub := range req.Submitters {
 		got := map[string]string{}

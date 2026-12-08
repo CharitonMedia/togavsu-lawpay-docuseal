@@ -2,7 +2,7 @@
 // pkg/modulekit/coretest runs the composed core in the test process, the package is built
 // and signed with pkg/modulekit from a generated key, installed and approved as the
 // admin, and the module is served in process with the deployment's token, webhook secret
-// and database login, with the fake LawPay and DocuSeal adapters and a test clock
+// and database login, with the fake DocuSeal adapter and a test clock
 // injected. One test per criterion, TestCoreModPayNN. A criterion whose core items
 // (docs/modules/CORE-CHANGES.md) the pinned core doesn't build yet skips with the items
 // it needs; see internal/coreitems. The fake-core suite in the root package covers the
@@ -243,7 +243,6 @@ type coreEnv struct {
 	t     *testing.T
 	ctx   context.Context
 	c     *coretest.Core
-	lp    *fake.LawPay
 	ds    *fake.DocuSeal
 	clock *testClock
 	tr    *coreTransport
@@ -254,11 +253,10 @@ type coreEnv struct {
 	// mdb is the module's own database login on its own schema.
 	mdb *sql.DB
 
-	tokens       map[string]string
-	secrets      map[string]string
-	trustAccount string
-	matter       string
-	client       string
+	tokens  map[string]string
+	secrets map[string]string
+	matter  string
+	client  string
 }
 
 // newCoreEnv skips unless the pinned core builds items and the install's items, then
@@ -267,12 +265,12 @@ func newCoreEnv(t *testing.T, items ...string) *coreEnv {
 	t.Helper()
 	needCore(t, items...)
 	c := coretest.New(t)
-	e := &coreEnv{t: t, ctx: context.Background(), c: c, lp: fake.NewLawPay(), ds: fake.NewDocuSeal(),
+	e := &coreEnv{t: t, ctx: context.Background(), c: c, ds: fake.NewDocuSeal(),
 		clock: &testClock{t: time.Now().UTC().Truncate(time.Second)}, logs: &logBuf{},
 		tr: &coreTransport{base: c.URL}, tokens: map[string]string{}, matter: c.Open, client: c.ClientContact}
 	c.Serve(modID, func(m coretest.Module) http.Handler {
 		srv := lawpaydocuseal.New(lawpaydocuseal.Config{Core: m.CoreURL, Token: m.Token, WebhookSecret: m.WebhookSecret, DB: m.DB, HTTP: &http.Client{Transport: e.tr},
-			LawPay: e.lp, DocuSeal: e.ds, Clock: e.clock, SkewSeconds: 300, Logf: e.logs.Logf})
+			DocuSeal: e.ds, Clock: e.clock, SkewSeconds: 300, Logf: e.logs.Logf})
 		e.mu.Lock()
 		e.srv = srv
 		e.mu.Unlock()
@@ -286,7 +284,7 @@ func newCoreEnv(t *testing.T, items ...string) *coreEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c.TrustKey("LawPay and DocuSeal test key", pub)
+	c.TrustKey("DocuSeal signing test key", pub)
 	c.Install(signed)
 	c.ApproveAll(modID)
 	e.mdb = c.ModuleDB(modID)
@@ -301,53 +299,35 @@ func (e *coreEnv) server() *lawpaydocuseal.Server {
 }
 
 // configure enters every setting as the admin does on the module's settings page, adds
-// the client's phone and mailing address, and refreshes the module's state.
+// and the client's phone and mailing address.
 func (e *coreEnv) configure() {
 	e.t.Helper()
-	e.trustAccount = e.newTrustAccount(true)
-	e.secrets = map[string]string{"lawpay_secret_key": "sk_" + randHex(), "lawpay_webhook_token": "lwt_" + randHex(),
-		"docuseal_api_key": "dsk_" + randHex(), "docuseal_webhook_token": "dwt_" + randHex()}
+	e.secrets = map[string]string{"docuseal_api_key": "dsk_" + randHex(), "docuseal_webhook_token": "dwt_" + randHex()}
 	st := manifestDefaults(e.t)
 	for k, v := range e.secrets {
 		st[k] = v
 	}
-	st["lawpay_public_key"] = "pk_synthetic"
-	st["lawpay_operating_account_id"] = "acct_operating"
-	st["lawpay_trust_account_id"] = "acct_trust"
-	st["core_trust_account_id"] = e.trustAccount
 	st["docuseal_base_url"] = "https://docuseal.invalid"
 	st["docuseal_template_id"] = "42"
 	st["firm_signer_name"] = "Avery Counsel"
 	st["firm_signer_email"] = "avery@firm.example.test"
 	e.c.Admin.Must(http.StatusOK, http.MethodPut, "/api/v1/modules/"+modID+"/settings", st)
 	e.clientDetails(e.client)
-	if _, err := e.server().RefreshState(e.ctx); err != nil {
-		e.t.Fatal(err)
-	}
 }
 
 // clientDetails gives contact the phone and mailing address Send needs.
 func (e *coreEnv) clientDetails(contact string) {
 	e.t.Helper()
 	e.c.Admin.Must(http.StatusCreated, http.MethodPost, "/api/v1/contact-phones", map[string]any{"contact_id": contact, "label": "mobile",
-		"phone": "(217) 555-0142", "primary": true})
+		"phone": "+12175550142", "primary": true})
 	e.c.Admin.Must(http.StatusCreated, http.MethodPost, "/api/v1/contact-addresses", map[string]any{"contact_id": contact, "label": "home",
-		"primary": true, "line1": "12 Synthetic Lane", "city": "Springfield", "region": "IL", "postal_code": "62701", "country": "US"})
+		"primary": true, "line1": "12 Synthetic Lane", "line2": "Unit 4", "city": "Springfield", "region": "IL", "postal_code": "62701", "country": "US"})
 }
 
-func (e *coreEnv) newTrustAccount(active bool) string {
-	e.t.Helper()
-	body := map[string]any{"bank": "Synthetic Bank", "name": "IOLTA " + randHex(), "iolta": true, "last_four": "4242", "active": active}
-	return jsonStr(e.t, e.c.Admin.Must(http.StatusCreated, http.MethodPost, "/api/v1/trust-accounts", body).JSON, "id")
-}
-
-// setting changes one module setting as the admin and refreshes the module's state.
+// setting changes one module setting as the admin.
 func (e *coreEnv) setting(k, v string) {
 	e.t.Helper()
 	e.c.Admin.Must(http.StatusOK, http.MethodPut, "/api/v1/modules/"+modID+"/settings", map[string]string{k: v})
-	if _, err := e.server().RefreshState(e.ctx); err != nil {
-		e.t.Fatal(err)
-	}
 }
 
 // ctxFor is a context token for who, as the core's frames issue it.
@@ -409,16 +389,6 @@ func (e *coreEnv) form(path, who string, v url.Values) resp {
 	return e.send(http.MethodPost, e.modURL()+path, map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(v.Encode()))
 }
 
-// lawpayHook posts a LawPay webhook to the core's public inbound route (CORE-07).
-func (e *coreEnv) lawpayHook(token string, body []byte) resp {
-	e.t.Helper()
-	target := e.c.URL + "/hooks/" + modID + "/lawpay"
-	if token != "" {
-		target += "?token=" + url.QueryEscape(token)
-	}
-	return e.send(http.MethodPost, target, map[string]string{"Content-Type": "application/json"}, body)
-}
-
 // docusealHook posts a DocuSeal webhook to the core's public inbound route (CORE-07).
 func (e *coreEnv) docusealHook(token string, body []byte) resp {
 	e.t.Helper()
@@ -427,16 +397,6 @@ func (e *coreEnv) docusealHook(token string, body []byte) resp {
 		h["X-Webhook-Token"] = token
 	}
 	return e.send(http.MethodPost, e.c.URL+"/hooks/"+modID+"/docuseal", h, body)
-}
-
-// hook posts a LawPay webhook with the right token and returns the verdict.
-func (e *coreEnv) hook(body []byte) string {
-	e.t.Helper()
-	r := e.lawpayHook(e.secrets["lawpay_webhook_token"], body)
-	if r.status != http.StatusOK {
-		e.t.Fatalf("hook: %d %s", r.status, r.body)
-	}
-	return r.str(e.t, "verdict")
 }
 
 func (e *coreEnv) dsHook(body []byte) resp {
@@ -466,45 +426,6 @@ func (e *coreEnv) text(q string, args ...any) string {
 // deliver pumps and posts the core's queued events to the module.
 func (e *coreEnv) deliver() { e.c.DeliverEvents() }
 
-// pay creates and submits an intent as who and returns the intent and result bodies.
-func (e *coreEnv) pay(who string, req map[string]any, token string) (resp, resp) {
-	e.t.Helper()
-	in := e.api(http.MethodPost, "/api/pay-intents", who, req)
-	if in.status != http.StatusCreated {
-		return in, resp{}
-	}
-	return in, e.api(http.MethodPost, "/api/pay-intents/"+in.str(e.t, "id")+"/submit", who, map[string]string{"token": token})
-}
-
-// staffCharge is a staff Take payment on the open matter that must record.
-func (e *coreEnv) staffCharge(dest string, cents int64, token string) (chargeID, paymentID, lawpayID string) {
-	e.t.Helper()
-	in, res := e.pay(coretest.Staff, map[string]any{"matter_id": e.matter, "amount_cents": cents, "destination": dest}, token)
-	if in.status != http.StatusCreated || res.status != http.StatusOK {
-		e.t.Fatalf("charge: %d %s / %d %s", in.status, in.body, res.status, res.body)
-	}
-	m := res.json(e.t)
-	return m["charge_id"].(string), fmt.Sprint(m["payment_id"]), fmt.Sprint(m["lawpay_charge_id"])
-}
-
-// payment reads a core payment as the admin.
-func (e *coreEnv) payment(id string) map[string]any {
-	e.t.Helper()
-	return e.c.Admin.Must(http.StatusOK, http.MethodGet, "/api/v1/payments/"+id, nil).JSON
-}
-
-// payments lists every core payment as the admin.
-func (e *coreEnv) payments() []map[string]any {
-	e.t.Helper()
-	return list(e.c.Admin.Must(http.StatusOK, http.MethodGet, "/api/v1/payments", nil).JSON)
-}
-
-// trustRows counts core trust ledger rows of entryType ("" for every row).
-func (e *coreEnv) trustRows(entryType string) int {
-	e.t.Helper()
-	return e.c.Count(`SELECT count(*) FROM core.trust_ledger WHERE $1 = '' OR entry_type = $1`, entryType)
-}
-
 // notes counts core notifications of kind, one per recipient.
 func (e *coreEnv) notes(kind string) int {
 	e.t.Helper()
@@ -523,35 +444,16 @@ func (e *coreEnv) noteUsers(kind string) map[string]bool {
 	return out
 }
 
-// invoice bills time on matter, approves and sends the invoice, delivers the events and
-// returns the invoice id and its total.
-func (e *coreEnv) invoice(matter string, increments int) (string, int64) {
+// clientMatter opens a second matter for the client who holds the portal login. The core
+// keeps one fee agreement per matter that isn't void, so a test that needs a second live
+// agreement for that client needs a second matter.
+func (e *coreEnv) clientMatter(name string) string {
 	e.t.Helper()
-	e.c.LogTime(coretest.Staff, matter, increments)
-	drafts := list(e.c.Staff.Must(http.StatusCreated, http.MethodPost, "/api/v1/invoice-drafts", map[string]any{"matter_id": matter}).JSON)
-	if len(drafts) != 1 {
-		e.t.Fatalf("drafts %+v", drafts)
-	}
-	id := drafts[0]["id"].(string)
-	e.c.Attorney.Must(http.StatusOK, http.MethodPost, "/api/v1/invoices/"+id+"/approve", nil)
-	e.c.Attorney.Must(http.StatusOK, http.MethodPost, "/api/v1/invoices/"+id+"/send", map[string]any{"deliver": "email"})
-	e.deliver()
-	return id, e.invoiceCents(id, "total_cents")
-}
-
-func (e *coreEnv) invoiceCents(id, field string) int64 {
-	e.t.Helper()
-	v, _ := e.c.Admin.Must(http.StatusOK, http.MethodGet, "/api/v1/invoices/"+id, nil).JSON[field].(float64)
-	return int64(v)
-}
-
-// replenish has the attorney request a trust replenishment and delivers the event.
-func (e *coreEnv) replenish(matter, contact string, cents int64) string {
-	e.t.Helper()
-	r := e.c.Attorney.Must(http.StatusCreated, http.MethodPost, "/api/v1/trust-replenishment-requests",
-		map[string]any{"matter_id": matter, "client_id": contact, "amount_requested_cents": cents})
-	e.deliver()
-	return jsonStr(e.t, r.JSON, "id")
+	m := jsonStr(e.t, e.c.Admin.Must(http.StatusCreated, http.MethodPost, "/api/v1/matters", map[string]any{"name": name,
+		"practice_area_id": e.c.PracticeArea, "billing_type": "hourly", "responsible_attorney_user_id": e.c.Attorney.ID}).JSON, "id")
+	e.c.Admin.Must(http.StatusCreated, http.MethodPost, "/api/v1/matter-parties", map[string]any{"matter_id": m,
+		"contact_id": e.c.ClientContact, "role": "client", "primary": true})
+	return m
 }
 
 // otherMatter opens a matter for another client contact with a full address, and
@@ -563,12 +465,12 @@ func (e *coreEnv) otherMatter(family string) (string, string) {
 	return m, contact
 }
 
-// viewRows reads a published view as who, through an agent token holding only that
-// view's scope.
+// viewRows reads a published view as who, through who's own session, the way the
+// portal and the staff pages read it. The core refuses a client-owned API token a
+// views scope ("scope exceeds the owner"), so a session is the client's only way in.
 func (e *coreEnv) viewRows(view, record, who string) []map[string]any {
 	e.t.Helper()
-	agent := e.c.AgentToken(who, "views:"+modID+"."+view+":read")
-	r := agent.Do(http.MethodGet, "/api/v1/modules/"+modID+"/views/"+view+"?record_id="+url.QueryEscape(record), nil)
+	r := e.c.As(who).Do(http.MethodGet, "/api/v1/modules/"+modID+"/views/"+view+"?record_id="+url.QueryEscape(record), nil)
 	if r.Code != http.StatusOK {
 		e.t.Fatalf("view %s: %d %s", view, r.Code, r.Body)
 	}
@@ -592,40 +494,6 @@ func (e *coreEnv) openExceptions(kind string) []map[string]any {
 		out = append(out, x.(map[string]any))
 	}
 	return out
-}
-
-// moneyState is what a webhook must not change: core payments and their refunds, and
-// the module's charge and refund rows.
-func (e *coreEnv) moneyState() string {
-	e.t.Helper()
-	var b strings.Builder
-	for _, p := range e.payments() {
-		fmt.Fprintf(&b, "%v%v%v|", p["id"], p["status"], p["refunded_cents"])
-	}
-	b.WriteString(fmt.Sprint(e.trustRows("")))
-	b.WriteString(e.text(`SELECT string_agg(id || state, ',' ORDER BY id) FROM lawpay_charges`))
-	b.WriteString(e.text(`SELECT string_agg(id || state, ',' ORDER BY id) FROM lawpay_refunds`))
-	return b.String()
-}
-
-func (e *coreEnv) refund(who, payment string, cents int64) resp {
-	e.t.Helper()
-	return e.api(http.MethodPost, "/api/refunds", who, map[string]any{"payment_id": payment, "amount_cents": cents})
-}
-
-// refundRows counts a payment's core refunds (core.payment_refunds, CORE-24) in status
-// ("" for any status).
-func (e *coreEnv) refundRows(payment, status string) int {
-	e.t.Helper()
-	return e.c.Count(`SELECT count(*) FROM core.payment_refunds WHERE payment_id = $1 AND ($2 = '' OR status = $2)`, payment, status)
-}
-
-// refundWithRef reports whether a payment has a completed core refund of cents whose
-// reference number is ref.
-func (e *coreEnv) refundWithRef(payment, ref string, cents int64) bool {
-	e.t.Helper()
-	return e.c.Count(`SELECT count(*) FROM core.payment_refunds WHERE payment_id = $1 AND status = 'completed' AND reference_number = $2 AND amount_cents = $3`,
-		payment, ref, cents) == 1
 }
 
 func (e *coreEnv) draft(matter, feeType string, cents int64) string {
@@ -713,7 +581,7 @@ func jsonStr(t *testing.T, m map[string]any, k string) string {
 func serveBare(c *coretest.Core) {
 	c.Serve(modID, func(m coretest.Module) http.Handler {
 		return lawpaydocuseal.New(lawpaydocuseal.Config{Core: m.CoreURL, Token: m.Token, WebhookSecret: m.WebhookSecret, DB: m.DB,
-			LawPay: fake.NewLawPay(), DocuSeal: fake.NewDocuSeal(), SkewSeconds: 300}).Handler()
+			DocuSeal: fake.NewDocuSeal(), SkewSeconds: 300}).Handler()
 	})
 }
 
@@ -744,7 +612,7 @@ func TestCoreInstallRefusesUntrustedOrTampered(t *testing.T) {
 	if r := c.TryInstall(signed); r.Code != http.StatusUnprocessableEntity || r.JSON["code"] != modulekit.CodeUnsigned {
 		t.Fatalf("an untrusted signer: %d %s", r.Code, r.Body)
 	}
-	c.TrustKey("LawPay and DocuSeal test key", pub)
+	c.TrustKey("DocuSeal signing test key", pub)
 	var sp modulekit.SignedPackage
 	if err := json.Unmarshal(signed, &sp); err != nil {
 		t.Fatal(err)
@@ -774,7 +642,7 @@ func TestCoreInstall(t *testing.T) {
 	c := coretest.New(t)
 	serveBare(c)
 	signed, pub := signedPackage(t)
-	c.TrustKey("LawPay and DocuSeal test key", pub)
+	c.TrustKey("DocuSeal signing test key", pub)
 	if r := c.TryInstall(signed); r.Code != http.StatusAccepted {
 		t.Fatalf("install: %d %s", r.Code, r.Body)
 	}
@@ -783,11 +651,11 @@ func TestCoreInstall(t *testing.T) {
 	}
 	c.ApproveAll(modID)
 	dep := c.Last(modID)
-	if dep.Version != "1.0.0" || dep.Secrets["togavsu_api_token"] == "" || dep.Secrets["togavsu_db_schema"] != "mod_lawpay_docuseal" || !c.SchemaExists(modID) {
+	if dep.Version != "2.0.0" || dep.Secrets["togavsu_api_token"] == "" || dep.Secrets["togavsu_db_schema"] != "mod_lawpay_docuseal" || !c.SchemaExists(modID) {
 		t.Fatalf("deployment %+v", dep)
 	}
 	mdb := c.ModuleDB(modID)
-	if _, err := mdb.Exec(`SELECT count(*) FROM lawpay_charges`); err != nil {
+	if _, err := mdb.Exec(`SELECT count(*) FROM signings`); err != nil {
 		t.Fatalf("module login on its schema: %v", err)
 	}
 	if _, err := mdb.Exec(`SELECT 1 FROM core.contacts LIMIT 1`); err == nil || !strings.Contains(err.Error(), "permission denied") {
@@ -797,7 +665,7 @@ func TestCoreInstall(t *testing.T) {
 	if r := c.ModuleClient(modID).Do(http.MethodPost, "/api/v1/modules/"+modID+"/context-tokens/verify", nil, coretest.ContextHeader, tok); r.Code != http.StatusOK || !strings.Contains(r.Body, c.Staff.ID) {
 		t.Fatalf("context verify: %d %s", r.Code, r.Body)
 	}
-	hosts := map[string]string{"lawpay_api_base": "https://lawpay.synthetic.example", "docuseal_base_url": "https://docuseal.synthetic.example"}
+	hosts := map[string]string{"docuseal_base_url": "https://docuseal.synthetic.example"}
 	c.Admin.Must(http.StatusOK, http.MethodPut, "/api/v1/modules/"+modID+"/settings", hosts)
 	// The shipped module has no settings-write permission, including with an admin viewer.
 	for key := range hosts {

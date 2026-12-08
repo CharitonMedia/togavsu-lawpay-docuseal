@@ -30,7 +30,8 @@ func TestFilesMatchPackageDir(t *testing.T) {
 		}
 	}
 	for _, want := range []string{ManifestFile, modulekit.PendingFile, "migrations/0001_lawpay.sql", "migrations/0002_docuseal.sql",
-		"migrations/0003_portal.sql", "migrations/0004_fee_agreement_links.sql", "migrations/0005_payment_refund_link.sql"} {
+		"migrations/0003_portal.sql", "migrations/0004_fee_agreement_links.sql", "migrations/0005_payment_refund_link.sql",
+		"migrations/0006_hold_fee_agreement_links.sql", "migrations/0007_drop_payments.sql"} {
 		if _, ok := embedded[want]; !ok {
 			t.Errorf("package lacks %s", want)
 		}
@@ -74,7 +75,7 @@ func TestBuildSignsWithModulekit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sp.ListingID != ID || sp.Version != "1.0.0" || sp.KeyID != modulekit.KeyID(pub) || sp.Digest != modulekit.Digest(pkg) {
+	if sp.ListingID != ID || sp.Version != "2.0.0" || sp.KeyID != modulekit.KeyID(pub) || sp.Digest != modulekit.Digest(pkg) {
 		t.Fatalf("signed file %+v", sp)
 	}
 	trusted := []modulekit.TrustedKey{modulekit.Trust(pub)}

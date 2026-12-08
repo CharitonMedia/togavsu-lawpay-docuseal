@@ -37,13 +37,62 @@ type Agreement struct {
 
 var feeTypes = map[string]string{"flat": "Flat Fee", "hourly": "Advance Fee", "mixed": "Mixed Fee", "contingency": "Contingency Fee", "pro_bono": "Pro Bono"}
 
+// feeAmount is the fee as Unified writes it on the agreement: $1500.00, no thousands
+// separator.
+func feeAmount(c int64) string {
+	return fmt.Sprintf("$%d.%02d", c/centsPerDollar, c%centsPerDollar)
+}
+
+// endedReasons is the void reason for each signing state that ends a fee agreement
+// without a signature.
+var endedReasons = map[string]string{"declined": "The client declined to sign.", "expired": "The signing expired."}
+
+// releaseEnded voids the core fee agreement of each signing on matter that the client
+// declined or let expire, as the staff member starting a new draft. The core keeps one
+// fee agreement per matter that isn't void, and a module can't void one by itself, so
+// without this a declined or expired agreement would block the matter for good.
+func (s *Server) releaseEnded(ctx context.Context, v viewer, matter string) error {
+	rows, err := s.c.DB.QueryContext(ctx, `SELECT fee_agreement_id, state FROM signings
+		WHERE matter_id = $1 AND state IN ('declined', 'expired') ORDER BY created_at`, matter)
+	if err != nil {
+		return err
+	}
+	type ended struct{ id, state string }
+	var all []ended
+	for rows.Next() {
+		var e ended
+		if err := rows.Scan(&e.id, &e.state); err != nil {
+			rows.Close()
+			return err
+		}
+		all = append(all, e)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, e := range all {
+		fa, err := s.core.GetFeeAgreement(ctx, v.auth(), e.id)
+		if err != nil {
+			return err
+		}
+		if fa.Status == "void" || fa.Status == "signed" {
+			continue
+		}
+		if _, err := s.core.PatchFeeAgreement(ctx, v.auth(), e.id, map[string]any{"status": "void", "void_reason": endedReasons[e.state]}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func closedMatter() *appError {
 	return fail(http.StatusConflict, "matter_closed", "This matter is closed, so its fee agreement is read-only.")
 }
 
 // SaveDraft creates or changes a draft and fills an empty billing type (U12, NULL-only).
 func (s *Server) SaveDraft(ctx context.Context, v viewer, req AgreementRequest) (Agreement, error) {
-	if !v.canCharge() {
+	if !v.canEdit() {
 		return Agreement{}, errForbidden
 	}
 	if _, ok := feeTypes[req.FeeType]; !ok {
@@ -85,6 +134,9 @@ func (s *Server) SaveDraft(ctx context.Context, v viewer, req AgreementRequest) 
 	body := map[string]any{"fee_type": req.FeeType, "amount_cents": req.AmountCents, "services_description": desc}
 	var fa coreapi.FeeAgreement
 	if existing.ID == "" {
+		if err := s.releaseEnded(ctx, v, matter); err != nil {
+			return Agreement{}, err
+		}
 		body["matter_id"] = matter
 		body["status"] = "draft"
 		fa, err = s.core.CreateFeeAgreement(ctx, v.auth(), body)
@@ -107,7 +159,9 @@ func (s *Server) SaveDraft(ctx context.Context, v viewer, req AgreementRequest) 
 		billing = req.FeeType
 		patch["billing_type"] = billing
 	}
-	if billing == "flat" && req.FeeType == "flat" && m.FlatFeeCents == nil && req.AmountCents != nil {
+	// The core writes 0 for a matter with no flat fee, so 0 is empty, as NULL is.
+	noFlatFee := m.FlatFeeCents == nil || *m.FlatFeeCents == zero
+	if billing == "flat" && req.FeeType == "flat" && noFlatFee && req.AmountCents != nil {
 		patch["flat_fee_cents"] = *req.AmountCents
 	}
 	if len(patch) > 0 {
@@ -290,7 +344,7 @@ func (s *Server) Send(ctx context.Context, v viewer, agreementID string) (Signin
 	if !st.DocuSealReady() {
 		return Signing{}, errNoDocuSeal
 	}
-	if !v.canCharge() {
+	if !v.canEdit() {
 		return Signing{}, errForbidden
 	}
 	fa, err := s.core.GetFeeAgreement(ctx, v.auth(), agreementID)
@@ -356,13 +410,17 @@ func (s *Server) Send(ctx context.Context, v viewer, agreementID string) (Signin
 	}
 	amount := ""
 	if fa.AmountCents != nil {
-		amount = dollars(*fa.AmountCents)
+		amount = feeAmount(*fa.AmountCents)
 	}
 	newCaseText := ""
 	if newCase != nil {
 		newCaseText = map[bool]string{true: "Yes", false: "No"}[*newCase]
 	}
-	addr := strings.TrimSpace(d.Address.Line1 + " " + d.Address.Line2)
+	// Unified joins the two street lines with a comma.
+	addr := strings.TrimSpace(d.Address.Line1)
+	if line2 := strings.TrimSpace(d.Address.Line2); line2 != "" {
+		addr += ", " + line2
+	}
 	sub, err := ds.CreateSubmission(bg, adapters.SubmissionRequest{TemplateID: st.TemplateID, ExpireAt: expireAt, Submitters: []adapters.SubmitterRequest{
 		{Role: adapters.RoleClient, Name: contact.Name(), Email: d.Email, SendEmail: false, Fields: []adapters.Field{
 			{Name: "clientName", Value: contact.Name(), ReadOnly: true},
@@ -481,7 +539,7 @@ func (s *Server) invite(ctx context.Context, v viewer, signing, matter, client, 
 
 // Resend mails the same signing link again; no new submission.
 func (s *Server) Resend(ctx context.Context, v viewer, id string) (Signing, error) {
-	if !v.canCharge() {
+	if !v.canEdit() {
 		return Signing{}, errForbidden
 	}
 	g, found, err := s.signingBy(ctx, "id", id)
@@ -512,7 +570,7 @@ func (s *Server) Void(ctx context.Context, v viewer, id, reason string) (Signing
 	if !st.DocuSealReady() {
 		return Signing{}, errNoDocuSeal
 	}
-	if !v.canCharge() {
+	if !v.canEdit() {
 		return Signing{}, errForbidden
 	}
 	reason = strings.TrimSpace(reason)

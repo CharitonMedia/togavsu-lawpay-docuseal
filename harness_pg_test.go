@@ -77,7 +77,6 @@ type env struct {
 	t     *testing.T
 	ctx   context.Context
 	core  *fakecore.Core
-	lp    *fake.LawPay
 	ds    *fake.DocuSeal
 	srv   *Server
 	mod   *httptest.Server
@@ -89,7 +88,6 @@ type env struct {
 	admin, attorney, staff, accountant, client User
 	clientContact                              *fakecore.Contact
 	matter                                     *fakecore.Matter
-	trustAccount                               string
 	secrets                                    map[string]string
 }
 
@@ -133,7 +131,7 @@ func manifestDefaults(t *testing.T) map[string]string {
 	return out
 }
 
-var secretSettings = []string{"lawpay_secret_key", "lawpay_webhook_token", "docuseal_api_key", "docuseal_webhook_token"}
+var secretSettings = []string{"docuseal_api_key", "docuseal_webhook_token"}
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
@@ -174,31 +172,24 @@ func newEnv(t *testing.T) *env {
 	core.SetViewDB(db)
 	cored := httptest.NewServer(core.Handler())
 	t.Cleanup(cored.Close)
-	e := &env{t: t, ctx: ctx, core: core, lp: fake.NewLawPay(), ds: fake.NewDocuSeal(), db: db, clock: clock, logs: &logBuf{}, cored: cored}
-	e.srv = New(Config{Core: cored.URL, Token: core.Token, WebhookSecret: core.Secret, DB: db, LawPay: e.lp, DocuSeal: e.ds,
+	e := &env{t: t, ctx: ctx, core: core, ds: fake.NewDocuSeal(), db: db, clock: clock, logs: &logBuf{}, cored: cored}
+	e.srv = New(Config{Core: cored.URL, Token: core.Token, WebhookSecret: core.Secret, DB: db, DocuSeal: e.ds,
 		Clock: clock, SkewSeconds: 300, Logf: e.logs.Logf})
 	e.mod = httptest.NewServer(e.srv.Handler())
 	t.Cleanup(e.mod.Close)
 	core.ModuleURL = e.mod.URL
 
-	e.trustAccount = core.AddTrustAccount(true)
-	e.secrets = map[string]string{"lawpay_secret_key": "sk_" + randHex(), "lawpay_webhook_token": "lwt_" + randHex(),
-		"docuseal_api_key": "dsk_" + randHex(), "docuseal_webhook_token": "dwt_" + randHex()}
+	e.secrets = map[string]string{"docuseal_api_key": "dsk_" + randHex(), "docuseal_webhook_token": "dwt_" + randHex()}
 	st := manifestDefaults(t)
 	for k, v := range e.secrets {
 		st[k] = v
 	}
-	st["lawpay_public_key"] = "pk_synthetic"
-	st["lawpay_operating_account_id"] = "acct_operating"
-	st["lawpay_trust_account_id"] = "acct_trust"
-	st["core_trust_account_id"] = e.trustAccount
 	st["docuseal_base_url"] = "https://docuseal.invalid"
 	st["docuseal_template_id"] = "42"
 	st["firm_signer_name"] = "Avery Counsel"
 	st["firm_signer_email"] = "avery@firm.example.test"
 	core.SetSettings(st, secretSettings...)
-	core.Approve("views:lawpay-docuseal.invoice_payability:read", "views:lawpay-docuseal.matter_payability:read",
-		"views:lawpay-docuseal.signature_requests:read")
+	core.Approve("views:lawpay-docuseal.signature_requests:read")
 
 	mk := func(contact string, roles ...string) User {
 		u := core.AddUser(contact, roles...)
@@ -208,9 +199,6 @@ func newEnv(t *testing.T) *env {
 	e.clientContact = core.AddContact("Jordan", "Client")
 	e.client = mk(e.clientContact.ID, "client")
 	e.matter = core.AddMatter(e.clientContact.ID, e.attorney.ID)
-	if _, err := e.srv.RefreshState(ctx); err != nil {
-		t.Fatal(err)
-	}
 	return e
 }
 
@@ -244,9 +232,6 @@ func (e *env) newClient(name string) (User, *fakecore.Matter) {
 
 func (e *env) setting(k, v string) {
 	e.core.SetSettings(map[string]string{k: v})
-	if _, err := e.srv.RefreshState(e.ctx); err != nil {
-		e.t.Fatal(err)
-	}
 }
 
 type resp struct {
@@ -314,16 +299,6 @@ func (e *env) form(path string, u User, v url.Values) resp {
 	return e.do(http.MethodPost, e.mod.URL+path, map[string]string{"Content-Type": "application/x-www-form-urlencoded"}, []byte(v.Encode()))
 }
 
-// lawpayHook posts a LawPay webhook through the core's public inbound route.
-func (e *env) lawpayHook(token string, body []byte) resp {
-	e.t.Helper()
-	target := e.cored.URL + "/hooks/lawpay-docuseal/lawpay"
-	if token != "" {
-		target += "?token=" + url.QueryEscape(token)
-	}
-	return e.do(http.MethodPost, target, map[string]string{"Content-Type": "application/json"}, body)
-}
-
 // docusealHook posts a DocuSeal webhook through the core's public inbound route.
 func (e *env) docusealHook(token string, body []byte) resp {
 	e.t.Helper()
@@ -350,28 +325,6 @@ func (e *env) text(q string, args ...any) string {
 		e.t.Fatalf("%s: %v", q, err)
 	}
 	return s.String
-}
-
-// pay creates and submits an intent and returns the intent and result bodies.
-func (e *env) pay(u User, req map[string]any, token string) (resp, resp) {
-	e.t.Helper()
-	in := e.api(http.MethodPost, "/api/pay-intents", u, req)
-	if in.status != http.StatusCreated {
-		return in, resp{}
-	}
-	id := in.str(e.t, "id")
-	return in, e.api(http.MethodPost, "/api/pay-intents/"+id+"/submit", u, map[string]string{"token": token})
-}
-
-// staffCharge is a staff Take payment that must record.
-func (e *env) staffCharge(dest string, cents int64, token string) (chargeID, paymentID, lawpayID string) {
-	e.t.Helper()
-	in, res := e.pay(e.staff, map[string]any{"matter_id": e.matter.ID, "amount_cents": cents, "destination": dest}, token)
-	if in.status != http.StatusCreated || res.status != http.StatusOK {
-		e.t.Fatalf("charge: %d %s / %d %s", in.status, in.body, res.status, res.body)
-	}
-	m := res.json(e.t)
-	return m["charge_id"].(string), fmt.Sprint(m["payment_id"]), fmt.Sprint(m["lawpay_charge_id"])
 }
 
 // viewRows reads a published view through the core as the viewer.

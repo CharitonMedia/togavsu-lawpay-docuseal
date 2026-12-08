@@ -63,15 +63,32 @@ func TestSkipNeedsCore24ForTheInstall(t *testing.T) {
 	if why := Skip(); why != "needs CORE-24 for the install" {
 		t.Fatalf("Skip() = %q", why)
 	}
-	if why := Skip("CORE-23"); why != "needs CORE-24 for the install" {
-		t.Fatalf("Skip(CORE-23) = %q", why)
+	if why := Skip("CORE-25"); why != "needs CORE-24 for the install" {
+		t.Fatalf("Skip(CORE-25) = %q", why)
 	}
 	Unbuilt = map[string]string{}
-	if why := Skip("CORE-23"); why != "" {
+	if why := Skip("CORE-25"); why != "" {
 		t.Fatalf("with every item built: %q", why)
 	}
 	Unbuilt = map[string]string{"CORE-01": "x", "CORE-24": "y"}
 	if why := Skip("CORE-01"); !strings.HasPrefix(why, "needs CORE-01; the install needs CORE-24") {
 		t.Fatalf("Skip(CORE-01) = %q", why)
+	}
+}
+
+// Unbuilt follows the pinned core: an item the core lists as built is never counted as
+// unbuilt, so moving the pin can't leave criteria skipping for items that have landed.
+func TestUnbuiltFollowsTheCore(t *testing.T) {
+	for _, item := range modulekit.Accepts().CoreItems {
+		if _, ok := Unbuilt[item]; ok {
+			t.Errorf("the core builds %s, but Unbuilt still counts it", item)
+		}
+	}
+	got := unbuilt([]string{"CORE-01"})
+	if _, ok := got["CORE-01"]; ok {
+		t.Errorf("an accepted item is unbuilt: %v", got)
+	}
+	if _, ok := got["CORE-24"]; !ok {
+		t.Errorf("an item the core doesn't list is built: %v", got)
 	}
 }

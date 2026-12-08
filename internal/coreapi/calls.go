@@ -17,8 +17,8 @@ type ViewerInfo struct {
 	Roles    []string `json:"roles"`
 	Module   string   `json:"module"`
 	MatterID *string  `json:"matter_id"`
-	// ContactID is a client viewer's linked contact. The verify answer must carry it for
-	// client tokens; no CORE item names it yet (see the README's core gaps).
+	// ContactID is a client viewer's linked contact. The core's verify answer doesn't
+	// carry it, so the module reads it with MyContact (getMeContact).
 	ContactID string `json:"contact_id"`
 }
 
@@ -52,6 +52,15 @@ func (c *Client) Verify(ctx context.Context, token string) (ViewerInfo, error) {
 	var v ViewerInfo
 	err := c.Do(ctx, http.MethodPost, Path("/api/v1/modules", c.Module, "context-tokens", "verify"), Viewer(token), nil, &v)
 	return v, err
+}
+
+// MyContact reads a client viewer's linked contact (getMeContact, profile:read).
+func (c *Client) MyContact(ctx context.Context, a Auth) (string, error) {
+	var out struct {
+		ContactID string `json:"contact_id"`
+	}
+	err := c.Do(ctx, http.MethodGet, "/api/v1/me/contact", a, nil, &out)
+	return out.ContactID, err
 }
 
 // SettingValue is one module setting as the module's own token reads it (secrets included).
@@ -247,6 +256,12 @@ type Details struct {
 	Address      ContactAddress
 }
 
+// current is true for a detail row with no end: the core writes "" there, and null is
+// read the same way.
+func current(effectiveTo *string) bool {
+	return effectiveTo == nil || *effectiveTo == ""
+}
+
 // ContactDetails reads a contact's current primary email, phone and address.
 func (c *Client) ContactDetails(ctx context.Context, a Auth, contact string) (Details, error) {
 	q := "?" + url.Values{"contact_id": {contact}}.Encode()
@@ -256,7 +271,7 @@ func (c *Client) ContactDetails(ctx context.Context, a Auth, contact string) (De
 		return d, err
 	}
 	for _, e := range emails.Data {
-		if e.EffectiveTo == nil && (e.Primary || d.Email == "") {
+		if current(e.EffectiveTo) && (e.Primary || d.Email == "") {
 			d.Email = e.Email
 		}
 	}
@@ -265,7 +280,7 @@ func (c *Client) ContactDetails(ctx context.Context, a Auth, contact string) (De
 		return d, err
 	}
 	for _, p := range phones.Data {
-		if p.EffectiveTo == nil && (p.Primary || d.Phone == "") {
+		if current(p.EffectiveTo) && (p.Primary || d.Phone == "") {
 			d.Phone = p.E164
 		}
 	}
@@ -275,197 +290,11 @@ func (c *Client) ContactDetails(ctx context.Context, a Auth, contact string) (De
 	}
 	found := false
 	for _, ad := range addrs.Data {
-		if ad.EffectiveTo == nil && (ad.Primary || !found) {
+		if current(ad.EffectiveTo) && (ad.Primary || !found) {
 			d.Address, found = ad, true
 		}
 	}
 	return d, nil
-}
-
-// Invoice is the core invoice fields the module reads.
-type Invoice struct {
-	ID              string `json:"id"`
-	MatterID        string `json:"matter_id"`
-	Number          string `json:"number"`
-	Status          string `json:"status"`
-	TotalCents      int64  `json:"total_cents"`
-	AmountPaidCents int64  `json:"amount_paid_cents"`
-	BalanceDueCents int64  `json:"balance_due_cents"`
-}
-
-// GetInvoice reads an invoice (as the viewer, or as the books reader on a service call).
-func (c *Client) GetInvoice(ctx context.Context, a Auth, id string) (Invoice, error) {
-	var inv Invoice
-	err := c.Do(ctx, http.MethodGet, Path("/api/v1/invoices", id), a, nil, &inv)
-	return inv, err
-}
-
-// Invoices lists a matter's invoices.
-func (c *Client) Invoices(ctx context.Context, a Auth, matter string) ([]Invoice, error) {
-	var p page[Invoice]
-	err := c.Do(ctx, http.MethodGet, "/api/v1/invoices?"+url.Values{"matter_id": {matter}}.Encode(), a, nil, &p)
-	return p.Data, err
-}
-
-// Payment is the core payment.
-type Payment struct {
-	ID              string  `json:"id"`
-	CreatedAt       string  `json:"created_at"`
-	ContactID       string  `json:"contact_id"`
-	MatterID        string  `json:"matter_id"`
-	AmountCents     int64   `json:"amount_cents"`
-	Destination     string  `json:"destination"`
-	Method          string  `json:"method"`
-	ReferenceNumber string  `json:"reference_number"`
-	Status          string  `json:"status"`
-	InvoiceID       *string `json:"invoice_id"`
-	TrustAccountID  *string `json:"trust_account_id"`
-	TrustEntryID    *string `json:"trust_entry_id"`
-	Source          string  `json:"source"`
-	RefundedCents   int64   `json:"refunded_cents"`
-	RefundState     string  `json:"refund_state"`
-}
-
-// GetPayment reads a payment.
-func (c *Client) GetPayment(ctx context.Context, a Auth, id string) (Payment, error) {
-	var p Payment
-	err := c.Do(ctx, http.MethodGet, Path("/api/v1/payments", id), a, nil, &p)
-	return p, err
-}
-
-// Payments lists payments with the query (matter_id, status, ...).
-func (c *Client) Payments(ctx context.Context, a Auth, q url.Values) ([]Payment, error) {
-	var p page[Payment]
-	err := c.Do(ctx, http.MethodGet, "/api/v1/payments?"+q.Encode(), a, nil, &p)
-	return p.Data, err
-}
-
-// Initialization is the core's processor initialization.
-type Initialization struct {
-	ID        string `json:"id"`
-	PaymentID string `json:"payment_id"`
-	Status    string `json:"status"`
-	ExpiresAt string `json:"expires_at"`
-}
-
-// InitiateProcessor asks the core to authorize this module for one payment (CORE-23).
-func (c *Client) InitiateProcessor(ctx context.Context, a Auth, body map[string]any) (Initialization, error) {
-	var in Initialization
-	err := c.Do(ctx, http.MethodPost, "/api/v1/payments/processor-initializations", a, body, &in)
-	return in, err
-}
-
-// CreatePayment records a payment.
-func (c *Client) CreatePayment(ctx context.Context, a Auth, body map[string]any) (Payment, error) {
-	var p Payment
-	err := c.Do(ctx, http.MethodPost, "/api/v1/payments", a, body, &p)
-	return p, err
-}
-
-// PaymentStatus moves a pending payment to completed or failed.
-func (c *Client) PaymentStatus(ctx context.Context, a Auth, id, status string) (Payment, error) {
-	var p Payment
-	err := c.Do(ctx, http.MethodPost, Path("/api/v1/payments", id, "status"), a, map[string]string{"status": status}, &p)
-	return p, err
-}
-
-// Refund is the core payment refund (CORE-24).
-type Refund struct {
-	ID              string `json:"id"`
-	PaymentID       string `json:"payment_id"`
-	AmountCents     int64  `json:"amount_cents"`
-	Reason          string `json:"reason"`
-	ReferenceNumber string `json:"reference_number"`
-	Status          string `json:"status"`
-	Source          string `json:"source"`
-}
-
-// CreateRefund creates a refund on a payment.
-func (c *Client) CreateRefund(ctx context.Context, a Auth, payment string, body map[string]any) (Refund, error) {
-	var r Refund
-	err := c.Do(ctx, http.MethodPost, Path("/api/v1/payments", payment, "refunds"), a, body, &r)
-	return r, err
-}
-
-// RefundStatus moves a pending refund to completed or failed.
-func (c *Client) RefundStatus(ctx context.Context, a Auth, payment, refund, status string, extra map[string]any) (Refund, error) {
-	body := map[string]any{"status": status}
-	for k, v := range extra {
-		body[k] = v
-	}
-	var r Refund
-	err := c.Do(ctx, http.MethodPost, Path("/api/v1/payments", payment, "refunds", refund, "status"), a, body, &r)
-	return r, err
-}
-
-// Refunds lists a payment's refunds.
-func (c *Client) Refunds(ctx context.Context, a Auth, payment string) ([]Refund, error) {
-	var p page[Refund]
-	err := c.Do(ctx, http.MethodGet, Path("/api/v1/payments", payment, "refunds"), a, nil, &p)
-	return p.Data, err
-}
-
-// TrustAccount is a core trust account.
-type TrustAccount struct {
-	ID     string `json:"id"`
-	Name   string `json:"name"`
-	Active bool   `json:"active"`
-}
-
-// GetTrustAccount reads a trust account.
-func (c *Client) GetTrustAccount(ctx context.Context, a Auth, id string) (TrustAccount, error) {
-	var t TrustAccount
-	err := c.Do(ctx, http.MethodGet, Path("/api/v1/trust-accounts", id), a, nil, &t)
-	return t, err
-}
-
-// Balances are a matter's, client's and account's trust balances.
-type Balances struct {
-	MatterCents  int64 `json:"matter_cents"`
-	ClientCents  int64 `json:"client_cents"`
-	AccountCents int64 `json:"account_cents"`
-}
-
-// TrustBalances reads the trust balance for a matter and client.
-func (c *Client) TrustBalances(ctx context.Context, a Auth, matter, client, account string) (Balances, error) {
-	q := url.Values{"matter_id": {matter}, "client_id": {client}}
-	if account != "" {
-		q.Set("trust_account_id", account)
-	}
-	var p page[Balances]
-	if err := c.Do(ctx, http.MethodGet, "/api/v1/trust/balances?"+q.Encode(), a, nil, &p); err != nil {
-		return Balances{}, err
-	}
-	if len(p.Data) == 0 {
-		return Balances{}, nil
-	}
-	return p.Data[0], nil
-}
-
-// Replenishment is a trust replenishment request. A client read carries amount_cents (the
-// CORE-12 allowlist); a staff read carries amount_requested_cents.
-type Replenishment struct {
-	ID                   string `json:"id"`
-	MatterID             string `json:"matter_id"`
-	ClientID             string `json:"client_id"`
-	AmountCents          int64  `json:"amount_cents"`
-	AmountRequestedCents int64  `json:"amount_requested_cents"`
-	Status               string `json:"status"`
-}
-
-// Amount is the requested amount from either read.
-func (r Replenishment) Amount() int64 {
-	if r.AmountCents > zero {
-		return r.AmountCents
-	}
-	return r.AmountRequestedCents
-}
-
-// GetReplenishment reads a replenishment request.
-func (c *Client) GetReplenishment(ctx context.Context, a Auth, id string) (Replenishment, error) {
-	var r Replenishment
-	err := c.Do(ctx, http.MethodGet, Path("/api/v1/trust-replenishment-requests", id), a, nil, &r)
-	return r, err
 }
 
 // ClientAccess is a client's portal access (CORE-14).
@@ -549,7 +378,8 @@ func (c *Client) Event(ctx context.Context, a Auth, action, recordType, recordID
 // Notify sends a notification to an audience on a matter (CORE-03). matter may be empty for
 // the admins audience.
 func (c *Client) Notify(ctx context.Context, a Auth, kind, title, link, audience, matter string) error {
-	body := map[string]any{"kind": kind, "title": title, "link": link, "audience": audience}
+	// The core takes the full kind: the module id, a dot and the manifest's kind (CORE-03).
+	body := map[string]any{"kind": c.Module + "." + kind, "title": title, "link": link, "audience": audience}
 	if matter != "" {
 		body["matter_id"] = matter
 	}
@@ -576,50 +406,6 @@ func (c *Client) Mail(ctx context.Context, a Auth, matter string, contacts []str
 	}
 	err := c.Do(ctx, http.MethodPost, "/api/v1/mail/messages", a, body, &out)
 	return out.Results, err
-}
-
-// ConflictCheck is a conflict check with its hits' decisions.
-type ConflictCheck struct {
-	ID       string `json:"id"`
-	MatterID string `json:"matter_id"`
-	Hits     []struct {
-		ID       string  `json:"id"`
-		Decision *string `json:"decision"`
-	} `json:"hits"`
-}
-
-// NoGo reports whether any hit was decided no_go.
-func (c ConflictCheck) NoGo() bool {
-	for _, h := range c.Hits {
-		if h.Decision != nil && *h.Decision == "no_go" {
-			return true
-		}
-	}
-	return false
-}
-
-// GetConflictCheck reads a conflict check.
-func (c *Client) GetConflictCheck(ctx context.Context, a Auth, id string) (ConflictCheck, error) {
-	var cc ConflictCheck
-	err := c.Do(ctx, http.MethodGet, Path("/api/v1/conflict-checks", id), a, nil, &cc)
-	return cc, err
-}
-
-// BooksMatter is the books reader's matter (CORE-02).
-type BooksMatter struct {
-	ID                        string  `json:"id"`
-	Number                    string  `json:"number"`
-	Name                      string  `json:"name"`
-	Status                    string  `json:"status"`
-	ClientContactID           string  `json:"client_contact_id"`
-	ResponsibleAttorneyUserID *string `json:"responsible_attorney_user_id"`
-}
-
-// GetBooksMatter reads a matter as the books reader.
-func (c *Client) GetBooksMatter(ctx context.Context, id string) (BooksMatter, error) {
-	var m BooksMatter
-	err := c.Do(ctx, http.MethodGet, Path("/api/v1/books/matters", id), Service, nil, &m)
-	return m, err
 }
 
 // BooksProfile is the firm's books profile (CORE-02).

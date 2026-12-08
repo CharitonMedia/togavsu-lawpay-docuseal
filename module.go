@@ -1,13 +1,13 @@
-// Package lawpaydocuseal is the LawPay and DocuSeal module for Togavsu: LawPay card and ACH
-// payments into the firm's operating and trust accounts, full and partial refunds,
-// reconciliation of LawPay against the core, and DocuSeal e-signature for fee agreements.
+// Package lawpaydocuseal is the DocuSeal signing module for Togavsu (module id
+// lawpay-docuseal): DocuSeal e-signature for fee agreements, with the signed PDF filed on
+// the matter. It touches no payments. Card and bank payments, refunds and payment fixes
+// run through the LawPay built into the core and the LawPay dashboard.
 //
 // The module runs in its own container. It reaches core records only through the core API,
 // with its own module token plus the viewer's context token on interactive calls, a
-// core-issued task authorization on background writes, and service calls (the books reader)
-// on background reads. Money never moves outside the core: a LawPay charge becomes a core
-// payment and a LawPay refund becomes a core payment refund. Its own records live in schema
-// mod_lawpay_docuseal, linked to core ids by ON DELETE RESTRICT foreign keys.
+// core-issued file publication grant for the signed copy, and service calls on background
+// reads. Its own records live in schema mod_lawpay_docuseal, linked to core ids by ON
+// DELETE RESTRICT foreign keys.
 //
 // Packaging and signing go through the core's public module kit (pkg/modulekit): Build
 // holds back the parts package/pending.yaml lists that the pinned core refuses, then checks

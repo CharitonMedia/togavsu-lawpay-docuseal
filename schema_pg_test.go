@@ -7,18 +7,16 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgconn"
-
-	"github.com/CharitonMedia/togavsu-lawpay-docuseal/fake"
 )
 
 // Deleting a core record the module's rows point at fails, and the error names the
 // module table (ON DELETE RESTRICT).
 func TestPGRestrictForeignKeys(t *testing.T) {
 	e := newEnv(t)
-	e.staffCharge("operating", 5000, fake.CardToken)
+	e.sent()
 	_, err := e.db.Exec(`DELETE FROM core.matters WHERE id = $1`, e.matter.ID)
 	var pe *pgconn.PgError
-	if !errors.As(err, &pe) || pe.Code != "23503" || !strings.Contains(pe.Detail+pe.Message, "lawpay_charges") {
+	if !errors.As(err, &pe) || pe.Code != "23503" || !strings.Contains(pe.Detail+pe.Message, "signings") {
 		t.Fatalf("delete: %v", err)
 	}
 }
@@ -49,26 +47,56 @@ func TestPGMigrationsShape(t *testing.T) {
 	if core == 0 {
 		t.Fatal("no foreign keys to core found")
 	}
-	// The keys the trailing migrations 0004 and 0005 add once their core items land.
-	for _, k := range [][2]string{{"agreement_details_fee_agreement_id_fkey", "core.fee_agreements"},
-		{"signings_fee_agreement_id_fkey", "core.fee_agreements"}, {"lawpay_refunds_core_refund_id_fkey", "core.payment_refunds"}} {
-		if n := e.count(`SELECT count(*) FROM pg_constraint WHERE conname = $1 AND contype = 'f' AND confdeltype = 'r'
-			AND confrelid = $2::regclass AND connamespace = (SELECT oid FROM pg_namespace WHERE nspname = current_schema())`, k[0], k[1]); n != 1 {
-			t.Errorf("foreign key %s to %s missing", k[0], k[1])
+	// 0006 holds back the fee agreement keys 0004 adds: the core doesn't write
+	// core.fee_agreements, so they would refuse every draft.
+	for _, k := range []string{"agreement_details_fee_agreement_id_fkey", "signings_fee_agreement_id_fkey"} {
+		if n := e.count(`SELECT count(*) FROM pg_constraint WHERE conname = $1 AND connamespace = (SELECT oid FROM pg_namespace WHERE nspname = current_schema())`, k); n != 0 {
+			t.Errorf("foreign key %s is still there", k)
 		}
 	}
-	for _, v := range []string{"invoice_payability", "matter_payability", "signature_requests"} {
-		if n := e.count(`SELECT count(*) FROM information_schema.views WHERE table_schema = current_schema() AND table_name = $1`, v); n != 1 {
-			t.Errorf("view %s missing", v)
-		}
+	if n := e.count(`SELECT count(*) FROM information_schema.views WHERE table_schema = current_schema() AND table_name = 'signature_requests'`); n != 1 {
+		t.Error("view signature_requests missing")
 	}
 }
 
-var statementRe = regexp.MustCompile(`(?s)^(CREATE TABLE|CREATE INDEX|CREATE UNIQUE INDEX|CREATE VIEW|ALTER TABLE \w+ ADD CONSTRAINT \w+\s+FOREIGN KEY)\s`)
+// Migration 0007 drops the payment half: its tables, its views and the payment columns
+// of exceptions, and keeps the signing records and one open exception per signing kind.
+func TestPGDropPayments(t *testing.T) {
+	e := newEnv(t)
+	for _, tbl := range []string{"lawpay_charges", "lawpay_refunds", "lawpay_webhook_receipts", "processor_grants", "module_state",
+		"payable_invoices", "matter_deposits", "invoice_payability", "matter_payability"} {
+		if n := e.count(`SELECT count(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1`, tbl); n != 0 {
+			t.Errorf("%s is still there", tbl)
+		}
+	}
+	for _, col := range []string{"charge_id", "refund_id"} {
+		if n := e.count(`SELECT count(*) FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'exceptions' AND column_name = $1`, col); n != 0 {
+			t.Errorf("exceptions.%s is still there", col)
+		}
+	}
+	for _, tbl := range []string{"signings", "agreement_details", "docuseal_webhook_receipts", "exceptions", "received_events"} {
+		if n := e.count(`SELECT count(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = $1`, tbl); n != 1 {
+			t.Errorf("%s is gone", tbl)
+		}
+	}
+	if n := e.count(`SELECT count(*) FROM pg_indexes WHERE schemaname = current_schema() AND indexname = 'exceptions_one_open_signing'`); n != 1 {
+		t.Fatal("exceptions_one_open_signing missing")
+	}
+	ins := `INSERT INTO exceptions (id, kind, signing_id, transaction_id, detail, status, created_at) VALUES ($1, 'signed_pdf_failed', 's1', '', 'x', 'open', now())`
+	if _, err := e.db.Exec(ins, "e1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.db.Exec(ins, "e2"); err == nil {
+		t.Fatal("a second open exception for the same signing was stored")
+	}
+}
 
-// Migrations hold only CREATE TABLE, INDEX and VIEW statements, and the foreign keys to
+var statementRe = regexp.MustCompile(`(?s)^((CREATE TABLE|CREATE INDEX|CREATE UNIQUE INDEX|CREATE VIEW|ALTER TABLE \w+ ADD CONSTRAINT \w+\s+FOREIGN KEY)\s|(ALTER TABLE \w+ DROP (CONSTRAINT|COLUMN) IF EXISTS|DROP (TABLE|VIEW|INDEX) IF EXISTS) \w+$)`)
+
+// Migrations hold only CREATE TABLE, INDEX and VIEW statements, the foreign keys to
 // core records that wait on a core item, added in their own trailing migration
-// (package/pending.yaml).
+// (package/pending.yaml), the drop of such a key the core can't back yet, and the plain
+// drops (no CASCADE, no row writes) that take the payment half out in 0007.
 func TestMigrationsOnlyCreate(t *testing.T) {
 	files, err := Files()
 	if err != nil {

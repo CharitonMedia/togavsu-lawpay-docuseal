@@ -24,24 +24,6 @@ func parse(t *testing.T, b []byte) map[string]any {
 	return m
 }
 
-func TestExtractCandidates(t *testing.T) {
-	charge := ExtractCandidates(parse(t, fake.ChargeWebhook(adapters.Transaction{ID: "ch_1", Status: "COMPLETED", MethodType: "card"})))
-	if charge.TransactionID != "ch_1" || charge.Type != "CHARGE" || charge.Status != "COMPLETED" || charge.LooksLikeRefund() {
-		t.Fatalf("charge %+v", charge)
-	}
-	refund := ExtractCandidates(parse(t, fake.RefundWebhook(adapters.Transaction{ID: "rf_1", Status: "COMPLETED", ChargeID: "ch_1"})))
-	if refund.TransactionID != "rf_1" || refund.ChargeID != "ch_1" || !refund.LooksLikeRefund() {
-		t.Fatalf("refund %+v", refund)
-	}
-	nested := ExtractCandidates(parse(t, []byte(`{"event":"transaction.refunded","data":{"transaction":{"id":"tx_9","type":"charge"}}}`)))
-	if nested.TransactionID != "tx_9" || !nested.LooksLikeRefund() {
-		t.Fatalf("nested %+v", nested)
-	}
-	if c := ExtractCandidates(nil); c.TransactionID != "" || c.LooksLikeRefund() {
-		t.Fatalf("empty %+v", c)
-	}
-}
-
 func TestDedupeKey(t *testing.T) {
 	a, b := DedupeKey([]byte(`{"a":1}`)), DedupeKey([]byte(`{"a": 1}`))
 	if a == b || a != DedupeKey([]byte(`{"a":1}`)) || len(a) != 64 {
@@ -127,8 +109,5 @@ func TestMoney(t *testing.T) {
 		if got := dollars(c); got != want {
 			t.Errorf("dollars(%d) = %s", c, got)
 		}
-	}
-	if plainDollars(125005) != "1250.05" || plainDollars(0) != "0.00" {
-		t.Fatal("plainDollars")
 	}
 }
