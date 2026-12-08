@@ -12,11 +12,12 @@ import (
 
 	"github.com/CharitonMedia/togavsu-lawpay-docuseal/adapters"
 	"github.com/CharitonMedia/togavsu-lawpay-docuseal/fake"
+	"github.com/CharitonMedia/togavsu-lawpay-docuseal/internal/coreitems"
 )
 
 // MOD-PAY-48: invoice_payability through an invoice's life.
 func TestCoreModPay48(t *testing.T) {
-	e := newCoreEnv(t, "CORE-01", "CORE-02", "CORE-07", "CORE-10", "CORE-23")
+	e := newCoreEnv(t, "CORE-01", "CORE-02", "CORE-07", "CORE-10", "CORE-23", coreitems.LawPayInCore)
 	inv, total := e.invoice(e.matter, 5)
 	if n := e.count(`SELECT count(*) FROM payable_invoices WHERE invoice_id = $1`, inv); n != 1 {
 		t.Fatalf("rows %d", n)
@@ -94,7 +95,8 @@ func TestCoreModPay49(t *testing.T) {
 	if s := status(); s != "completed" {
 		t.Fatalf("completed %v", s)
 	}
-	a3 := e.draft(e.matter, "flat", 90000)
+	// The executed agreement stays active on its matter, so the void runs on a second one.
+	a3 := e.draft(e.clientMatter("Sample v. Placeholder (second)"), "flat", 90000)
 	g3 := e.api(http.MethodPost, "/api/agreements/"+a3+"/send", coretest.Staff, nil).json(t)
 	file3 := g3["sent_file_id"].(string)
 	var during any
@@ -104,6 +106,14 @@ func TestCoreModPay49(t *testing.T) {
 	if during != "void" || e.oneRow("signature_requests", file3, coretest.ClientRole)["status"] != "void" {
 		t.Fatalf("void %v", during)
 	}
+}
+
+// MOD-PAY-49, the unshared part: a client can't read a signing whose file the firm
+// stopped sharing; staff still can.
+func TestCoreModPay49Unshared(t *testing.T) {
+	e := newCoreEnv(t, "CORE-07", "CORE-09", "CORE-10", "CORE-14", coreitems.ViewFileSharing)
+	_, g := e.sent()
+	file := g["sent_file_id"].(string)
 	e.c.Admin.Must(http.StatusOK, http.MethodPatch, "/api/v1/files/"+file, map[string]any{"shared_with_client": false})
 	if rows := e.viewRows("signature_requests", file, coretest.ClientRole); len(rows) != 0 {
 		t.Fatalf("unshared %+v", rows)
@@ -130,11 +140,18 @@ func TestCoreModPay51(t *testing.T) {
 	e := newCoreEnv(t, "CORE-07", "CORE-14")
 	_, a := e.sent()
 	e.dsHook(e.ds.Sign(e.ds.Last().ID, adapters.RoleClient, e.clock.Now()))
-	b := e.draft(e.matter, "hourly", 200000)
-	e.api(http.MethodPost, "/api/agreements/"+b+"/send", coretest.Staff, nil)
-	walled, _ := e.otherMatter("Sato")
+	// The core allows one active fee agreement per matter, so the second one waiting
+	// on the client is on a second matter.
+	second := e.clientMatter("Sample v. Placeholder (second)")
+	b := e.draft(second, "hourly", 200000)
+	if r := e.api(http.MethodPost, "/api/agreements/"+b+"/send", coretest.Staff, nil); r.status != http.StatusOK {
+		t.Fatalf("send b: %d %s", r.status, r.body)
+	}
+	walled := e.clientMatter("Sample v. Placeholder (walled)")
 	c := e.draft(walled, "flat", 50000)
-	e.api(http.MethodPost, "/api/agreements/"+c+"/send", coretest.Staff, nil)
+	if r := e.api(http.MethodPost, "/api/agreements/"+c+"/send", coretest.Staff, nil); r.status != http.StatusOK {
+		t.Fatalf("send c: %d %s", r.status, r.body)
+	}
 	e.c.Wall(walled, e.c.Attorney)
 	counts := func(who string) (any, any) {
 		m := e.api(http.MethodGet, "/api/widgets/awaiting-signature", who, nil).json(t)["counts"].(map[string]any)
@@ -162,7 +179,7 @@ func TestCoreModPay51(t *testing.T) {
 
 // MOD-PAY-52: matter_payability.
 func TestCoreModPay52(t *testing.T) {
-	e := newCoreEnv(t)
+	e := newCoreEnv(t, coreitems.LawPayInCore)
 	if rows := e.viewRows("matter_payability", e.matter, coretest.ClientRole); len(rows) != 0 {
 		t.Fatalf("no row expected %+v", rows)
 	}
@@ -196,7 +213,7 @@ func TestCoreModPay52(t *testing.T) {
 // MOD-PAY-53: decline and expiry.
 func TestCoreModPay53(t *testing.T) {
 	e := newCoreEnv(t, "CORE-03", "CORE-07", "CORE-14")
-	_, g := e.sent()
+	declined, g := e.sent()
 	file := g["sent_file_id"].(string)
 	if !e.ds.Requests[0].ExpireAt.IsZero() || e.oneRow("signature_requests", file, coretest.ClientRole)["expires_at"] != nil {
 		t.Fatal("expiry set with signing_expire_days 0")
@@ -212,7 +229,12 @@ func TestCoreModPay53(t *testing.T) {
 		t.Fatalf("notified %v", got)
 	}
 	e.setting("signing_expire_days", "30")
+	// The next draft on the matter voids the declined agreement in the core, which keeps
+	// one active agreement per matter.
 	a2 := e.draft(e.matter, "flat", 90000)
+	if fa := e.feeAgreement(declined); fa["status"] != "void" || fa["void_reason"] != "The client declined to sign." {
+		t.Fatalf("declined agreement %+v", fa)
+	}
 	g2 := e.api(http.MethodPost, "/api/agreements/"+a2+"/send", coretest.Staff, nil).json(t)
 	want := e.clock.Now().AddDate(0, 0, 30)
 	if got := e.ds.Requests[1].ExpireAt; !got.Equal(want) {

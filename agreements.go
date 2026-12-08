@@ -43,6 +43,49 @@ func feeAmount(c int64) string {
 	return fmt.Sprintf("$%d.%02d", c/centsPerDollar, c%centsPerDollar)
 }
 
+// endedReasons is the void reason for each signing state that ends a fee agreement
+// without a signature.
+var endedReasons = map[string]string{"declined": "The client declined to sign.", "expired": "The signing expired."}
+
+// releaseEnded voids the core fee agreement of each signing on matter that the client
+// declined or let expire, as the staff member starting a new draft. The core keeps one
+// fee agreement per matter that isn't void, and a module can't void one by itself, so
+// without this a declined or expired agreement would block the matter for good.
+func (s *Server) releaseEnded(ctx context.Context, v viewer, matter string) error {
+	rows, err := s.c.DB.QueryContext(ctx, `SELECT fee_agreement_id, state FROM signings
+		WHERE matter_id = $1 AND state IN ('declined', 'expired') ORDER BY created_at`, matter)
+	if err != nil {
+		return err
+	}
+	type ended struct{ id, state string }
+	var all []ended
+	for rows.Next() {
+		var e ended
+		if err := rows.Scan(&e.id, &e.state); err != nil {
+			rows.Close()
+			return err
+		}
+		all = append(all, e)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, e := range all {
+		fa, err := s.core.GetFeeAgreement(ctx, v.auth(), e.id)
+		if err != nil {
+			return err
+		}
+		if fa.Status == "void" || fa.Status == "signed" {
+			continue
+		}
+		if _, err := s.core.PatchFeeAgreement(ctx, v.auth(), e.id, map[string]any{"status": "void", "void_reason": endedReasons[e.state]}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func closedMatter() *appError {
 	return fail(http.StatusConflict, "matter_closed", "This matter is closed, so its fee agreement is read-only.")
 }
@@ -91,6 +134,9 @@ func (s *Server) SaveDraft(ctx context.Context, v viewer, req AgreementRequest) 
 	body := map[string]any{"fee_type": req.FeeType, "amount_cents": req.AmountCents, "services_description": desc}
 	var fa coreapi.FeeAgreement
 	if existing.ID == "" {
+		if err := s.releaseEnded(ctx, v, matter); err != nil {
+			return Agreement{}, err
+		}
 		body["matter_id"] = matter
 		body["status"] = "draft"
 		fa, err = s.core.CreateFeeAgreement(ctx, v.auth(), body)
@@ -113,7 +159,9 @@ func (s *Server) SaveDraft(ctx context.Context, v viewer, req AgreementRequest) 
 		billing = req.FeeType
 		patch["billing_type"] = billing
 	}
-	if billing == "flat" && req.FeeType == "flat" && m.FlatFeeCents == nil && req.AmountCents != nil {
+	// The core writes 0 for a matter with no flat fee, so 0 is empty, as NULL is.
+	noFlatFee := m.FlatFeeCents == nil || *m.FlatFeeCents == zero
+	if billing == "flat" && req.FeeType == "flat" && noFlatFee && req.AmountCents != nil {
 		patch["flat_fee_cents"] = *req.AmountCents
 	}
 	if len(patch) > 0 {

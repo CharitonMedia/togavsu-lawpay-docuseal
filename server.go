@@ -74,8 +74,7 @@ type Server struct {
 	core   *coreapi.Client
 	grants *waiter
 
-	mu         sync.Mutex
-	fileGrants map[string]string // matter id -> background file publication grant
+	mu sync.Mutex
 
 	// test hooks for fault injection; nil in production.
 	failStoreIDs func() error
@@ -97,7 +96,7 @@ func New(c Config) *Server {
 	if c.Logf == nil {
 		c.Logf = log.Printf
 	}
-	return &Server{c: c, grants: newWaiter(), fileGrants: map[string]string{},
+	return &Server{c: c, grants: newWaiter(),
 		core: &coreapi.Client{Base: c.Core, Token: c.Token, Module: ID, HTTP: c.HTTP}}
 }
 
@@ -362,6 +361,15 @@ func (s *Server) viewer(r *http.Request) (viewer, error) {
 			return viewer{}, fail(http.StatusUnauthorized, "unauthenticated", "Open this page from Togavsu.")
 		}
 		return viewer{}, err
+	}
+	if info.Client() && info.ContactID == "" {
+		// The core's verify answer names no contact, so a client's comes from getMeContact.
+		// A client user with no linked contact has none: client pages then answer 404.
+		id, err := s.core.MyContact(r.Context(), coreapi.Viewer(tok))
+		if err != nil && !coreapi.Is(err, http.StatusNotFound) {
+			return viewer{}, err
+		}
+		info.ContactID = id
 	}
 	return viewer{ViewerInfo: info, Token: tok}, nil
 }

@@ -235,16 +235,12 @@ func (s *Server) fileSigned(ctx context.Context, st Settings, g Signing) error {
 	if err != nil {
 		return errors.New("DocuSeal download: " + docusealMessage(err))
 	}
-	cred, err := s.fileGrant(ctx, st, g.MatterID)
-	if err != nil {
+	if err := s.fileGrant(ctx, g.MatterID); err != nil {
 		return err
 	}
-	f, err := s.core.StoreFile(ctx, coreapi.Auth{Task: cred, Idempotency: "lpds-signed-" + g.ID}, g.MatterID, "Fee agreement (executed).pdf",
+	f, err := s.core.StoreFile(ctx, coreapi.Auth{Idempotency: "lpds-signed-" + g.ID}, g.MatterID, "Fee agreement (executed).pdf",
 		"application/pdf", pdf, true)
 	if err != nil {
-		s.mu.Lock()
-		delete(s.fileGrants, g.MatterID)
-		s.mu.Unlock()
 		return err
 	}
 	if err := s.setSigning(ctx, g.ID, `signed_file_id = $3, last_error = ''`, f.ID); err != nil {
@@ -261,30 +257,11 @@ func (s *Server) fileSigned(ctx context.Context, st Settings, g Signing) error {
 	return nil
 }
 
-// fileGrant returns a background publication grant for matter, asking the core for one
-// and waiting for file.background_authorized when there is none.
-func (s *Server) fileGrant(ctx context.Context, st Settings, matter string) (string, error) {
-	get := func() string {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		return s.fileGrants[matter]
-	}
-	if c := get(); c != "" {
-		return c, nil
-	}
-	key := "file:" + matter
-	s.grants.channel(key)
-	if err := s.core.FileGrant(ctx, matter); err != nil {
-		return "", err
-	}
-	// Wait no longer than one sweep interval; the sweep asks again.
-	deadline := s.c.Clock.Now().Add(time.Duration(st.ReconcileMinutes) * minute)
-	var cred string
-	err := s.grants.wait(ctx, key, deadline, func() (bool, error) {
-		cred = get()
-		return cred != "", nil
-	})
-	return cred, err
+// fileGrant asks the core for a background publication grant on matter. The core keeps
+// the grant itself and checks it on the module's own uploads to that matter, so there is
+// no credential to wait for (issueFilePublicationGrant, docs/api/conventions.md).
+func (s *Server) fileGrant(ctx context.Context, matter string) error {
+	return s.core.FileGrant(ctx, matter)
 }
 
 // sweepPDFs retries executed signings whose signed PDF isn't stored yet.

@@ -68,6 +68,7 @@ func init() {
 		{"GET", "/api/v1/trust/balances", "getTrustBalances", (*request).balances},
 		{"GET", "/api/v1/trust-replenishment-requests/{id}", "getTrustReplenishment", (*request).replenishment},
 		{"GET", "/api/v1/client-access", "getClientAccess", (*request).clientAccess},
+		{"GET", "/api/v1/me/contact", "getMeContact", (*request).meContact},
 		{"POST", "/api/v1/file-uploads", "createFileUpload", (*request).createUpload},
 		{"PUT", "/api/v1/file-uploads/{id}", "putFileChunk", (*request).putChunk},
 		{"POST", "/api/v1/file-uploads/{id}/complete", "completeFileUpload", (*request).completeUpload},
@@ -166,10 +167,19 @@ func (q *request) verify() (int, any, error) {
 	if q.caller.matter != "" {
 		out["matter_id"] = q.caller.matter
 	}
-	if u.client() {
-		out["contact_id"] = u.ContactID
-	}
 	return http.StatusOK, out, nil
+}
+
+// meContact is getMeContact: a client viewer's linked contact. As in the core, the
+// verify answer doesn't carry it.
+func (q *request) meContact() (int, any, error) {
+	if q.caller.kind != "viewer" || !q.caller.user.client() {
+		return 0, nil, errScope
+	}
+	if q.caller.user.ContactID == "" {
+		return 0, nil, errNotFound
+	}
+	return http.StatusOK, map[string]any{"contact_id": q.caller.user.ContactID, "email": nil, "phone": nil, "address": nil}, nil
 }
 
 // view reads a published view inside the viewer's access, as the core does.
@@ -354,6 +364,12 @@ func (q *request) createFee() (int, any, error) {
 	}
 	if !q.staff() || !q.canMatter(b.MatterID) {
 		return 0, nil, errNotFound
+	}
+	// The core allows one fee agreement per matter that isn't void.
+	for _, o := range q.c.fees {
+		if o.MatterID == b.MatterID && o.Status != "void" {
+			return 0, nil, perr(http.StatusConflict, "conflict", "the matter already has an active fee agreement; void it first")
+		}
 	}
 	f := &FeeAgreement{ID: q.c.newID("fee"), MatterID: b.MatterID, FeeType: b.FeeType, AmountCents: b.AmountCents, Description: b.Description, Status: "draft"}
 	q.c.fees[f.ID] = f
@@ -890,9 +906,10 @@ func (q *request) fileAuth(matter string) error {
 		if !q.staff() || !q.canMatter(matter) {
 			return errNotFound
 		}
-	case "task":
-		g, ok := q.c.grants[q.caller.task]
-		if !ok || g.Kind != "file" || g.MatterID != matter {
+	case "service":
+		// As the core does: a module with no viewer publishes to a matter while it holds
+		// an active background publication grant for it. The grant carries no secret.
+		if !q.c.fileGrants[matter] {
 			return errForbidden
 		}
 	default:
@@ -989,13 +1006,12 @@ func (q *request) fileGrant() (int, any, error) {
 	if b.Assignment != "matter" || q.c.matters[b.MatterID] == nil {
 		return 0, nil, perr(http.StatusUnprocessableEntity, "validation_failed", "bad grant request")
 	}
-	cred := "grant-" + q.c.newID("fgr")
-	q.c.grants[cred] = grant{Kind: "file", MatterID: b.MatterID}
-	if !q.c.holdGrant {
-		q.deliveries = append(q.deliveries, q.c.event("file.background_authorized", "matter", b.MatterID, b.MatterID,
-			map[string]any{"background_file_authorization": map[string]any{"matter_id": b.MatterID}}, cred))
-	}
-	return http.StatusAccepted, map[string]any{"status": "issued"}, nil
+	q.c.fileGrants[b.MatterID] = true
+	view := map[string]any{"module_id": ModuleID, "assignment": "matter", "matter_id": b.MatterID, "source": b.Source,
+		"allowed_operations": []string{"createFileUpload", "putFileChunk", "completeFileUpload", "publishFile", "bulkFile"}}
+	q.deliveries = append(q.deliveries, q.c.event("file.background_authorized", "file_publication_grant", q.c.newID("fgr"), b.MatterID,
+		map[string]any{"background_file_authorization": view}, ""))
+	return http.StatusCreated, view, nil
 }
 
 func (q *request) getFile() (int, any, error) {
@@ -1070,7 +1086,9 @@ func (q *request) notify() (int, any, error) {
 	if err := q.decode(&b); err != nil {
 		return 0, nil, err
 	}
-	if b.Kind != "exception" && b.Kind != "refund_proposed" {
+	// As the core does: the kind is the full kind, the module id and a declared kind.
+	short, ok := strings.CutPrefix(b.Kind, ModuleID+".")
+	if !ok || (short != "exception" && short != "refund_proposed") {
 		return 0, nil, perr(http.StatusUnprocessableEntity, "validation_failed", "undeclared kind "+b.Kind)
 	}
 	if !strings.HasPrefix(b.Link, "/modules/"+ModuleID+"/") && !strings.HasPrefix(b.Link, "/portal/"+ModuleID+"/") {
@@ -1079,7 +1097,7 @@ func (q *request) notify() (int, any, error) {
 	if b.Audience != "admins" && b.MatterID == "" {
 		return 0, nil, perr(http.StatusUnprocessableEntity, "validation_failed", "matter_id")
 	}
-	q.c.Notifications = append(q.c.Notifications, Notification{Kind: ModuleID + "." + b.Kind, Title: b.Title, Link: b.Link, Audience: b.Audience, MatterID: b.MatterID})
+	q.c.Notifications = append(q.c.Notifications, Notification{Kind: b.Kind, Title: b.Title, Link: b.Link, Audience: b.Audience, MatterID: b.MatterID})
 	return http.StatusCreated, map[string]any{"created": createdOne}, nil
 }
 

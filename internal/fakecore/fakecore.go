@@ -152,21 +152,22 @@ type Core struct {
 		UserID string
 		Active bool
 	}
-	invoices  map[string]*Invoice
-	payments  map[string]*Payment
-	refunds   map[string]*Refund
-	trust     []TrustEntry
-	accounts  map[string]bool
-	repl      map[string]*Replenishment
-	fees      map[string]*FeeAgreement
-	files     map[string]*File
-	uploads   map[string][]byte
-	inits     map[string]*initialization
-	grants    map[string]grant
-	conflicts map[string]string // conflict check id -> matter id, for a no_go check
-	idem      map[string]string // idempotency key -> response id
-	failNext  map[string]int
-	holdGrant bool
+	invoices   map[string]*Invoice
+	payments   map[string]*Payment
+	refunds    map[string]*Refund
+	trust      []TrustEntry
+	accounts   map[string]bool
+	repl       map[string]*Replenishment
+	fees       map[string]*FeeAgreement
+	files      map[string]*File
+	uploads    map[string][]byte
+	inits      map[string]*initialization
+	grants     map[string]grant
+	fileGrants map[string]bool   // matter id -> an active background publication grant
+	conflicts  map[string]string // conflict check id -> matter id, for a no_go check
+	idem       map[string]string // idempotency key -> response id
+	failNext   map[string]int
+	holdGrant  bool
 
 	Calls         []Call
 	Notifications []Notification
@@ -193,7 +194,7 @@ func New(db *sql.DB, now func() time.Time) *Core {
 			Active bool
 		}{}, invoices: map[string]*Invoice{}, payments: map[string]*Payment{}, refunds: map[string]*Refund{},
 		accounts: map[string]bool{}, repl: map[string]*Replenishment{}, fees: map[string]*FeeAgreement{}, files: map[string]*File{},
-		uploads: map[string][]byte{}, inits: map[string]*initialization{}, grants: map[string]grant{}, conflicts: map[string]string{},
+		uploads: map[string][]byte{}, inits: map[string]*initialization{}, grants: map[string]grant{}, fileGrants: map[string]bool{}, conflicts: map[string]string{},
 		idem: map[string]string{}, failNext: map[string]int{}}
 	c.Token = "module-token-" + c.run
 	c.Secret = "webhook-secret-" + c.run

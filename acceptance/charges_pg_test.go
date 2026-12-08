@@ -11,6 +11,7 @@ import (
 	"github.com/CharitonMedia/togavsu/pkg/modulekit/coretest"
 
 	"github.com/CharitonMedia/togavsu-lawpay-docuseal/fake"
+	"github.com/CharitonMedia/togavsu-lawpay-docuseal/internal/coreitems"
 )
 
 const settingsLink = "/admin?tab=modules"
@@ -18,7 +19,7 @@ const settingsLink = "/admin?tab=modules"
 // MOD-PAY-01: an empty required setting shows "isn't set up" with the settings link and
 // makes no adapter call.
 func TestCoreModPay01(t *testing.T) {
-	e := newCoreEnv(t)
+	e := newCoreEnv(t, coreitems.LawPayInCore)
 	inv, _ := e.invoice(e.matter, 5)
 	e.setting("lawpay_secret_key", "")
 	for _, p := range []struct {
@@ -85,7 +86,7 @@ func TestCoreModPay02(t *testing.T) {
 // MOD-PAY-03: an inactive core trust account blocks trust charges and opens
 // account_mismatch with a notification; operating charges keep working.
 func TestCoreModPay03(t *testing.T) {
-	e := newCoreEnv(t, "CORE-03", "CORE-23")
+	e := newCoreEnv(t, "CORE-03", "CORE-23", coreitems.LawPayInCore)
 	e.setting("core_trust_account_id", e.newTrustAccount(false))
 	if n := e.count(`SELECT count(*) FROM exceptions WHERE kind = 'account_mismatch' AND status = 'open'`); n != 1 {
 		t.Fatalf("exceptions %d", n)
@@ -111,7 +112,7 @@ func TestCoreModPay03(t *testing.T) {
 
 // MOD-PAY-04: staff Take payment of 25000 cents to operating.
 func TestCoreModPay04(t *testing.T) {
-	e := newCoreEnv(t, "CORE-23")
+	e := newCoreEnv(t, "CORE-23", coreitems.LawPayInCore)
 	charge, pay, lpID := e.staffCharge("operating", 25000, fake.CardToken)
 	if n := len(e.tr.of(http.MethodPost, "/api/v1/payments/processor-initializations")); n != 1 {
 		t.Fatalf("initializations %d", n)
@@ -146,7 +147,7 @@ func TestCoreModPay04(t *testing.T) {
 // MOD-PAY-05: the same to trust: the trust account is charged, the core payment is a
 // trust deposit on core_trust_account_id, and the core posts one trust row.
 func TestCoreModPay05(t *testing.T) {
-	e := newCoreEnv(t, "CORE-23")
+	e := newCoreEnv(t, "CORE-23", coreitems.LawPayInCore)
 	_, pay, _ := e.staffCharge("trust", 25000, fake.CardToken)
 	if e.lp.Charges[0].AccountID != "acct_trust" {
 		t.Fatalf("account %s", e.lp.Charges[0].AccountID)
@@ -162,7 +163,7 @@ func TestCoreModPay05(t *testing.T) {
 // MOD-PAY-06: ACH authorized records pending with no trust row; a verified COMPLETED
 // webhook completes it once.
 func TestCoreModPay06(t *testing.T) {
-	e := newCoreEnv(t, "CORE-01", "CORE-02", "CORE-07", "CORE-23")
+	e := newCoreEnv(t, "CORE-01", "CORE-02", "CORE-07", "CORE-23", coreitems.LawPayInCore)
 	charge, pay, lpID := e.staffCharge("trust", 40000, fake.BankToken)
 	if p := e.payment(pay); p["status"] != "pending" || p["method"] != "ach" {
 		t.Fatalf("payment %+v", p)
@@ -187,7 +188,7 @@ func TestCoreModPay06(t *testing.T) {
 
 // MOD-PAY-07: amounts outside the limits are refused before any core or adapter call.
 func TestCoreModPay07(t *testing.T) {
-	e := newCoreEnv(t)
+	e := newCoreEnv(t, coreitems.LawPayInCore)
 	writes := e.tr.writes()
 	for _, cents := range []int64{99, 5000001} {
 		r := e.api(http.MethodPost, "/api/pay-intents", coretest.Staff, map[string]any{"matter_id": e.matter, "amount_cents": cents})
@@ -203,7 +204,7 @@ func TestCoreModPay07(t *testing.T) {
 // MOD-PAY-08: a declined card leaves no core payment, a declined row with a PAY-CHRG
 // code, and shows "Card declined".
 func TestCoreModPay08(t *testing.T) {
-	e := newCoreEnv(t, "CORE-23")
+	e := newCoreEnv(t, "CORE-23", coreitems.LawPayInCore)
 	e.lp.Script("decline")
 	in := e.form("/matter/charge", coretest.Staff, url.Values{"matter_id": {e.matter}, "amount": {"150.00"}, "destination": {"operating"}})
 	if in.status != http.StatusOK || !strings.Contains(string(in.body), "pay-form") {
@@ -221,7 +222,7 @@ func TestCoreModPay08(t *testing.T) {
 // MOD-PAY-09: a double submit charges once and returns the first result; an expired
 // intent charges nothing.
 func TestCoreModPay09(t *testing.T) {
-	e := newCoreEnv(t, "CORE-23")
+	e := newCoreEnv(t, "CORE-23", coreitems.LawPayInCore)
 	in := e.api(http.MethodPost, "/api/pay-intents", coretest.Staff, map[string]any{"matter_id": e.matter, "amount_cents": 7000})
 	id := in.str(t, "id")
 	results := make(chan resp, 2)
@@ -247,7 +248,7 @@ func TestCoreModPay09(t *testing.T) {
 
 // MOD-PAY-10: a client's fourth card attempt inside the window is refused with 429.
 func TestCoreModPay10(t *testing.T) {
-	e := newCoreEnv(t, "CORE-10", "CORE-23")
+	e := newCoreEnv(t, "CORE-10", "CORE-23", coreitems.LawPayInCore)
 	e.api(http.MethodPost, "/api/matters/"+e.matter+"/deposits", coretest.Staff, map[string]bool{"enabled": true})
 	deposit := map[string]any{"purpose": "trust_deposit", "matter_id": e.matter, "amount_cents": 5000}
 	for i := 0; i < 3; i++ {
@@ -269,7 +270,7 @@ func TestCoreModPay10(t *testing.T) {
 // and satisfies it (C5); without it, an amount under the minimum is refused before any
 // call.
 func TestCoreModPay11(t *testing.T) {
-	e := newCoreEnv(t, "CORE-10", "CORE-12", "CORE-23")
+	e := newCoreEnv(t, "CORE-10", "CORE-12", "CORE-23", coreitems.LawPayInCore)
 	rr := e.replenish(e.matter, e.client, 50000)
 	page := e.page("/client/pay", coretest.ClientRole, url.Values{"purpose": {"trust_deposit"}, "matter_id": {e.matter}, "replenishment_request_id": {rr}})
 	if page.status != http.StatusOK || strings.Contains(string(page.body), `name="amount"`) || !strings.Contains(string(page.body), "$500.00") {
@@ -299,7 +300,7 @@ func TestCoreModPay11(t *testing.T) {
 // MOD-PAY-12: invoice payment to trust records a trust deposit naming no invoice; to
 // operating it names the invoice and lowers the balance.
 func TestCoreModPay12(t *testing.T) {
-	e := newCoreEnv(t, "CORE-10", "CORE-23")
+	e := newCoreEnv(t, "CORE-10", "CORE-23", coreitems.LawPayInCore)
 	inv, total := e.invoice(e.matter, 5)
 	_, r := e.pay(coretest.ClientRole, map[string]any{"purpose": "invoice_pay", "invoice_id": inv}, fake.CardToken)
 	if r.str(t, "state") != "recorded_completed" || e.lp.Charges[0].AccountID != "acct_trust" || e.lp.Charges[0].AmountCents != total {
@@ -323,7 +324,7 @@ func TestCoreModPay12(t *testing.T) {
 // or use another client's replenishment request; each answers 404 with no write or
 // charge.
 func TestCoreModPay13(t *testing.T) {
-	e := newCoreEnv(t, "CORE-10", "CORE-12", "CORE-23")
+	e := newCoreEnv(t, "CORE-10", "CORE-12", "CORE-23", coreitems.LawPayInCore)
 	other, otherContact := e.otherMatter("Rowe")
 	e.api(http.MethodPost, "/api/matters/"+other+"/deposits", coretest.Staff, map[string]bool{"enabled": true})
 	e.api(http.MethodPost, "/api/matters/"+e.matter+"/deposits", coretest.Staff, map[string]bool{"enabled": true})
@@ -350,7 +351,7 @@ func TestCoreModPay13(t *testing.T) {
 // row is charged_unrecorded, the sweep retries with the same key, and after retry_limit
 // one exception and one notification to the admins and the responsible attorney.
 func TestCoreModPay14(t *testing.T) {
-	e := newCoreEnv(t, "CORE-01", "CORE-02", "CORE-03", "CORE-23")
+	e := newCoreEnv(t, "CORE-01", "CORE-02", "CORE-03", "CORE-23", coreitems.LawPayInCore)
 	e.tr.failNext(http.MethodPost, "/api/v1/payments", 4)
 	_, r := e.pay(coretest.Staff, map[string]any{"matter_id": e.matter, "amount_cents": 8800}, fake.CardToken)
 	lp := r.str(t, "lawpay_charge_id")
