@@ -63,7 +63,8 @@ CREATE TABLE signers (
   status TEXT NOT NULL CHECK (status IN ('waiting', 'sent', 'signed', 'declined', 'stopped')),
   docuseal_submitter_id TEXT NOT NULL DEFAULT '',
   docuseal_role TEXT NOT NULL DEFAULT '',
-  signing_url TEXT NOT NULL DEFAULT '',
+  -- The signer's DocuSeal signing link, sealed (signinglink.go); never kept in the clear.
+  signing_link_sealed TEXT NOT NULL DEFAULT '',
   sent_at TIMESTAMPTZ,
   signed_at TIMESTAMPTZ,
   declined_at TIMESTAMPTZ,

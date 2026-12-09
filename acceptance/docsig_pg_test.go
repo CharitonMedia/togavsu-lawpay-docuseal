@@ -929,3 +929,69 @@ func TestCoreDocSigNoSecrets(t *testing.T) {
 		d.noSecrets("table "+tb, d.text(`SELECT COALESCE(string_agg(t::text, ' '), '') FROM `+tb+` t`))
 	}
 }
+
+// Review fix: a signer's DocuSeal signing link is kept only sealed, so no module table
+// holds it in the clear, and every message and the Sign tab still carry it. A link that
+// can't be opened (the module secret changed) is read again from DocuSeal.
+func TestCoreDocSigLinksSealed(t *testing.T) {
+	d := newDocEnv(t, docOpts{edition: "pro", texting: true})
+	pdf := d.upload(d.c.Staff, d.matter, "Letter.pdf", "application/pdf", []byte(sigPDF))
+	g := d.sendDoc(map[string]any{"file_id": pdf, "title": "Settlement agreement", "order": "all_at_once", "signers": []map[string]any{
+		{"role": "Client", "contact_id": d.avery, "deliver_by": []string{"email", "text", "portal"}},
+		{"role": "Opposing party", "contact_id": d.taylor, "deliver_by": []string{"email"}}},
+		"fields": []map[string]any{placed("s1", "signature", 1, 0.1, 0.8), placed("s2", "signature", 1, 0.5, 0.8)}})
+	id := jsonStr(t, g, "id")
+	client, other := jsonStr(t, signer(t, g, "Client"), "id"), jsonStr(t, signer(t, g, "Opposing party"), "id")
+	link := "https://" + fake.Host + "/s/slug"
+	if texts := d.textsTo(d.avery); len(texts) != 1 || !strings.Contains(fmt.Sprint(texts[0].Input["body"]), link) {
+		t.Fatalf("texts %+v", texts)
+	}
+	if d.sent(other, "email", "link") != 1 {
+		t.Fatal("the email with the link didn't go")
+	}
+	page := d.page("/client/sign", coretest.ClientRole, url.Values{"signing_request_id": {id}})
+	if page.status != http.StatusOK || !strings.Contains(string(page.body), link) {
+		t.Fatalf("sign page: %d %s", page.status, page.body)
+	}
+	noLinks := func(when string) {
+		t.Helper()
+		rows, err := d.mdb.Query(`SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var tables []string
+		for rows.Next() {
+			var n string
+			if err := rows.Scan(&n); err != nil {
+				t.Fatal(err)
+			}
+			tables = append(tables, n)
+		}
+		rows.Close()
+		for _, tb := range tables {
+			if s := d.text(`SELECT COALESCE(string_agg(t::text, ' '), '') FROM ` + tb + ` t`); strings.Contains(s, "/s/slug") {
+				t.Fatalf("%s: table %s holds a signing link", when, tb)
+			}
+		}
+	}
+	noLinks("after the send")
+	if d.count(`SELECT count(*) FROM signers WHERE request_id = $1 AND signing_link_sealed LIKE 'v1.%'`, id) != 2 {
+		t.Fatal("the links aren't sealed")
+	}
+
+	// A sealed link that no longer opens is read again from DocuSeal and sealed again.
+	if _, err := d.mdb.Exec(`UPDATE signers SET signing_link_sealed = 'v1.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' WHERE id = $1`, client); err != nil {
+		t.Fatal(err)
+	}
+	if r := d.api(http.MethodPost, "/api/requests/"+id+"/signers/"+client+"/resend", coretest.Staff, nil); r.status != http.StatusOK {
+		t.Fatalf("resend: %d %s", r.status, r.body)
+	}
+	if texts := d.textsTo(d.avery); len(texts) != 2 || !strings.Contains(fmt.Sprint(texts[1].Input["body"]), link) {
+		t.Fatalf("texts after resend %+v", texts)
+	}
+	if d.text(`SELECT signing_link_sealed FROM signers WHERE id = $1`, client) == "v1.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" {
+		t.Fatal("the link wasn't sealed again")
+	}
+	d.hook(d.docuseal().Sign(d.docuseal().Last().ID, "Client", d.clock.Now()))
+	noLinks("after a signature")
+}

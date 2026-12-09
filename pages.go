@@ -164,15 +164,22 @@ func (s *Server) clientSignDocument(ctx context.Context, v viewer, id, back stri
 		if sg.ContactID != v.ContactID || !has(sg.DeliverBy, byPortal) || sg.Status == "waiting" {
 			continue
 		}
+		open := g.State == "sent" && sg.Status == "sent"
 		var url string
-		if err := s.c.DB.QueryRowContext(ctx, `SELECT signing_url FROM signers WHERE id = $1`, sg.ID).Scan(&url); err != nil {
-			return "", d, err
+		if open {
+			st, err := s.settings(ctx)
+			if err != nil {
+				return "", d, err
+			}
+			if url, err = s.signingLink(ctx, st, g, sg); err != nil {
+				return "", d, err
+			}
 		}
 		status := g.Label
 		if sg.Status == "signed" && g.Status != "completed" {
 			status = "You signed. Waiting for the others."
 		}
-		return "signdoc", data{"Title": g.Title, "Open": g.State == "sent" && sg.Status == "sent", "Status": status,
+		return "signdoc", data{"Title": g.Title, "Open": open, "Status": status,
 			"URL": template.URL(url), "Back": back}, nil
 	}
 	return "", d, errNotFound

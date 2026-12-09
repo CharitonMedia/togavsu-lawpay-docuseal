@@ -302,10 +302,12 @@ func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Reques
 		id, in.MatterID, title, nullable(src.original), src.version, source, tplID, order, subject, body, a.userID, a.consumer, a.requestID, now); err != nil {
 		return Request{}, err
 	}
+	signerIDs := make([]string, len(signers))
 	for i, sg := range signers {
+		signerIDs[i] = s.id()
 		if _, err := tx.ExecContext(ctx, `INSERT INTO signers (id, request_id, position, role_label, role_kind, contact_id, user_id, deliver_by,
 			sign_order, status, docuseal_role) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'waiting', $4)`,
-			s.id(), id, i+one, sg.Role, sg.kind, nullable(sg.ContactID), nullable(sg.UserID), sg.DeliverBy, sg.Order); err != nil {
+			signerIDs[i], id, i+one, sg.Role, sg.kind, nullable(sg.ContactID), nullable(sg.UserID), sg.DeliverBy, sg.Order); err != nil {
 			return Request{}, err
 		}
 	}
@@ -363,13 +365,21 @@ func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Reques
 	if err := s.setRequest(bg, id, `docuseal_submission_id = $3, audit_url = $4`, sub.ID, sub.AuditURL); err != nil {
 		return undo("The signing couldn't be saved.")
 	}
-	for _, sg := range signers {
+	for i, sg := range signers {
 		ds, ok := sub.Submitter(sg.Role)
-		if !ok {
+		if !ok || ds.ID == "" {
 			return undo("DocuSeal didn't return the " + sg.Role + " signer.")
 		}
-		if _, err := s.c.DB.ExecContext(bg, `UPDATE signers SET docuseal_submitter_id = $3, signing_url = $4 WHERE request_id = $1 AND role_label = $2`,
-			id, sg.Role, ds.ID, ds.SigningURL); err != nil {
+		if ds.SigningURL == "" {
+			return undo("DocuSeal didn't return a signing link for the " + sg.Role + " signer.")
+		}
+		// The link is kept only sealed: no table holds a signing link in the clear.
+		sealed, err := s.sealLink(signerIDs[i], ds.SigningURL)
+		if err != nil {
+			return undo("The signing link couldn't be stored safely.")
+		}
+		if _, err := s.c.DB.ExecContext(bg, `UPDATE signers SET docuseal_submitter_id = $2, signing_link_sealed = $3 WHERE id = $1`,
+			signerIDs[i], ds.ID, sealed); err != nil {
 			return undo("The signing couldn't be saved.")
 		}
 	}
@@ -782,8 +792,17 @@ func (s *Server) sendNext(ctx context.Context, a coreapi.Auth, st Settings, g Re
 // deliver sends one signer the link by every way ticked, records each try, and keeps a
 // note the sender sees when one didn't go. A text that can't go never stops the email.
 func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Request, sg RequestSigner, purpose string) []string {
+	// The link is read only when a message carries it: an email or text to a signer who
+	// isn't signing in the portal.
 	var url string
-	_ = s.c.DB.QueryRowContext(ctx, `SELECT signing_url FROM signers WHERE id = $1`, sg.ID).Scan(&url)
+	var linkErr error
+	needsLink := has(sg.DeliverBy, byText) || (has(sg.DeliverBy, byEmail) && (sg.UserID != "" || !has(sg.DeliverBy, byPortal)))
+	if needsLink {
+		url, linkErr = s.signingLink(ctx, st, g, sg)
+		if linkErr != nil {
+			s.c.Logf("lawpay-docuseal: signing link for signer %s of request %s unavailable: %v", sg.ID, g.ID, docusealMessage(linkErr))
+		}
+	}
 	firm := ""
 	if p, err := s.core.GetBooksProfile(ctx); err == nil {
 		firm = p.FirmName
@@ -817,6 +836,10 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 		case byEmail:
 			var res []coreapi.MailResult
 			var err error
+			if needsLink && url == "" {
+				record(byEmail, "failed", "no_link", "The email didn't go out: DocuSeal didn't give the signing link. Use Resend.")
+				continue
+			}
 			if sg.UserID != "" {
 				res, err = s.core.MailUsers(ctx, a, g.MatterID, []string{sg.UserID}, subject, body+"\n\nSign here: "+url, "")
 			} else if has(sg.DeliverBy, byPortal) {
@@ -838,6 +861,10 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 				record(byEmail, "sent", "", "")
 			}
 		case byText:
+			if url == "" {
+				record(byText, "failed", "no_link", "The text wasn't sent: DocuSeal didn't give the signing link.")
+				continue
+			}
 			kind := "link_notice"
 			text := firm + ": " + g.Title + " is ready for you to sign: " + url
 			if purpose != "link" {
