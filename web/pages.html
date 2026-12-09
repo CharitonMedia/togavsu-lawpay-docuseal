@@ -21,7 +21,8 @@ form.inline{display:inline}label{display:block;margin:8px 0 2px}input,select,tex
 {{define "message"}}{{template "top" .}}
 <p class="{{if .Error}}err{{end}}">{{.Message}}</p>
 {{if .Detail}}<p>{{.Detail}}</p>{{end}}
-{{if .Back}}<p><a href="{{.Back}}" target="_top">Back</a></p>{{end}}
+{{range .Links}}<p><a href="{{.Href}}"{{if top .Href}} target="_top"{{end}}>{{.Label}}</a></p>{{end}}
+{{if .Back}}<p><a href="{{.Back}}"{{if top .Back}} target="_top"{{end}}>Back</a></p>{{end}}
 {{template "bottom" .}}{{end}}
 
 {{define "sign"}}{{template "top" .}}

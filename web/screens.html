@@ -1,0 +1,197 @@
+{{define "ctxq"}}<input type="hidden" name="context" value="{{.Context}}">{{end}}
+
+{{define "send"}}{{template "top" .}}
+<p class="muted">Matter: {{.MatterName}}</p>
+{{if .Picker}}
+{{if .Form.Error}}<p class="err">{{.Form.Error}}</p>{{end}}
+{{if not .Options.CanSendAnyFile}}<p class="warn">{{.Options.ProMessage}}</p>{{end}}
+<h2>Send a DocuSeal template</h2>
+{{if .Options.Templates}}
+<form method="get" action="sign">{{template "ctxq" .}}<input type="hidden" name="matter_id" value="{{.MatterID}}">
+<fieldset><legend>Template</legend>
+{{range $i, $t := .Options.Templates}}<label><input type="radio" name="template_map_id" value="{{$t.ID}}"{{if eq $i 0}} checked{{end}}> {{$t.Name}}</label>{{end}}
+</fieldset>
+<p><button type="submit">Next</button></p></form>
+{{else}}<p class="muted">No DocuSeal template is mapped for this matter yet. An admin maps them under DocuSeal templates.</p>{{end}}
+{{if .Options.CanSendAnyFile}}
+<h2>Send a file from this matter</h2>
+{{if .Files}}
+<form method="get" action="sign">{{template "ctxq" .}}<input type="hidden" name="matter_id" value="{{.MatterID}}">
+<fieldset><legend>File</legend>
+{{range $i, $f := .Files}}<label><input type="radio" name="file_id" value="{{$f.ID}}"{{if eq $i 0}} checked{{end}}> {{$f.Name}}{{if $f.HasLayout}} (fields placed){{end}}</label>{{end}}
+</fieldset>
+<p><button type="submit">Next</button></p></form>
+{{else}}<p class="muted">This matter has no PDF{{if .Options.EditorRun}} or DOCX{{end}} file to send.</p>{{end}}
+{{if not .Options.EditorRun}}<p class="muted">A DOCX can be sent only when the module may convert it to PDF (editor:run).</p>{{end}}
+{{end}}
+{{else if .NoLayout}}
+<h2>{{.File.Name}}</h2>
+<p>This file has no fields placed yet.</p>
+<p><a href="place?context={{.Context}}&amp;file_id={{.File.ID}}">Place the fields</a></p>
+<p><a href="sign?context={{.Context}}&amp;file_id={{.File.ID}}&amp;as_is=true">Send it as it is</a>. Use this when the file has DocuSeal text tags, which place the fields for you.</p>
+<p><a href="sign?context={{.Context}}">Pick something else</a></p>
+{{else}}{{with .Form}}
+<h2>{{.What}}</h2>
+{{if .Error}}<p class="err" role="alert">{{.Error}}</p>{{end}}
+{{if .LayoutOld}}<p class="warn">These fields were placed on an older version of this file. Check them before you send.</p>{{end}}
+{{if eq .Mode "layout"}}<p><a href="place?context={{$.Context}}&amp;file_id={{.FileID}}">Change the fields</a> or <a href="sign?context={{$.Context}}&amp;file_id={{.FileID}}&amp;as_is=true">send it as it is</a> if it has DocuSeal text tags.</p>{{end}}
+<form method="post" action="sign">{{template "ctx" $}}
+<input type="hidden" name="matter_id" value="{{.MatterID}}"><input type="hidden" name="mode" value="{{.Mode}}">
+<input type="hidden" name="template_map_id" value="{{.TemplateMapID}}"><input type="hidden" name="file_id" value="{{.FileID}}">
+<input type="hidden" name="idempotency_key" value="{{.Key}}"><input type="hidden" name="signer_count" value="{{len .Signers}}">
+<label for="title">Title</label><input id="title" name="title" value="{{.Title}}" maxlength="200" required>
+{{with index .FieldErrors "title"}}<span class="err">{{.}}</span>{{end}}
+<h3>Signers</h3>
+{{with index .FieldErrors "signers"}}<p class="err">{{.}}</p>{{end}}
+<table><tr>{{if eq .Mode "as_is"}}<th>Signs</th>{{end}}<th>Role</th><th>Person</th><th>Link goes by</th><th>Order</th></tr>
+{{range .Signers}}<tr>
+{{if .ShowInclude}}<td><input type="hidden" name="signer_{{.Index}}_include_shown" value="true"><input type="checkbox" id="signer_{{.Index}}_include" name="signer_{{.Index}}_include" value="true" aria-label="{{.PersonName}} signs"{{if .Include}} checked{{end}}></td>{{end}}
+<td><input type="hidden" name="signer_{{.Index}}_key" value="{{.Key}}">
+{{if .RoleFixed}}<input type="hidden" name="signer_{{.Index}}_role" value="{{.Role}}">{{.Role}}{{else}}<input name="signer_{{.Index}}_role" value="{{.Role}}" maxlength="100" aria-label="Role">{{end}}</td>
+<td>{{if .PersonFixed}}<input type="hidden" name="signer_{{.Index}}_person" value="{{.Person}}">{{.PersonName}}{{else}}
+<select name="signer_{{.Index}}_person" aria-label="Who signs as {{.Role}}">{{range .Choices}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}</select>{{end}}
+{{if .Error}}<br><span class="err">{{.Error}}</span>{{end}}</td>
+<td><label class="inline"><input type="checkbox" name="signer_{{.Index}}_email" value="true"{{if .Email}} checked{{end}}> Email</label>
+{{if .TextAllowed}}<label class="inline"><input type="checkbox" name="signer_{{.Index}}_text" value="true"{{if .Text}} checked{{end}}> Text</label>
+<label class="inline"><input type="checkbox" name="signer_{{.Index}}_portal" value="true"{{if .Portal}} checked{{end}}> Client portal</label>{{end}}</td>
+<td><input name="signer_{{.Index}}_order" value="{{.Order}}" inputmode="numeric" size="3" aria-label="Order"></td>
+</tr>{{end}}</table>
+<label for="order">Who signs first</label><select id="order" name="order">
+<option value="in_order"{{if eq .Order "in_order"}} selected{{end}}>In order, by the order numbers</option>
+<option value="all_at_once"{{if eq .Order "all_at_once"}} selected{{end}}>Everyone at once</option></select>
+<label for="subject">Email subject</label><input id="subject" name="subject" value="{{.Subject}}" maxlength="200">
+<label for="message">Email message</label><textarea id="message" name="message" rows="4" maxlength="4000">{{.Message}}</textarea>
+<label for="expire_days">Days before the link expires</label><input id="expire_days" name="expire_days" value="{{.ExpireDays}}" inputmode="numeric" size="4">
+{{with index .FieldErrors "expire_days"}}<span class="err">{{.}}</span>{{end}}
+<label for="reminder_every_days">Days between reminders</label><input id="reminder_every_days" name="reminder_every_days" value="{{.ReminderEvery}}" inputmode="numeric" size="4">
+<label for="reminder_max">Most reminders</label><input id="reminder_max" name="reminder_max" value="{{.ReminderMx}}" inputmode="numeric" size="4">
+{{with index .FieldErrors "reminders"}}<span class="err">{{.}}</span>{{end}}
+<p><button type="submit">Send for signature</button> <a href="sign?context={{$.Context}}">Pick something else</a></p>
+</form>{{end}}{{end}}
+{{template "bottom" .}}{{end}}
+
+{{define "sent"}}{{template "top" .}}
+<p>{{.Message}}</p>
+<table><tr><th>Signer</th><th>Role</th><th>Link goes by</th><th>Status</th></tr>
+{{range .Lines}}<tr><td>{{.Name}}</td><td>{{.Role}}</td><td>{{.Ways}}</td><td>{{.Status}}{{if .Note}}<br><span class="warn">{{.Note}}</span>{{end}}</td></tr>{{end}}</table>
+<p><a href="{{.RequestLink}}">See the request status</a></p>
+<p><a href="{{.Again}}">Send something else</a></p>
+{{template "bottom" .}}{{end}}
+
+{{define "place"}}{{template "top" .}}{{with .Model}}
+<p class="muted">File: {{.File.Name}}</p>
+{{if .Error}}<p class="err" role="alert">{{.Error}}</p>{{end}}
+{{if .LayoutOld}}<p class="warn">These fields were placed on an older version of this file. Check them on this version and save again.</p>{{end}}
+<p>Add each signer, then place their fields. Drag a field from the list onto a page, then drag it or use the arrow keys to move it. You can also type the page and position in the field table: left and top are percents of the page from its top left corner.</p>
+<form id="place" method="post" action="place">{{template "ctx" $}}
+<input type="hidden" name="file_id" value="{{.File.ID}}"><input type="hidden" name="render" value="{{.Render}}">
+<input type="hidden" name="signer_count" value="{{.SignerCount}}"><input type="hidden" name="field_count" value="{{.FieldCount}}">
+<h2>Signers</h2>
+<table id="signers"><tr><th>Role</th><th>Color</th></tr>
+{{range .Signers}}<tr data-key="{{.Key}}"><td><input type="hidden" name="signer_{{.Index}}_key" value="{{.Key}}">
+<input name="signer_{{.Index}}_role" value="{{.Role}}" maxlength="100" placeholder="Signer {{.PlaceholderNo}}, like Client" aria-label="Role of signer {{.PlaceholderNo}}"></td>
+<td><select name="signer_{{.Index}}_color" aria-label="Color of signer {{.PlaceholderNo}}">{{range .Colors}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}</select></td></tr>{{end}}
+</table>
+<p class="muted">Leave a row's role empty when you don't need it.</p>
+<div id="palette" class="js-only" hidden>
+<h2>Add a field</h2>
+<label for="palette_signer">For</label><select id="palette_signer"></select>
+<p>{{range $.Kinds}}<button type="button" draggable="true" data-type="{{.Value}}">{{.Label}}</button> {{end}}</p>
+<p class="muted">Drag a field onto a page, or press it to add it to the top of the first page. Select a placed field and use the arrow keys to move it, Shift with the arrows to move it further, Alt with the arrows to resize it, Page Up and Page Down to change its page, and Delete to remove it.</p>
+</div>
+<h2>Pages</h2>
+{{if .PagesNote}}<p class="warn">{{.PagesNote}}</p>{{end}}
+<div id="pages">{{range $.PageViews}}<div class="page" data-page="{{.Page}}" style="aspect-ratio: {{.Ratio}}"><img src="{{.Src}}" alt="Page {{.Page}}" draggable="false"></div>
+<p class="muted pageno">Page {{.Page}} of {{len $.PageViews}}</p>{{end}}</div>
+<h2>Fields</h2>
+<table id="fields"><tr><th>Signer</th><th>Type</th><th>Page</th><th>Left %</th><th>Top %</th><th>Width %</th><th>Height %</th><th>Required</th><th>Name</th><th>Remove</th></tr>
+{{range .Fields}}<tr class="field" data-index="{{.Index}}">
+<td><select name="field_{{.Index}}_signer" aria-label="Signer of field {{.No}}">{{range .Signers}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}</select></td>
+<td><select name="field_{{.Index}}_type" aria-label="Type of field {{.No}}">{{range .Types}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}</select></td>
+<td><input name="field_{{.Index}}_page" value="{{.Page}}" inputmode="numeric" size="3" aria-label="Page of field {{.No}}"></td>
+<td><input name="field_{{.Index}}_x" value="{{.X}}" inputmode="decimal" size="5" aria-label="Left of field {{.No}}"></td>
+<td><input name="field_{{.Index}}_y" value="{{.Y}}" inputmode="decimal" size="5" aria-label="Top of field {{.No}}"></td>
+<td><input name="field_{{.Index}}_w" value="{{.W}}" inputmode="decimal" size="5" aria-label="Width of field {{.No}}"></td>
+<td><input name="field_{{.Index}}_h" value="{{.H}}" inputmode="decimal" size="5" aria-label="Height of field {{.No}}"></td>
+<td><input type="checkbox" name="field_{{.Index}}_required" value="true"{{if .Required}} checked{{end}} aria-label="Field {{.No}} is required"></td>
+<td><input name="field_{{.Index}}_name" value="{{.Name}}" maxlength="100" size="12" aria-label="Name of field {{.No}}"></td>
+<td><input type="checkbox" name="field_{{.Index}}_remove" value="true"{{if .Remove}} checked{{end}} aria-label="Remove field {{.No}}"></td>
+</tr>{{end}}</table>
+<p class="muted">Save to get more empty rows.</p>
+<p><button type="submit">Save the fields</button> <a href="{{$.SendLink}}">Back to sending</a></p>
+</form>
+<style>
+#pages .page{position:relative;width:100%;max-width:820px;border:1px solid #c7ccd6;background:#fff}
+#pages .page img{width:100%;height:100%;display:block}
+#pages .box{position:absolute;box-sizing:border-box;border:2px solid;font-size:12px;overflow:hidden;cursor:move;opacity:.85;touch-action:none}
+#pages .box:focus{outline:3px solid #1d2433}
+#pages .box .grip{position:absolute;right:0;bottom:0;width:10px;height:10px;background:currentColor;cursor:nwse-resize}
+label.inline{display:inline;margin-right:8px}
+</style>
+<script src="{{$.ScriptSrc}}"></script>
+{{end}}{{template "bottom" .}}{{end}}
+
+{{define "requests"}}{{template "top" .}}
+<form method="get" action="requests">{{template "ctxq" .}}
+<label for="status">Status</label><select id="status" name="status">{{range .Statuses}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}</select>
+<button type="submit">Show</button></form>
+{{if .CanSend}}<p><a href="sign?context={{.Context}}">Send for signature</a></p>{{end}}
+<table><tr><th>Title</th>{{if not .OnMatter}}<th>Matter</th>{{end}}<th>Status</th><th>Signed</th><th>Sent</th></tr>
+{{range .Lines}}<tr><td><a href="{{.Link}}">{{.Title}}</a></td>{{if not $.OnMatter}}<td>{{.MatterName}}</td>{{end}}<td>{{.Label}}</td><td>{{.Signed}}</td><td>{{.Sent}}</td></tr>
+{{else}}<tr><td colspan="5" class="muted">No signature requests{{if .OnMatter}} on this matter{{end}}.</td></tr>{{end}}
+</table>
+{{template "bottom" .}}{{end}}
+
+{{define "request"}}{{template "top" .}}
+<p>Matter: {{.MatterName}}</p>
+<p>Status: {{.Request.Label}}{{if .Sent}}. Sent {{.Sent}}{{end}}{{if .Expires}}. Expires {{.Expires}}{{end}}{{if .Completed}}. Completed {{.Completed}}{{end}}{{if .Order}}. {{.Order}}{{end}}.</p>
+{{if .Request.VoidReason}}<p>Void reason: {{.Request.VoidReason}}</p>{{end}}
+{{if .Request.LastError}}<p class="err">{{.Request.LastError}}</p>{{end}}
+{{if .FeeAgreement}}<p class="muted">This is a fee agreement. Resend or void it from the matter's fee agreement panel.</p>{{end}}
+<h2>Signers</h2>
+<table><tr><th>Signer</th><th>Role</th><th>Link goes by</th><th>Status</th><th>Sent</th><th>Signed</th><th>Next reminder</th><th></th></tr>
+{{range .Signers}}<tr><td>{{.Name}}</td><td>{{.Role}}</td><td>{{.Ways}}</td><td>{{.State}}{{if .DeliveryNote}}<br><span class="warn">{{.DeliveryNote}}</span>{{end}}</td>
+<td>{{.Sent}}</td><td>{{.Signed}}</td><td>{{.Next}}</td>
+<td>{{if .CanResend}}<form class="inline" method="post" action="request-resend">{{template "ctx" $}}<input type="hidden" name="request_id" value="{{$.Request.ID}}"><input type="hidden" name="signer_id" value="{{.ID}}"><button>Resend link</button></form>{{end}}</td></tr>{{end}}
+</table>
+{{if .Files}}<h2>Files</h2><ul>{{range .Files}}<li>{{.Label}}: <a href="{{.Href}}" target="_top">{{.Name}}</a></li>{{end}}</ul>{{end}}
+{{if .CanVoid}}<h2>Void this request</h2>
+<form method="post" action="request-void">{{template "ctx" .}}<input type="hidden" name="request_id" value="{{.Request.ID}}">
+<label for="reason">Reason</label><input id="reason" name="reason" value="{{.Reason}}" maxlength="500">
+{{if .VoidError}}<span class="err" role="alert">{{.VoidError}}</span>{{end}}
+<p><button type="submit">Void</button></p></form>{{end}}
+<p><a href="{{.Back}}">All signature requests</a></p>
+{{template "bottom" .}}{{end}}
+
+{{define "templates"}}{{template "top" .}}
+<p>Map a DocuSeal template so staff can send it from a matter: say who signs as each role and which matter values fill its fields.</p>
+<table><tr><th>Template</th><th>Roles</th><th>Map</th></tr>
+{{range .Rows}}<tr><td><a href="{{.Link}}">{{.Name}}</a></td><td>{{.Roles}}</td><td>{{.Mapped}}</td></tr>
+{{else}}<tr><td colspan="3" class="muted">DocuSeal has no templates yet. Make one in DocuSeal first.</td></tr>{{end}}
+</table>
+{{template "bottom" .}}{{end}}
+
+{{define "template"}}{{template "top" .}}
+{{if .Error}}<p class="err" role="alert">{{.Error}}</p>{{end}}
+<form method="post" action="template">{{template "ctx" .}}
+<input type="hidden" name="docuseal_template_id" value="{{.Template.ID}}">
+<input type="hidden" name="role_count" value="{{.RoleCount}}"><input type="hidden" name="field_count" value="{{.FieldCount}}">
+<label for="name">Name staff see</label><input id="name" name="name" value="{{.Map.Name}}" maxlength="200" required>
+<label><input type="checkbox" name="active" value="true"{{if .Map.Active}} checked{{end}}> Staff can send it</label>
+<h2>Practice areas</h2>
+{{if .AreasNote}}<p class="warn">{{.AreasNote}}</p>{{range .KeepAreas}}<input type="hidden" name="practice_area_id" value="{{.}}">{{end}}{{else}}
+<p class="muted">Tick none to offer it on every matter.</p>
+{{range .Areas}}<label><input type="checkbox" name="practice_area_id" value="{{.ID}}"{{if .Checked}} checked{{end}}> {{.Name}}</label>{{else}}<p class="muted">The firm has no practice areas.</p>{{end}}{{end}}
+<h2>Who signs</h2>
+<table><tr><th>DocuSeal role</th><th>Signs as</th></tr>
+{{range .Roles}}<tr><td><input type="hidden" name="role_{{.Index}}" value="{{.Role}}">{{.Role}}</td>
+<td><select name="role_{{.Index}}_type" aria-label="Who signs as {{.Role}}">{{range .Types}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}</select></td></tr>{{end}}
+</table>
+<h2>Fields filled from the matter</h2>
+{{if .Fields}}<table><tr><th>DocuSeal field</th><th>Type</th><th>Role</th><th>Filled with</th></tr>
+{{range .Fields}}<tr><td><input type="hidden" name="field_{{.Index}}" value="{{.Field}}">{{.Field}}</td><td>{{.Type}}</td><td>{{.Role}}</td>
+<td><select name="field_{{.Index}}_token" aria-label="What fills {{.Field}}">{{range .Tokens}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>{{end}}</select></td></tr>{{end}}
+</table>{{else}}<p class="muted">This template has no fields to fill.</p>{{end}}
+<p><button type="submit">Save</button> <a href="{{.Back}}">Back to the templates</a></p>
+</form>
+{{template "bottom" .}}{{end}}

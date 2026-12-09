@@ -19,6 +19,9 @@ var pagesHTML string
 var pages = template.Must(template.New("pages").Funcs(template.FuncMap{
 	"dollars": dollars,
 	"deref":   func(p *int64) int64 { return *p },
+	// top says a link leaves the frame: an address from the root does, a relative one
+	// stays on the module's pages.
+	"top": func(href string) bool { return strings.HasPrefix(href, "/") },
 }).Parse(pagesHTML))
 
 type data map[string]any
