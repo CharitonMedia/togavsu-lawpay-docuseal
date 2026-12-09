@@ -68,3 +68,8 @@ const (
 	hour   = two * three * ten * minute
 	day    = two * two * two * three * hour
 )
+
+// contractClaimStale is how long a claimed signature.request.v1 request id waits for its
+// first call to finish before a retry may run it again: far longer than any send takes,
+// so only a call that never finished (the module stopped mid-call) is taken over.
+const contractClaimStale = ten * minute

@@ -995,3 +995,58 @@ func TestCoreDocSigLinksSealed(t *testing.T) {
 	d.hook(d.docuseal().Sign(d.docuseal().Last().ID, "Client", d.clock.Now()))
 	noLinks("after a signature")
 }
+
+// contractCallID calls signature.request.v1 as the consumer fixture with a chosen request id.
+func (d *docEnv) contractCallID(op, requestID, who, matter string, input map[string]any) map[string]any {
+	d.t.Helper()
+	ctx := d.c.ContextFor(who, consumerID, matter)
+	r := d.c.ModuleClient(consumerID).Do(http.MethodPost, "/api/v1/modules/contracts/signature.request.v1/"+op,
+		map[string]any{"request_id": requestID, "input": input}, modulekit.ContextHeader, ctx)
+	if r.Code != http.StatusOK {
+		d.t.Fatalf("contract %s: %d %s", op, r.Code, r.Body)
+	}
+	return r.JSON
+}
+
+// Review fix: a retry of signature.request.v1 create that arrives while the first call
+// is still running is told to try again and sends nothing; once that call finished, every
+// retry gets the stored answer, and a claim a crashed call left behind is taken over
+// after it goes stale.
+func TestCoreDocSigContractRetryWhileRunning(t *testing.T) {
+	d := newDocEnv(t, docOpts{edition: "pro", consumer: true})
+	tagged := d.upload(d.c.Staff, d.matter, "Will.pdf", "application/pdf", []byte(taggedPDF))
+	in := map[string]any{"matter_id": d.matter, "file_id": tagged, "title": "Will",
+		"signers": []map[string]any{{"role": "client", "contact_id": d.avery, "order": 1}}}
+	const rid = "synthetic-retried-create"
+	// The first call is still running: its claim holds the request id.
+	if _, err := d.mdb.Exec(`INSERT INTO contract_requests (consumer, operation, request_id, response, created_at)
+		VALUES ($1, 'create', $2, 'null'::jsonb, $3)`, consumerID, rid, d.clock.Now()); err != nil {
+		t.Fatal(err)
+	}
+	busy := d.contractCallID("create", rid, coretest.Staff, d.matter, in)
+	if busy["ok"] != false || busy["error"].(map[string]any)["code"] != "unavailable" {
+		t.Fatalf("retry while running %+v", busy)
+	}
+	if n := d.count(`SELECT count(*) FROM document_requests`); n != 0 {
+		t.Fatalf("a retry while the first call ran sent %d requests", n)
+	}
+	// A claim left by a call that never finished is taken over once stale.
+	if _, err := d.mdb.Exec(`UPDATE contract_requests SET created_at = $2 WHERE request_id = $1`, rid, d.clock.Now().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	first := d.contractCallID("create", rid, coretest.Staff, d.matter, in)
+	if first["ok"] != true {
+		t.Fatalf("create after a stale claim %+v", first)
+	}
+	again := d.contractCallID("create", rid, coretest.Staff, d.matter, in)
+	if fmt.Sprint(again) != fmt.Sprint(first) || d.count(`SELECT count(*) FROM document_requests`) != 1 {
+		t.Fatalf("retry after the send %+v (first %+v)", again, first)
+	}
+	// A refusal that may pass later leaves no claim behind.
+	const bad = "synthetic-bad-input"
+	r := d.contractCallID("create", bad, coretest.Staff, d.matter, map[string]any{"matter_id": d.matter, "file_id": tagged,
+		"signers": []map[string]any{{"role": "nobody"}}})
+	if r["ok"] != false || d.count(`SELECT count(*) FROM contract_requests WHERE request_id = $1 AND response = 'null'::jsonb`, bad) != 0 {
+		t.Fatalf("refusal %+v left a claim", r)
+	}
+}

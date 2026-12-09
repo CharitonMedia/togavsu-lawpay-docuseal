@@ -3,7 +3,6 @@ package lawpaydocuseal
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -86,21 +85,51 @@ func (s *Server) contractHook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	var stored []byte
-	err = s.c.DB.QueryRowContext(ctx, `SELECT response FROM contract_requests WHERE consumer = $1 AND operation = $2 AND request_id = $3`,
-		sender, op, env.RequestID).Scan(&stored)
-	if err == nil {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(stored)
-		return
-	}
-	if !errors.Is(err, errNoRows) {
+	// The request id is claimed before any work, so a retry that arrives while the first
+	// call is still running (the core gave up waiting) is told to try again instead of
+	// sending the document a second time. A claim left by a call that never finished is
+	// taken over once it is older than contractClaimStale.
+	now := s.now()
+	claim, err := s.c.DB.ExecContext(ctx, `INSERT INTO contract_requests (consumer, operation, request_id, response, created_at)
+		VALUES ($1, $2, $3, 'null'::jsonb, $4) ON CONFLICT DO NOTHING`, sender, op, env.RequestID, now)
+	if err != nil {
 		writeJSON(w, http.StatusOK, contractAnswer{Error: &contractError{Code: "unavailable", Message: "Try again."}})
 		return
+	}
+	if n, _ := claim.RowsAffected(); n == noRows {
+		var stored []byte
+		var at time.Time
+		err := s.c.DB.QueryRowContext(ctx, `SELECT response, created_at FROM contract_requests WHERE consumer = $1 AND operation = $2 AND request_id = $3`,
+			sender, op, env.RequestID).Scan(&stored, &at)
+		switch {
+		case err != nil:
+			writeJSON(w, http.StatusOK, contractAnswer{Error: &contractError{Code: "unavailable", Message: "Try again."}})
+			return
+		case strings.TrimSpace(string(stored)) != "null":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(stored)
+			return
+		}
+		taken, err := s.c.DB.ExecContext(ctx, `UPDATE contract_requests SET created_at = $5 WHERE consumer = $1 AND operation = $2 AND request_id = $3
+			AND response = 'null'::jsonb AND created_at = $4 AND created_at < $6`, sender, op, env.RequestID, at, now, now.Add(-contractClaimStale))
+		if err != nil {
+			writeJSON(w, http.StatusOK, contractAnswer{Error: &contractError{Code: "unavailable", Message: "Try again."}})
+			return
+		}
+		if n, _ := taken.RowsAffected(); n == noRows {
+			writeJSON(w, http.StatusOK, contractAnswer{Error: &contractError{Code: "unavailable", Message: "This request is still being handled. Try again shortly."}})
+			return
+		}
+	}
+	bg := context.WithoutCancel(ctx)
+	release := func() {
+		_, _ = s.c.DB.ExecContext(bg, `DELETE FROM contract_requests WHERE consumer = $1 AND operation = $2 AND request_id = $3 AND response = 'null'::jsonb`,
+			sender, op, env.RequestID)
 	}
 	var in contractCreate
 	if len(env.Input) > zero {
 		if err := json.Unmarshal(env.Input, &in); err != nil {
+			release()
 			writeJSON(w, http.StatusOK, contractAnswer{Error: &contractError{Code: "invalid_input", Message: "The input isn't valid JSON for " + op + "."}})
 			return
 		}
@@ -128,8 +157,10 @@ func (s *Server) contractHook(w http.ResponseWriter, r *http.Request) {
 	raw, _ := json.Marshal(ans)
 	// A refusal that may pass on a retry (unavailable) is not kept, so the retry runs.
 	if ans.OK || ans.Error.Code != "unavailable" {
-		_, _ = s.c.DB.ExecContext(context.WithoutCancel(ctx), `INSERT INTO contract_requests (consumer, operation, request_id, response, created_at)
-			VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`, sender, op, env.RequestID, raw, s.now())
+		_, _ = s.c.DB.ExecContext(bg, `UPDATE contract_requests SET response = $4 WHERE consumer = $1 AND operation = $2 AND request_id = $3`,
+			sender, op, env.RequestID, raw)
+	} else {
+		release()
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(raw)
