@@ -3,6 +3,7 @@ package adapters
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +25,57 @@ type DocuSeal interface {
 	Archive(ctx context.Context, id string) error
 	// Template reads the fee agreement template; Test connection uses it.
 	Template(ctx context.Context, id int64) error
+	// Templates lists the firm's DocuSeal templates (GET /api/templates).
+	Templates(ctx context.Context) ([]Template, error)
+	// TemplateDetail reads one template with its roles and fields.
+	TemplateDetail(ctx context.Context, id int64) (Template, error)
+	// CreateFromPDF sends an uploaded PDF with placed fields, or as-is when it carries
+	// DocuSeal text tags (POST /api/submissions/pdf, DocuSeal Pro or cloud).
+	CreateFromPDF(ctx context.Context, r PDFRequest) (Submission, error)
+	// AuditPDF downloads the submission's audit trail.
+	AuditPDF(ctx context.Context, id string) ([]byte, error)
+}
+
+// Template is a DocuSeal template: its roles (DocuSeal's submitters) and fields.
+type Template struct {
+	ID     int64           `json:"id"`
+	Name   string          `json:"name"`
+	Roles  []string        `json:"roles"`
+	Fields []TemplateField `json:"fields"`
+}
+
+// TemplateField is one field on a template and the role that fills it.
+type TemplateField struct {
+	Name string `json:"name"`
+	Type string `json:"type"`
+	Role string `json:"role"`
+}
+
+// PDFRequest sends one PDF. Fields empty means DocuSeal reads the file's text tags.
+type PDFRequest struct {
+	Name       string
+	File       []byte
+	Fields     []PlacedField
+	Submitters []SubmitterRequest
+	ExpireAt   time.Time
+	// Order is "preserved" (in order) or "random" (all at once).
+	Order string
+}
+
+// PlacedField is a field the sender placed: its type, its signer's role, and where it
+// sits as fractions of the page, pages counted from 1.
+type PlacedField struct {
+	Name     string
+	Type     string
+	Role     string
+	Required bool
+	Areas    []Area
+}
+
+// Area is one placement of a field.
+type Area struct {
+	X, Y, W, H float64
+	Page       int
 }
 
 // Submitter roles on the firm's fee agreement template.
@@ -37,13 +89,16 @@ type SubmissionRequest struct {
 	TemplateID int64
 	ExpireAt   time.Time
 	Submitters []SubmitterRequest
+	// Order is "preserved" (in order) or "random" (all at once); empty is DocuSeal's
+	// own default, preserved, which the fee agreement keeps.
+	Order string
 }
 
-// SubmitterRequest is one signer and the fields filled for them.
+// SubmitterRequest is one signer and the fields filled for them. Phone is optional.
 type SubmitterRequest struct {
-	Role, Name, Email string
-	SendEmail         bool
-	Fields            []Field
+	Role, Name, Email, Phone string
+	SendEmail                bool
+	Fields                   []Field
 }
 
 // Field is one prefilled template field.
@@ -287,16 +342,20 @@ func (d *DocuSealHTTP) CreateSubmission(ctx context.Context, r SubmissionRequest
 		Role      string  `json:"role"`
 		Name      string  `json:"name"`
 		Email     string  `json:"email"`
+		Phone     string  `json:"phone,omitempty"`
 		SendEmail bool    `json:"send_email"`
-		Fields    []field `json:"fields"`
+		Fields    []field `json:"fields,omitempty"`
 	}
 	body := map[string]any{"template_id": r.TemplateID, "send_email": false}
 	if !r.ExpireAt.IsZero() {
 		body["expire_at"] = r.ExpireAt.UTC().Format(time.RFC3339)
 	}
+	if r.Order != "" {
+		body["order"] = r.Order
+	}
 	var subs []submitter
 	for _, s := range r.Submitters {
-		sub := submitter{Role: s.Role, Name: s.Name, Email: s.Email, SendEmail: s.SendEmail}
+		sub := submitter{Role: s.Role, Name: s.Name, Email: s.Email, Phone: s.Phone, SendEmail: s.SendEmail}
 		for _, f := range s.Fields {
 			sub.Fields = append(sub.Fields, field{Name: f.Name, Value: f.Value, ReadOnly: f.ReadOnly})
 		}
@@ -388,4 +447,146 @@ func (d *DocuSealHTTP) Archive(ctx context.Context, id string) error {
 func (d *DocuSealHTTP) Template(ctx context.Context, id int64) error {
 	_, err := d.raw(ctx, http.MethodGet, "/api/templates/"+strconv.FormatInt(id, decimalBase), nil)
 	return err
+}
+
+type dsTemplate struct {
+	ID         json.Number `json:"id"`
+	Name       string      `json:"name"`
+	Submitters []struct {
+		Name string `json:"name"`
+		UUID string `json:"uuid"`
+	} `json:"submitters"`
+	Fields []struct {
+		Name          string `json:"name"`
+		Type          string `json:"type"`
+		SubmitterUUID string `json:"submitter_uuid"`
+	} `json:"fields"`
+}
+
+func (t dsTemplate) template() Template {
+	id, _ := strconv.ParseInt(t.ID.String(), decimalBase, sixtyFour)
+	out := Template{ID: id, Name: t.Name, Roles: []string{}, Fields: []TemplateField{}}
+	roles := map[string]string{}
+	for _, s := range t.Submitters {
+		out.Roles = append(out.Roles, s.Name)
+		roles[s.UUID] = s.Name
+	}
+	for _, f := range t.Fields {
+		out.Fields = append(out.Fields, TemplateField{Name: f.Name, Type: f.Type, Role: roles[f.SubmitterUUID]})
+	}
+	return out
+}
+
+// Templates lists every template, following DocuSeal's pagination (pagination.next is
+// the id to pass as after).
+func (d *DocuSealHTTP) Templates(ctx context.Context) ([]Template, error) {
+	out := []Template{}
+	after := ""
+	for {
+		q := url.Values{"limit": {strconv.Itoa(templatePage)}}
+		if after != "" {
+			q.Set("after", after)
+		}
+		raw, err := d.raw(ctx, http.MethodGet, "/api/templates?"+q.Encode(), nil)
+		if err != nil {
+			return nil, err
+		}
+		var page struct {
+			Data       []dsTemplate `json:"data"`
+			Pagination struct {
+				Next json.Number `json:"next"`
+			} `json:"pagination"`
+		}
+		if err := json.Unmarshal(raw, &page); err != nil {
+			return nil, err
+		}
+		for _, t := range page.Data {
+			out = append(out, t.template())
+		}
+		next := page.Pagination.Next.String()
+		if len(page.Data) == zero || next == "" || next == after {
+			return out, nil
+		}
+		after = next
+	}
+}
+
+// TemplateDetail reads one template.
+func (d *DocuSealHTTP) TemplateDetail(ctx context.Context, id int64) (Template, error) {
+	raw, err := d.raw(ctx, http.MethodGet, "/api/templates/"+strconv.FormatInt(id, decimalBase), nil)
+	if err != nil {
+		return Template{}, err
+	}
+	var t dsTemplate
+	if err := json.Unmarshal(raw, &t); err != nil {
+		return Template{}, err
+	}
+	return t.template(), nil
+}
+
+// CreateFromPDF posts /api/submissions/pdf with the file in base64. send_email is always
+// false: the firm sends every link itself.
+func (d *DocuSealHTTP) CreateFromPDF(ctx context.Context, r PDFRequest) (Submission, error) {
+	type area struct {
+		X    float64 `json:"x"`
+		Y    float64 `json:"y"`
+		W    float64 `json:"w"`
+		H    float64 `json:"h"`
+		Page int     `json:"page"`
+	}
+	type field struct {
+		Name     string `json:"name"`
+		Type     string `json:"type"`
+		Role     string `json:"role"`
+		Required bool   `json:"required"`
+		Areas    []area `json:"areas"`
+	}
+	type document struct {
+		Name   string  `json:"name"`
+		File   string  `json:"file"`
+		Fields []field `json:"fields,omitempty"`
+	}
+	type submitter struct {
+		Role      string `json:"role"`
+		Name      string `json:"name"`
+		Email     string `json:"email"`
+		Phone     string `json:"phone,omitempty"`
+		SendEmail bool   `json:"send_email"`
+	}
+	doc := document{Name: r.Name, File: base64.StdEncoding.EncodeToString(r.File)}
+	for _, f := range r.Fields {
+		pf := field{Name: f.Name, Type: f.Type, Role: f.Role, Required: f.Required}
+		for _, a := range f.Areas {
+			pf.Areas = append(pf.Areas, area{X: a.X, Y: a.Y, W: a.W, H: a.H, Page: a.Page})
+		}
+		doc.Fields = append(doc.Fields, pf)
+	}
+	var subs []submitter
+	for _, s := range r.Submitters {
+		subs = append(subs, submitter{Role: s.Role, Name: s.Name, Email: s.Email, Phone: s.Phone, SendEmail: false})
+	}
+	body := map[string]any{"name": r.Name, "documents": []document{doc}, "submitters": subs, "send_email": false}
+	if r.Order != "" {
+		body["order"] = r.Order
+	}
+	if !r.ExpireAt.IsZero() {
+		body["expire_at"] = r.ExpireAt.UTC().Format(time.RFC3339)
+	}
+	raw, err := d.raw(ctx, http.MethodPost, "/api/submissions/pdf", body)
+	if err != nil {
+		return Submission{}, err
+	}
+	return parseCreated(raw)
+}
+
+// AuditPDF downloads the submission's audit log.
+func (d *DocuSealHTTP) AuditPDF(ctx context.Context, id string) ([]byte, error) {
+	s, err := d.Submission(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if s.AuditURL == "" {
+		return nil, errors.New("docuseal: the submission has no audit trail")
+	}
+	return d.download(ctx, s.AuditURL)
 }

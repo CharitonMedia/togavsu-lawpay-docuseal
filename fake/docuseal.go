@@ -252,3 +252,29 @@ func OrphanBody(event string, at time.Time) []byte {
 		"data": map[string]any{"id": json.Number("999999"), "status": "completed"}})
 	return b
 }
+
+// Templates lists no templates: the in-process fake serves the fee agreement flow only.
+// The HTTP fake (NewDocuSealServer) serves templates.
+func (f *DocuSeal) Templates(context.Context) ([]adapters.Template, error) {
+	return []adapters.Template{}, nil
+}
+
+// TemplateDetail reads a template with the fee agreement's two roles.
+func (f *DocuSeal) TemplateDetail(_ context.Context, id int64) (adapters.Template, error) {
+	return adapters.Template{ID: id, Roles: []string{adapters.RoleClient, adapters.RoleFirm}}, nil
+}
+
+// CreateFromPDF is refused: the in-process fake has no Pro features.
+func (f *DocuSeal) CreateFromPDF(context.Context, adapters.PDFRequest) (adapters.Submission, error) {
+	return adapters.Submission{}, &adapters.DocuSealError{HTTPStatus: http.StatusForbidden, Message: "Pro feature"}
+}
+
+// AuditPDF returns the audit trail of a submission.
+func (f *DocuSeal) AuditPDF(_ context.Context, id string) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.subs[id]; !ok {
+		return nil, notFound()
+	}
+	return SyntheticPDF("audit trail", id), nil
+}

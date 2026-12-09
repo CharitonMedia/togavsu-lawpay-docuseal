@@ -140,10 +140,42 @@ func (s *Server) clientSign(ctx context.Context, v viewer, r *http.Request) (str
 	if err != nil {
 		return "", d, err
 	}
-	if !found || v.ContactID == "" || g.ClientContactID != v.ContactID || g.State == "sending" || g.State == "error" {
+	if !found {
+		return s.clientSignDocument(ctx, v, r.FormValue("signing_request_id"), back)
+	}
+	if v.ContactID == "" || g.ClientContactID != v.ContactID || g.State == "sending" || g.State == "error" {
 		return "", d, errNotFound
 	}
 	return "sign", data{"Title": "Fee agreement", "Signing": g, "URL": template.URL(g.signingURL), "Back": back}, nil
+}
+
+// clientSignDocument is the sign tab for a document request: the viewer's own signer
+// slot, when its link goes to the portal.
+func (s *Server) clientSignDocument(ctx context.Context, v viewer, id, back string) (string, data, error) {
+	d := data{"Back": back}
+	g, found, err := s.requestByID(ctx, id)
+	if err != nil {
+		return "", d, err
+	}
+	if !found || v.ContactID == "" || g.State == "sending" || g.State == "error" {
+		return "", d, errNotFound
+	}
+	for _, sg := range g.Signers {
+		if sg.ContactID != v.ContactID || !has(sg.DeliverBy, byPortal) || sg.Status == "waiting" {
+			continue
+		}
+		var url string
+		if err := s.c.DB.QueryRowContext(ctx, `SELECT signing_url FROM signers WHERE id = $1`, sg.ID).Scan(&url); err != nil {
+			return "", d, err
+		}
+		status := g.Label
+		if sg.Status == "signed" && g.Status != "completed" {
+			status = "You signed. Waiting for the others."
+		}
+		return "signdoc", data{"Title": g.Title, "Open": g.State == "sent" && sg.Status == "sent", "Status": status,
+			"URL": template.URL(url), "Back": back}, nil
+	}
+	return "", d, errNotFound
 }
 
 // panel is the fee agreement panel (and the Send action's page).

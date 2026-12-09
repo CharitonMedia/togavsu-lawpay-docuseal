@@ -32,6 +32,14 @@ form.inline{display:inline}label{display:block;margin:8px 0 2px}input,select,tex
 <p><a href="{{.Back}}" target="_top">Back</a></p>
 {{template "bottom" .}}{{end}}
 
+{{define "signdoc"}}{{template "top" .}}
+{{if .Open}}
+<p>{{.Title}} is ready to sign. It opens in a new window.</p>
+<p><a href="{{.URL}}" target="_blank" rel="noopener">Sign</a></p>
+{{else}}<p>Status: {{.Status}}</p>{{end}}
+<p><a href="{{.Back}}" target="_top">Back</a></p>
+{{template "bottom" .}}{{end}}
+
 {{define "panel"}}{{template "top" .}}
 {{range .Agreements}}
 <section><h2>{{.FeeType}} {{if .AmountCents}}{{dollars (deref .AmountCents)}}{{end}}: {{.Status}}</h2>

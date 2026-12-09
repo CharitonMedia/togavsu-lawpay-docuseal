@@ -651,7 +651,7 @@ func TestCoreInstall(t *testing.T) {
 	}
 	c.ApproveAll(modID)
 	dep := c.Last(modID)
-	if dep.Version != "2.0.0" || dep.Secrets["togavsu_api_token"] == "" || dep.Secrets["togavsu_db_schema"] != "mod_lawpay_docuseal" || !c.SchemaExists(modID) {
+	if dep.Version != "2.1.0" || dep.Secrets["togavsu_api_token"] == "" || dep.Secrets["togavsu_db_schema"] != "mod_lawpay_docuseal" || !c.SchemaExists(modID) {
 		t.Fatalf("deployment %+v", dep)
 	}
 	mdb := c.ModuleDB(modID)

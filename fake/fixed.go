@@ -6,4 +6,16 @@ package fake
 const (
 	zero = iota
 	one
+	two
+	three
+	four
+)
+
+// ten is the base DocuSeal writes ids in and the fake's default page size; ids start
+// above thousand (submissions) and tenThousand (templates); sixtyFourBits is an id's size.
+const (
+	ten           = two * (four + one)
+	thousand      = ten * ten * ten
+	tenThousand   = ten * thousand
+	sixtyFourBits = four * four * four
 )

@@ -92,6 +92,7 @@ type Matter struct {
 	BillingType               *string `json:"billing_type"`
 	FlatFeeCents              *int64  `json:"flat_fee_cents"`
 	ResponsibleAttorneyUserID *string `json:"responsible_attorney_user_id"`
+	PracticeAreaID            *string `json:"practice_area_id"`
 }
 
 // GetMatter reads a matter.

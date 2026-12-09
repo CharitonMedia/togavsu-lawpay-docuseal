@@ -1,0 +1,216 @@
+package coreapi
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"path"
+	"strings"
+)
+
+// FileInfo is a core file record with the fields signing any document reads.
+type FileInfo struct {
+	ID               string  `json:"id"`
+	MatterID         *string `json:"matter_id"`
+	Name             string  `json:"name"`
+	Extension        string  `json:"extension"`
+	Status           *string `json:"status"`
+	SharedWithClient bool    `json:"shared_with_client"`
+	AttorneyOnly     bool    `json:"attorney_only"`
+	CurrentVersionID string  `json:"current_version_id"`
+}
+
+// Matter returns the file's matter id, or "".
+func (f FileInfo) Matter() string {
+	if f.MatterID == nil {
+		return ""
+	}
+	return *f.MatterID
+}
+
+// Kind is the file's lower-case extension without a dot.
+func (f FileInfo) Kind() string {
+	ext := strings.ToLower(strings.TrimPrefix(f.Extension, "."))
+	if ext == "" {
+		ext = strings.ToLower(strings.TrimPrefix(path.Ext(f.Name), "."))
+	}
+	return ext
+}
+
+// GetFileInfo reads a file record (getFile).
+func (c *Client) GetFileInfo(ctx context.Context, a Auth, id string) (FileInfo, error) {
+	var f FileInfo
+	err := c.Do(ctx, http.MethodGet, Path("/api/v1/files", id), a, nil, &f)
+	return f, err
+}
+
+// MatterFiles lists a matter's files (listFile), the first page the core allows.
+func (c *Client) MatterFiles(ctx context.Context, a Auth, matter string) ([]FileInfo, error) {
+	var p page[FileInfo]
+	err := c.Do(ctx, http.MethodGet, "/api/v1/files?"+url.Values{"matter_id": {matter}}.Encode(), a, nil, &p)
+	return p.Data, err
+}
+
+// DownloadVersion reads one file version's bytes (downloadFileVersion).
+func (c *Client) DownloadVersion(ctx context.Context, a Auth, file, version string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.Base, "/")+Path("/api/v1/files", file, "versions", version, "download"), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	if a.Context != "" {
+		req.Header.Set(ContextHeader, a.Context)
+	}
+	if a.Task != "" {
+		req.Header.Set(TaskHeader, a.Task)
+	}
+	hc := c.HTTP
+	if hc == nil {
+		hc = http.DefaultClient
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		ce := &Error{Status: resp.StatusCode}
+		if json.Unmarshal(raw, ce) != nil || ce.Code == "" {
+			ce.Code, ce.Message = http.StatusText(resp.StatusCode), strings.TrimSpace(string(raw))
+		}
+		ce.Status = resp.StatusCode
+		return nil, ce
+	}
+	return raw, nil
+}
+
+// Convert makes a PDF of a file through the core's conversion (convertFile, editor:run)
+// and returns the new file.
+func (c *Client) Convert(ctx context.Context, a Auth, file string) (FileInfo, error) {
+	var out struct {
+		File FileInfo `json:"file"`
+	}
+	err := c.Do(ctx, http.MethodPost, Path("/api/v1/files", file, "conversions"), a, map[string]string{"format": "pdf"}, &out)
+	return out.File, err
+}
+
+// LinkFiles links from to to as an attachment (createFileLink).
+func (c *Client) LinkFiles(ctx context.Context, a Auth, from, to string) error {
+	return c.Do(ctx, http.MethodPost, Path("/api/v1/files", from, "links"), a, map[string]string{"to_file_id": to, "relationship": "attachment"}, nil)
+}
+
+// EditorRun reports whether the module may run the core's editor (editor:run granted):
+// listEditorCommands is a read with no side effect, refused without the scope. The core
+// checks the scope before it asks the editor for its commands, so any other refusal (the
+// editor's own tool not answering) still means the scope is granted.
+func (c *Client) EditorRun(ctx context.Context, a Auth) (bool, error) {
+	err := c.Do(ctx, http.MethodGet, "/api/v1/editor/commands", a, nil, nil)
+	if err == nil {
+		return true, nil
+	}
+	if Is(err, http.StatusForbidden) || Is(err, http.StatusUnauthorized) {
+		return false, nil
+	}
+	var ce *Error
+	if errors.As(err, &ce) && ce.Status != http.StatusNotFound {
+		return true, nil
+	}
+	return false, err
+}
+
+// DirectoryUser is one firm user (listUserDirectory, users:directory).
+type DirectoryUser struct {
+	ID        string   `json:"id"`
+	Name      string   `json:"name"`
+	WorkEmail string   `json:"work_email"`
+	Roles     []string `json:"roles"`
+	Active    bool     `json:"active"`
+}
+
+// Staff reports whether the user holds a firm role.
+func (u DirectoryUser) Staff() bool {
+	for _, r := range u.Roles {
+		if r == "admin" || r == "attorney" || r == "staff" || r == "accountant" {
+			return true
+		}
+	}
+	return false
+}
+
+// Directory lists the firm's users, the first page the core allows.
+func (c *Client) Directory(ctx context.Context, a Auth) ([]DirectoryUser, error) {
+	var p page[DirectoryUser]
+	err := c.Do(ctx, http.MethodGet, "/api/v1/user-directory", a, nil, &p)
+	return p.Data, err
+}
+
+// MailUsers sends module mail to firm users (CORE-04).
+func (c *Client) MailUsers(ctx context.Context, a Auth, matter string, users []string, subject, text, link string) ([]MailResult, error) {
+	body := map[string]any{"to_user_ids": users, "subject": subject, "text": text}
+	if matter != "" {
+		body["matter_id"] = matter
+	}
+	if link != "" {
+		body["link_path"] = link
+	}
+	var out struct {
+		Results []MailResult `json:"results"`
+	}
+	err := c.Do(ctx, http.MethodPost, "/api/v1/mail/messages", a, body, &out)
+	return out.Results, err
+}
+
+// NotifyUser sends one user a notification of the module's kind.
+func (c *Client) NotifyUser(ctx context.Context, a Auth, kind, title, link, user, matter string) error {
+	body := map[string]any{"kind": c.Module + "." + kind, "title": title, "link": link, "user_id": user}
+	if matter != "" {
+		body["matter_id"] = matter
+	}
+	return c.Do(ctx, http.MethodPost, "/api/v1/notifications", a, body, nil)
+}
+
+// ContractError is a provider's refusal in a contract answer ({"ok": false, "error"}).
+type ContractError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+func (e *ContractError) Error() string { return fmt.Sprintf("contract %s: %s", e.Code, e.Message) }
+
+// CallContract calls operation of contract through the core's broker (CORE-31) with the
+// envelope {request_id, input}. A provider refusal is a *ContractError; a core refusal
+// (no provider linked, scope not granted) is an *Error.
+func (c *Client) CallContract(ctx context.Context, a Auth, contract, operation, requestID string, input, out any) error {
+	var env struct {
+		OK     bool            `json:"ok"`
+		Result json.RawMessage `json:"result"`
+		Error  *ContractError  `json:"error"`
+	}
+	if err := c.Do(ctx, http.MethodPost, Path("/api/v1/modules/contracts", contract, operation), a,
+		map[string]any{"request_id": requestID, "input": input}, &env); err != nil {
+		return err
+	}
+	if !env.OK {
+		if env.Error == nil {
+			return &ContractError{Code: "unavailable", Message: "The provider gave no answer."}
+		}
+		return env.Error
+	}
+	if out != nil && len(env.Result) > 0 {
+		return json.Unmarshal(env.Result, out)
+	}
+	return nil
+}
+
+// PushContractEvent sends one provider event envelope to the contract's linked consumers.
+func (c *Client) PushContractEvent(ctx context.Context, contract string, envelope json.RawMessage) error {
+	return c.Do(ctx, http.MethodPost, Path("/api/v1/modules/contracts", contract, "events"), Service, envelope, nil)
+}

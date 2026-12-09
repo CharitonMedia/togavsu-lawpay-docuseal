@@ -2,6 +2,7 @@ package lawpaydocuseal
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -29,14 +30,20 @@ func (s *Server) Run(ctx context.Context) {
 }
 
 // Sweep is one pass: it retries the signed PDF of each executed fee agreement whose PDF
-// isn't stored yet (MOD-PAY-46).
+// isn't stored yet (MOD-PAY-46), and for signing any document it sends the reminders that
+// are due (MOD-SIG-06), files executed documents still waiting to be filed, and pushes
+// signature.request.v1 events the core hasn't taken.
 func (s *Server) Sweep(ctx context.Context) (Settings, error) {
 	st, err := s.settings(ctx)
 	if err != nil {
 		return st, err
 	}
-	if !st.DocuSealReady() {
-		return st, nil
+	var errs []error
+	if st.DocuSealReady() {
+		errs = append(errs, s.sweepPDFs(ctx, st))
 	}
-	return st, s.sweepPDFs(ctx, st)
+	if st.DocumentsReady() {
+		errs = append(errs, s.sweepReminders(ctx, st), s.sweepDocuments(ctx, st), s.sweepOutbox(ctx, st.RetryLimit))
+	}
+	return st, errors.Join(errs...)
 }

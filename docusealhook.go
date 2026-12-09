@@ -137,6 +137,14 @@ func (s *Server) applyDocuSeal(ctx context.Context, st Settings, ev DocuSealEven
 	if ev.SubmissionID == "" {
 		return "ignored", "", nil
 	}
+	var kind, rid string
+	err := s.c.DB.QueryRowContext(ctx, `SELECT id, 'document' FROM document_requests WHERE docuseal_submission_id = $1`, ev.SubmissionID).Scan(&rid, &kind)
+	if err != nil && !errors.Is(err, errNoRows) {
+		return "", "", err
+	}
+	if kind == "document" {
+		return s.applyDocument(ctx, st, ev, rid)
+	}
 	g, found, err := s.signingBy(ctx, "docuseal_submission_id", ev.SubmissionID)
 	if err != nil {
 		return "", "", err

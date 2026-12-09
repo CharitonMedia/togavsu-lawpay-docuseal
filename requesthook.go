@@ -1,0 +1,387 @@
+package lawpaydocuseal
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/CharitonMedia/togavsu-lawpay-docuseal/internal/coreapi"
+)
+
+// After signing (PRD 11.6): DocuSeal's webhook moves a document request's signers on,
+// files the executed PDF and audit trail when everyone has signed, and ends the request
+// on a decline or expiry. Every change is a compare-and-set, so a repeated webhook
+// changes nothing more.
+
+// docTerminal are the states a document request never leaves.
+var docTerminal = map[string]bool{"executed": true, "voided": true, "error": true, "declined": true, "expired": true}
+
+func (s *Server) applyDocument(ctx context.Context, st Settings, ev DocuSealEvent, id string) (string, string, error) {
+	g, found, err := s.requestByID(ctx, id)
+	if err != nil {
+		return "", "", err
+	}
+	if !found {
+		return "orphan", "", nil
+	}
+	if docTerminal[g.State] {
+		return "terminal", g.ID, nil
+	}
+	at := s.now()
+	if t, err := time.Parse(time.RFC3339Nano, ev.Timestamp); err == nil {
+		at = t.UTC()
+	}
+	var signer *RequestSigner
+	for i, sg := range g.Signers {
+		if (ev.SubmitterID != "" && sg.submitterID == ev.SubmitterID) || (ev.Role != "" && strings.EqualFold(sg.Role, ev.Role)) {
+			signer = &g.Signers[i]
+			break
+		}
+	}
+	switch ev.Type {
+	case "form.completed":
+		if signer == nil || g.State != "sent" {
+			return "ignored", g.ID, nil
+		}
+		res, err := s.c.DB.ExecContext(ctx, `UPDATE signers SET status = 'signed', signed_at = $2 WHERE id = $1 AND status IN ('waiting', 'sent')`,
+			signer.ID, at)
+		if err != nil {
+			return "", "", err
+		}
+		if n, _ := res.RowsAffected(); n != oneRow {
+			return "ignored", g.ID, nil
+		}
+		s.stopReminder(ctx, signer.ID, "signed")
+		s.event(ctx, coreapi.Service, "signature.signer_signed", "signature_request", g.ID, g.MatterID, signer.Role+" signed "+g.Title, false)
+		s.contractEvent(ctx, g, "signature.signer_signed", signer.ID, map[string]any{"role": signer.Kind, "contact_id": nullable(signer.ContactID),
+			"user_id": nullable(signer.UserID), "signed_at": at.Format(time.RFC3339Nano)})
+		g, _, err = s.requestByID(ctx, id)
+		if err != nil {
+			return "", "", err
+		}
+		if allSigned(g) {
+			sub, err := s.docuseal(st).Submission(ctx, g.submissionID)
+			if err != nil {
+				return "", "", err
+			}
+			if sub.Completed() {
+				return "applied", g.ID, s.complete(ctx, st, g.ID, at)
+			}
+			return "applied", g.ID, nil
+		}
+		if err := s.sendNext(ctx, coreapi.Service, st, g); err != nil {
+			s.c.Logf("lawpay-docuseal: next links for request %s: %v", g.ID, err)
+		}
+		return "applied", g.ID, nil
+	case "form.declined":
+		if signer == nil || g.State != "sent" {
+			return "ignored", g.ID, nil
+		}
+		res, err := s.c.DB.ExecContext(ctx, `UPDATE document_requests SET state = 'declined', declined_at = $2, last_action_by = 'webhook', updated_at = $3
+			WHERE id = $1 AND state = 'sent'`, g.ID, at, s.now())
+		if err != nil {
+			return "", "", err
+		}
+		if n, _ := res.RowsAffected(); n != oneRow {
+			return "ignored", g.ID, nil
+		}
+		_, _ = s.c.DB.ExecContext(ctx, `UPDATE signers SET status = 'declined', declined_at = $2 WHERE id = $1`, signer.ID, at)
+		s.stopSigners(ctx, g.ID, "declined")
+		s.ended(ctx, g, "signature.declined", signer.Role+" declined to sign "+g.Title, signer.Role+" declined to sign.")
+		return "applied", g.ID, nil
+	case "submission.expired":
+		sub, err := s.docuseal(st).Submission(ctx, g.submissionID)
+		if err != nil {
+			return "", "", err
+		}
+		if !strings.EqualFold(sub.Status, "expired") {
+			return "ignored", g.ID, nil
+		}
+		res, err := s.c.DB.ExecContext(ctx, `UPDATE document_requests SET state = 'expired', expired_at = $2, last_action_by = 'webhook', updated_at = $2
+			WHERE id = $1 AND state = 'sent'`, g.ID, s.now())
+		if err != nil {
+			return "", "", err
+		}
+		if n, _ := res.RowsAffected(); n != oneRow {
+			return "ignored", g.ID, nil
+		}
+		s.stopSigners(ctx, g.ID, "expired")
+		s.ended(ctx, g, "signature.expired", g.Title+" expired before everyone signed", "expired")
+		return "applied", g.ID, nil
+	case "submission.completed":
+		if g.State != "sent" {
+			return "ignored", g.ID, nil
+		}
+		sub, err := s.docuseal(st).Submission(ctx, g.submissionID)
+		if err != nil {
+			return "", "", err
+		}
+		if !sub.Completed() {
+			return "ignored", g.ID, nil
+		}
+		return "applied", g.ID, s.complete(ctx, st, g.ID, at)
+	}
+	return "ignored", g.ID, nil
+}
+
+func allSigned(g Request) bool {
+	for _, sg := range g.Signers {
+		if sg.Status != "signed" {
+			return false
+		}
+	}
+	return len(g.Signers) > zero
+}
+
+// ended tells the sender in app and writes the timeline event of a declined or expired
+// request. Nothing is filed. The consumer's event is signature.declined, or for an
+// expiry signature.voided with the reason expired, since the contract has no expired
+// event.
+func (s *Server) ended(ctx context.Context, g Request, action, summary, reason string) {
+	s.event(ctx, coreapi.Service, action, "signature_request", g.ID, g.MatterID, summary, false)
+	if g.SentBy != "" {
+		title := summary
+		if len([]rune(title)) > maxSubjectRunes {
+			title = string([]rune(title)[:maxSubjectRunes])
+		}
+		if err := s.core.NotifyUser(ctx, coreapi.Service, "signing", title, requestLink(g.ID), g.SentBy, g.MatterID); err != nil {
+			s.c.Logf("lawpay-docuseal: notice for request %s failed: %v", g.ID, err)
+		}
+	}
+	event := "signature.declined"
+	if action == "signature.expired" {
+		event = "signature.voided"
+	}
+	s.contractEvent(ctx, g, event, "", map[string]any{"reason": reason})
+}
+
+// requestLink is the staff page of a request.
+func requestLink(id string) string { return "/modules/" + ID + "/requests/" + id }
+
+func (s *Server) stopReminder(ctx context.Context, signer, reason string) {
+	_, _ = s.c.DB.ExecContext(ctx, `UPDATE reminder_schedule SET stopped_at = $2, stop_reason = $3 WHERE signer_id = $1 AND stopped_at IS NULL`,
+		signer, s.now(), reason)
+}
+
+// complete moves a request everyone signed to processing and files its documents.
+func (s *Server) complete(ctx context.Context, st Settings, id string, at time.Time) error {
+	res, err := s.c.DB.ExecContext(ctx, `UPDATE document_requests SET state = 'processing_post_execution', executed_at = $2, last_action_by = 'webhook',
+		updated_at = $3 WHERE id = $1 AND state = 'sent'`, id, at, s.now())
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != oneRow {
+		return nil
+	}
+	_, _ = s.c.DB.ExecContext(ctx, `UPDATE signers SET status = 'signed', signed_at = COALESCE(signed_at, $2)
+		WHERE request_id = $1 AND status IN ('waiting', 'sent')`, id, at)
+	_, _ = s.c.DB.ExecContext(ctx, `UPDATE reminder_schedule SET stopped_at = $2, stop_reason = 'signed' WHERE request_id = $1 AND stopped_at IS NULL`,
+		id, s.now())
+	if err := s.fileDocument(ctx, st, id); err != nil {
+		s.c.Logf("lawpay-docuseal: executed request %s filing deferred: %v", id, err)
+	}
+	return nil
+}
+
+var docLocks sync.Map
+
+// fileDocument files the executed PDF (marked executed, linked to the original file) and
+// the audit trail (linked to the executed PDF) on the matter, then marks the request
+// executed and writes signature.completed once. A failure leaves the request processing
+// and the sweep tries again; the idempotency keys keep the core from filing a second copy.
+func (s *Server) fileDocument(ctx context.Context, st Settings, id string) error {
+	lock, _ := docLocks.LoadOrStore(id, &sync.Mutex{})
+	mu := lock.(*sync.Mutex)
+	mu.Lock()
+	defer mu.Unlock()
+	g, found, err := s.requestByID(ctx, id)
+	if err != nil || !found || g.State != "processing_post_execution" {
+		return err
+	}
+	ferr := s.fileExecuted(ctx, st, &g)
+	if ferr != nil {
+		bg := context.WithoutCancel(ctx)
+		var attempts int
+		_ = s.c.DB.QueryRowContext(bg, `UPDATE document_requests SET pdf_attempts = pdf_attempts + 1, last_error = $2 WHERE id = $1 RETURNING pdf_attempts`,
+			id, "The executed PDF wasn't filed: "+ferr.Error()).Scan(&attempts)
+		if st.RetryLimit > zero && attempts >= st.RetryLimit {
+			s.openException(bg, exception{Kind: "signed_pdf_failed", MatterID: g.MatterID, SigningID: g.ID, TransactionID: g.submissionID,
+				Detail: "The executed copy of " + g.Title + " couldn't be downloaded from DocuSeal and filed on the matter."})
+		}
+		return ferr
+	}
+	res, err := s.c.DB.ExecContext(ctx, `UPDATE document_requests SET state = 'executed', last_error = '', updated_at = $2
+		WHERE id = $1 AND state = 'processing_post_execution'`, id, s.now())
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == oneRow {
+		s.event(ctx, coreapi.Service, "signature.completed", "signature_request", g.ID, g.MatterID, g.Title+" signed by everyone and filed", false)
+		done := s.now()
+		if g.CompletedAt != nil {
+			done = *g.CompletedAt
+		}
+		s.contractEvent(ctx, g, "signature.completed", "", map[string]any{"signed_file_id": g.ExecutedFileID,
+			"completed_at": done.Format(time.RFC3339Nano)})
+	}
+	return nil
+}
+
+func (s *Server) fileExecuted(ctx context.Context, st Settings, g *Request) error {
+	ds := s.docuseal(st)
+	shared := false
+	for _, sg := range g.Signers {
+		if has(sg.DeliverBy, byPortal) {
+			shared = true
+		}
+	}
+	if g.ExecutedFileID == "" || g.AuditFileID == "" {
+		if err := s.fileGrant(ctx, g.MatterID); err != nil {
+			return err
+		}
+	}
+	if g.ExecutedFileID == "" {
+		pdf, err := ds.CompletedPDF(ctx, g.submissionID)
+		if err != nil {
+			return errors.New("DocuSeal download: " + docusealMessage(err))
+		}
+		f, err := s.core.StoreFile(ctx, coreapi.Auth{Idempotency: "lpds-executed-" + g.ID}, g.MatterID, g.Title+" (executed).pdf",
+			"application/pdf", pdf, shared)
+		if err != nil {
+			return err
+		}
+		if err := s.setRequest(ctx, g.ID, `executed_file_id = $3`, f.ID); err != nil {
+			return err
+		}
+		g.ExecutedFileID = f.ID
+		if _, err := s.core.FileStatus(ctx, coreapi.Service, f.ID, "executed"); err != nil {
+			s.c.Logf("lawpay-docuseal: file %s not marked executed: %v", f.ID, err)
+		}
+		if g.FileID != "" {
+			s.link(ctx, g.ID, f.ID, g.FileID)
+		}
+	}
+	if g.AuditFileID == "" {
+		pdf, err := ds.AuditPDF(ctx, g.submissionID)
+		if err != nil {
+			return errors.New("DocuSeal audit trail download: " + docusealMessage(err))
+		}
+		f, err := s.core.StoreFile(ctx, coreapi.Auth{Idempotency: "lpds-audit-" + g.ID}, g.MatterID, g.Title+" (audit trail).pdf",
+			"application/pdf", pdf, false)
+		if err != nil {
+			return err
+		}
+		if err := s.setRequest(ctx, g.ID, `audit_file_id = $3`, f.ID); err != nil {
+			return err
+		}
+		g.AuditFileID = f.ID
+		s.link(ctx, g.ID, f.ID, g.ExecutedFileID)
+	}
+	return nil
+}
+
+// link links a filed copy to the file it belongs to. A refusal is kept on the request
+// (link_error) and does not stop the filing.
+func (s *Server) link(ctx context.Context, id, from, to string) {
+	err := s.core.LinkFiles(ctx, coreapi.Service, from, to)
+	if err == nil || coreapi.Is(err, http.StatusConflict) {
+		return
+	}
+	s.c.Logf("lawpay-docuseal: file link %s to %s for request %s failed: %v", from, to, id, err)
+	_ = s.setRequest(context.WithoutCancel(ctx), id, `link_error = $3`, "The filed copy couldn't be linked: "+asAppError(err).Message)
+}
+
+// sweepDocuments files executed requests that are still waiting to be filed.
+func (s *Server) sweepDocuments(ctx context.Context, st Settings) error {
+	rows, err := s.c.DB.QueryContext(ctx, `SELECT id FROM document_requests WHERE state = 'processing_post_execution'`)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		_ = s.fileDocument(ctx, st, id)
+	}
+	return nil
+}
+
+// sweepReminders sends each reminder that is due by the ways the link went, every
+// every_days, at most max_count, and stops a signer's reminders once the request ends or
+// its DocuSeal expiry has passed (MOD-SIG-06).
+func (s *Server) sweepReminders(ctx context.Context, st Settings) error {
+	now := s.now()
+	rows, err := s.c.DB.QueryContext(ctx, `SELECT m.signer_id, m.request_id, m.next_at FROM reminder_schedule m
+		WHERE m.stopped_at IS NULL AND m.next_at <= $1 ORDER BY m.next_at`, now)
+	if err != nil {
+		return err
+	}
+	type due struct {
+		signer, signing string
+		at              time.Time
+	}
+	var all []due
+	for rows.Next() {
+		var d due
+		if err := rows.Scan(&d.signer, &d.signing, &d.at); err != nil {
+			rows.Close()
+			return err
+		}
+		all = append(all, d)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, d := range all {
+		g, found, err := s.requestByID(ctx, d.signing)
+		if err != nil {
+			return err
+		}
+		var sg *RequestSigner
+		for i := range g.Signers {
+			if g.Signers[i].ID == d.signer {
+				sg = &g.Signers[i]
+			}
+		}
+		switch {
+		case !found || sg == nil:
+			continue
+		case g.State != "sent":
+			s.stopReminder(ctx, d.signer, g.State)
+			continue
+		case sg.Status != "sent":
+			s.stopReminder(ctx, d.signer, sg.Status)
+			continue
+		case g.ExpiresAt != nil && !now.Before(*g.ExpiresAt):
+			s.stopReminder(ctx, d.signer, "expired")
+			continue
+		}
+		res, err := s.c.DB.ExecContext(ctx, `UPDATE reminder_schedule SET sent_count = sent_count + 1,
+			next_at = next_at + every_days * interval '1 day',
+			stopped_at = CASE WHEN sent_count + 1 >= max_count THEN $3::timestamptz END,
+			stop_reason = CASE WHEN sent_count + 1 >= max_count THEN 'max' ELSE '' END
+			WHERE signer_id = $1 AND next_at = $2 AND stopped_at IS NULL`, d.signer, d.at, now)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != oneRow {
+			continue
+		}
+		s.deliver(ctx, coreapi.Service, st, g, *sg, "reminder")
+	}
+	return nil
+}
