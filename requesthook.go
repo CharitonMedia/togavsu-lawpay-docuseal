@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -158,8 +159,10 @@ func (s *Server) ended(ctx context.Context, g Request, action, summary, reason s
 	s.contractEvent(ctx, g, event, "", map[string]any{"reason": reason})
 }
 
-// requestLink is the staff page of a request.
-func requestLink(id string) string { return "/modules/" + ID + "/requests/" + id }
+// requestLink is the staff page of a request: the Signature requests tab opened on it.
+func requestLink(id string) string {
+	return "/modules/" + ID + "/tabs/requests?" + url.Values{"request_id": {id}}.Encode()
+}
 
 func (s *Server) stopReminder(ctx context.Context, signer, reason string) {
 	_, _ = s.c.DB.ExecContext(ctx, `UPDATE reminder_schedule SET stopped_at = $2, stop_reason = $3 WHERE signer_id = $1 AND stopped_at IS NULL`,

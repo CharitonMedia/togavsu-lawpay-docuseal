@@ -68,8 +68,9 @@ type Config struct {
 
 // Server is the module's HTTP server and background worker.
 type Server struct {
-	c    Config
-	core *coreapi.Client
+	c     Config
+	core  *coreapi.Client
+	pages pageCache
 
 	// test hooks for fault injection; nil in production.
 	failStoreIDs func() error
@@ -108,6 +109,7 @@ func (s *Server) Handler() http.Handler {
 	s.pageRoutes(m)
 	s.apiRoutes(m)
 	s.requestRoutes(m)
+	s.screenRoutes(m)
 	return m
 }
 

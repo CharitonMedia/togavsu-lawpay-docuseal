@@ -57,7 +57,33 @@ func (c *Client) MatterFiles(ctx context.Context, a Auth, matter string) ([]File
 
 // DownloadVersion reads one file version's bytes (downloadFileVersion).
 func (c *Client) DownloadVersion(ctx context.Context, a Auth, file, version string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.Base, "/")+Path("/api/v1/files", file, "versions", version, "download"), nil)
+	return c.download(ctx, a, Path("/api/v1/files", file, "versions", version, "download"))
+}
+
+// Rendition is one rendition of a file version (listFileRenditions).
+type Rendition struct {
+	ID            string `json:"id"`
+	FileVersionID string `json:"file_version_id"`
+	Kind          string `json:"kind"`
+	Number        int    `json:"number"`
+}
+
+// Renditions lists a file's renditions of kind (listFileRenditions), the first page the
+// core allows.
+func (c *Client) Renditions(ctx context.Context, a Auth, file, kind string) ([]Rendition, error) {
+	var p page[Rendition]
+	err := c.Do(ctx, http.MethodGet, Path("/api/v1/files", file, "renditions")+"?"+url.Values{"kind": {kind}}.Encode(), a, nil, &p)
+	return p.Data, err
+}
+
+// DownloadRendition reads one rendition's bytes (downloadFileRendition).
+func (c *Client) DownloadRendition(ctx context.Context, a Auth, file, rendition string) ([]byte, error) {
+	return c.download(ctx, a, Path("/api/v1/files", file, "renditions", rendition))
+}
+
+// download reads a raw core answer: bytes on 2xx, the problem body as an *Error otherwise.
+func (c *Client) download(ctx context.Context, a Auth, path string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.Base, "/")+path, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -90,6 +116,20 @@ func (c *Client) DownloadVersion(ctx context.Context, a Auth, file, version stri
 		return nil, ce
 	}
 	return raw, nil
+}
+
+// PracticeArea is a firm practice area (listPracticeArea, settings:read).
+type PracticeArea struct {
+	ID     string `json:"id"`
+	Name   string `json:"name"`
+	Active bool   `json:"active"`
+}
+
+// PracticeAreas lists the firm's practice areas, the first page the core allows.
+func (c *Client) PracticeAreas(ctx context.Context, a Auth) ([]PracticeArea, error) {
+	var p page[PracticeArea]
+	err := c.Do(ctx, http.MethodGet, "/api/v1/practice-areas", a, nil, &p)
+	return p.Data, err
 }
 
 // Convert makes a PDF of a file through the core's conversion (convertFile, editor:run)

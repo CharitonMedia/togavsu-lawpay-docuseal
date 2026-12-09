@@ -616,6 +616,49 @@
     }
    }
   },
+  "/api/files/{file_id}/pages": {
+   "parameters": [
+    {
+     "name": "file_id",
+     "in": "path",
+     "required": true,
+     "description": "Core file id of a PDF or DOCX on a matter",
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "get": {
+    "operationId": "listFilePages",
+    "summary": "Page sizes of a PDF, or of a DOCX's PDF preview, for placing fields by page fraction",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "data": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/PageSize"
+           }
+          }
+         },
+         "required": [
+          "data"
+         ]
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
   "/api/requests": {
    "get": {
     "operationId": "listRequests",
@@ -1491,6 +1534,28 @@
       "type": "boolean"
      }
     }
+   },
+   "PageSize": {
+    "type": "object",
+    "properties": {
+     "page": {
+      "type": "integer",
+      "description": "Page number from 1"
+     },
+     "width_pt": {
+      "type": "number",
+      "description": "Page width in points"
+     },
+     "height_pt": {
+      "type": "number",
+      "description": "Page height in points"
+     }
+    },
+    "required": [
+     "page",
+     "width_pt",
+     "height_pt"
+    ]
    }
   }
  }

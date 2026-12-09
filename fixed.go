@@ -73,3 +73,13 @@ const (
 // first call to finish before a retry may run it again: far longer than any send takes,
 // so only a call that never finished (the module stopped mid-call) is taken over.
 const contractClaimStale = ten * minute
+
+// The placement screen draws pages at 96 dots per inch, a screen's own scale, and keeps
+// the last ten PDFs opened on it in memory so their pages draw without another download.
+const (
+	pageImageDPI     = two * two * two * two * two * three
+	pageCacheEntries = ten
+)
+
+// floatBits is the float size the placement screen reads and writes percents in.
+const floatBits = two * two * two * two * two * two

@@ -63,6 +63,9 @@ permissions:
   - scope: contracts:provide
     required: false
     reason: Let other modules send documents for signature (signature.request.v1).
+  - scope: settings:read
+    required: false
+    reason: List the firm's practice areas by name when an admin maps a DocuSeal template to them.
 provides:
   - contract: signature.request.v1
     operations:
@@ -116,6 +119,15 @@ tabs:
     title: DocuSeal setup
     placement: home
     path: /tab/setup
+  - id: requests
+    title: Signature requests
+    placement: home
+    path: /tab/requests
+    params: [request_id, status]
+  - id: templates
+    title: DocuSeal templates
+    placement: home
+    path: /tab/templates
   # The client's sign tab, kept out of the portal nav
   - id: sign
     title: Sign
@@ -132,6 +144,14 @@ matter_items:
     kind: action
     title: Send fee agreement
     path: /matter/send
+  - id: signature-requests
+    kind: panel
+    title: Signature requests
+    path: /matter/requests
+  - id: send-for-signature
+    kind: action
+    title: Send for signature
+    path: /matter/sign
 sidebar:
   - id: fee-agreements
     title: Fee agreements
@@ -139,6 +159,12 @@ sidebar:
     section: documents
     icon: file
     order: 400
+  - id: signature-requests
+    title: Signature requests
+    path: /tab/requests
+    section: documents
+    icon: file
+    order: 410
 help:
   heading: DocuSeal signing
   pages:
@@ -189,7 +215,7 @@ help:
     - id: any-document
       title: Sending any document for signature
       keywords: [sign, signature, docuseal, template, pdf, docx, reminder, void, resend, text]
-      covers: [/modules/lawpay-docuseal/tabs/agreements]
+      covers: [/modules/lawpay-docuseal/matter-items/send-for-signature, /modules/lawpay-docuseal/matter-items/signature-requests, /modules/lawpay-docuseal/tabs/requests, /modules/lawpay-docuseal/tabs/templates]
       body: |
         Any document on a matter can go out for signature through the firm's DocuSeal,
         to one signer or several: contacts on the matter and firm users, each with a role
@@ -200,10 +226,30 @@ help:
         on the matter, or a DOCX as its PDF when the module has the editor:run
         permission. A file with DocuSeal text tags goes as it is.
 
-        **Mapping a template:** give it a name, the practice areas it shows for, a signer
-        type for each DocuSeal role (client, another contact on the matter, or a firm
-        user) and, for any field, a matter value such as client_full_name or
-        matter_number, which arrives filled in.
+        **Send for signature** (matter screen action): pick a mapped template or, on pro,
+        a PDF or DOCX on the matter. For each signer pick the person, how the link goes
+        and their place in the order, check the title and the email text, then press
+        **Send for signature**. A file with no fields placed offers **Place the fields**,
+        or **Send it as it is** for a file with DocuSeal text tags.
+
+        **Placing fields** (pro): the file's pages show one under another. Add a role and
+        a color for each signer, pick who a field is for, then drag Signature, Initials,
+        Date signed, Text, Checkbox or Name onto a page. Drag a field or its corner to
+        move or resize it, or select it and use the arrow keys (Shift moves further, Alt
+        resizes, Page Up and Page Down change the page, Delete removes it). Every field is
+        also a row in the field table, where you can type its page and its left, top,
+        width and height as percents of the page, and tick whether it is required. The
+        fields are saved on the file and used again for its next version.
+
+        **Mapping a template** (DocuSeal templates tab, admins): give it a name, the
+        practice areas it shows for, a signer type for each DocuSeal role (client, another
+        contact on the matter, or a firm user) and, for any field, a matter value such as
+        client_full_name or matter_number, which arrives filled in. Practice area names
+        need the optional settings:read permission.
+
+        **Signature requests** (home tab and matter panel): every request with its
+        status. Open one to see each signer's state, resend a signer's link, or void it
+        with a reason.
 
         **Order:** all at once (the default) or in order, where each signer gets the link
         after the one before signs.
@@ -223,7 +269,8 @@ help:
 
         **Endpoints for agents** (under /m/lawpay-docuseal/api/, see openapi.json):
         GET /api/templates, GET and POST /api/template-maps, GET /api/send-options,
-        GET /api/signable-files, GET and PUT /api/layouts/{file_id}, GET and POST
+        GET /api/signable-files, GET and PUT /api/layouts/{file_id}, GET
+        /api/files/{file_id}/pages, GET and POST
         /api/requests, GET /api/requests/{id}, POST /api/requests/{id}/void and POST
         /api/requests/{id}/signers/{signer_id}/resend.
 events:
