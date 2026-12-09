@@ -179,12 +179,56 @@ func (s *Server) complete(ctx context.Context, st Settings, id string, at time.T
 	if n, _ := res.RowsAffected(); n != oneRow {
 		return nil
 	}
-	_, _ = s.c.DB.ExecContext(ctx, `UPDATE signers SET status = 'signed', signed_at = COALESCE(signed_at, $2)
-		WHERE request_id = $1 AND status IN ('waiting', 'sent')`, id, at)
+	if err := s.reconcileSigners(ctx, id, at); err != nil {
+		s.c.Logf("lawpay-docuseal: signers of request %s not reconciled: %v", id, err)
+	}
 	_, _ = s.c.DB.ExecContext(ctx, `UPDATE reminder_schedule SET stopped_at = $2, stop_reason = 'signed' WHERE request_id = $1 AND stopped_at IS NULL`,
 		id, s.now())
 	if err := s.fileDocument(ctx, st, id); err != nil {
 		s.c.Logf("lawpay-docuseal: executed request %s filing deferred: %v", id, err)
+	}
+	return nil
+}
+
+// reconcileSigners marks signed every signer DocuSeal's completion covers whose own
+// form.completed hasn't arrived, and writes each one's signature.signer_signed event, as
+// that webhook would have. A form.completed arriving later is ignored, since the request
+// has left sent; the outbox key (request, event, signer) keeps a consumer from getting
+// the same signer's event twice.
+func (s *Server) reconcileSigners(ctx context.Context, id string, at time.Time) error {
+	rows, err := s.c.DB.QueryContext(ctx, `UPDATE signers SET status = 'signed', signed_at = COALESCE(signed_at, $2)
+		WHERE request_id = $1 AND status IN ('waiting', 'sent') RETURNING id`, id, at)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for rows.Next() {
+		var sid string
+		if err := rows.Scan(&sid); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, sid)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil || len(ids) == zero {
+		return err
+	}
+	g, found, err := s.requestByID(ctx, id)
+	if err != nil || !found {
+		return err
+	}
+	for _, sg := range g.Signers {
+		if !has(ids, sg.ID) {
+			continue
+		}
+		signed := at
+		if sg.SignedAt != nil {
+			signed = *sg.SignedAt
+		}
+		s.event(ctx, coreapi.Service, "signature.signer_signed", "signature_request", g.ID, g.MatterID, sg.Role+" signed "+g.Title, false)
+		s.contractEvent(ctx, g, "signature.signer_signed", sg.ID, map[string]any{"role": sg.Kind, "contact_id": nullable(sg.ContactID),
+			"user_id": nullable(sg.UserID), "signed_at": signed.Format(time.RFC3339Nano)})
 	}
 	return nil
 }

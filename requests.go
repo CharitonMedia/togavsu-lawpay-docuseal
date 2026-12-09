@@ -80,7 +80,9 @@ type SignerInput struct {
 	ContactID string   `json:"contact_id"`
 	UserID    string   `json:"user_id"`
 	DeliverBy []string `json:"deliver_by"`
-	// PhoneE164 is the mobile number for a text when the contact's own isn't the one.
+	// PhoneE164 is the mobile number for a text when the contact's primary one isn't the
+	// one. It must be one of the contact's saved phone numbers; it is kept on the signer
+	// and every text to them goes there (sms.send.v1 to_e164).
 	PhoneE164 string `json:"phone_e164"`
 	// Order is the signing order (1 first; equal numbers sign together).
 	Order int `json:"order"`
@@ -140,10 +142,11 @@ var (
 )
 
 // resolvedSigner is a signer with what the core says about them at send time. Name,
-// email and phone are only held for the send and never stored.
+// email and phone are only held for the send and never stored; textTo, the saved number
+// the sender picked for texts, is kept on the signer.
 type resolvedSigner struct {
 	SignerInput
-	kind, name, email, phone string
+	kind, name, email, phone, textTo string
 }
 
 // fileSource is the PDF to send and where it came from.
@@ -306,8 +309,8 @@ func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Reques
 	for i, sg := range signers {
 		signerIDs[i] = s.id()
 		if _, err := tx.ExecContext(ctx, `INSERT INTO signers (id, request_id, position, role_label, role_kind, contact_id, user_id, deliver_by,
-			sign_order, status, docuseal_role) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'waiting', $4)`,
-			signerIDs[i], id, i+one, sg.Role, sg.kind, nullable(sg.ContactID), nullable(sg.UserID), sg.DeliverBy, sg.Order); err != nil {
+			sign_order, status, docuseal_role, text_to_e164) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'waiting', $4, $10)`,
+			signerIDs[i], id, i+one, sg.Role, sg.kind, nullable(sg.ContactID), nullable(sg.UserID), sg.DeliverBy, sg.Order, sg.textTo); err != nil {
 			return Request{}, err
 		}
 	}
@@ -604,12 +607,18 @@ func (s *Server) resolveSigners(ctx context.Context, a actor, m coreapi.Matter, 
 			if emailRe.MatchString(strings.TrimSpace(d.Email)) {
 				r.email = strings.TrimSpace(d.Email)
 			}
-			r.phone = strings.TrimSpace(r.PhoneE164)
+			r.textTo = strings.TrimSpace(r.PhoneE164)
+			r.phone = r.textTo
 			if r.phone == "" {
 				r.phone = strings.TrimSpace(d.Phone)
 			}
 			if r.phone != "" && !e164Re.MatchString(r.phone) {
 				return nil, invalidInput("validation_failed", "A mobile number is in +15555550100 form.", field+".phone_e164")
+			}
+			// A picked number is one of the contact's saved numbers: texting sends only to those.
+			if r.textTo != "" && !has(d.Phones, r.textTo) {
+				return nil, invalidInput("validation_failed", "That mobile number isn't one of "+r.name+"'s saved phone numbers. Add it to the contact first.",
+					field+".phone_e164")
 			}
 			if has(r.DeliverBy, byEmail) && r.email == "" {
 				return nil, invalidInput("signer_missing_email", r.name+" has no email.", field+".contact_id")
@@ -875,10 +884,20 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 				MessageID string `json:"message_id"`
 				Status    string `json:"status"`
 			}
+			in := map[string]any{"contact_id": sg.ContactID, "matter_id": g.MatterID, "body": text, "kind": kind}
+			// The number the sender picked goes with every text: the first link, a resend
+			// and each reminder.
+			var to string
+			if err := s.c.DB.QueryRowContext(ctx, `SELECT text_to_e164 FROM signers WHERE id = $1`, sg.ID).Scan(&to); err != nil && !errors.Is(err, errNoRows) {
+				record(byText, "failed", "unavailable", "The text wasn't sent: the signer's mobile number couldn't be read."+emailStill(sg))
+				continue
+			}
+			if to != "" {
+				in["to_e164"] = to
+			}
 			// The module texts as itself, as its reminders do: a viewer context forwarded
 			// by a signature.request.v1 consumer can't be forwarded again.
-			err := s.core.CallContract(ctx, coreapi.Service, smsContract, "send", s.id(), map[string]any{"contact_id": sg.ContactID, "matter_id": g.MatterID,
-				"body": text, "kind": kind}, &out)
+			err := s.core.CallContract(ctx, coreapi.Service, smsContract, "send", s.id(), in, &out)
 			var ce *coreapi.ContractError
 			switch {
 			case err == nil:
@@ -917,6 +936,8 @@ func textRefusal(ce *coreapi.ContractError) string {
 		return "the signer hasn't agreed to texts."
 	case "no_number":
 		return "the signer has no mobile number."
+	case "not_contact_number":
+		return "the number picked for texts isn't one of the signer's saved phone numbers any more."
 	case "quiet_hours":
 		return "it's quiet hours. " + strings.TrimSpace(ce.Message)
 	case "texting_off":

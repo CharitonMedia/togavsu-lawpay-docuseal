@@ -252,8 +252,10 @@ type ContactAddress struct {
 }
 
 // Details are a contact's current primary email, phone and address, read at send time.
+// Phones are all of the contact's current phone numbers, the primary one included.
 type Details struct {
 	Email, Phone string
+	Phones       []string
 	Address      ContactAddress
 }
 
@@ -263,7 +265,8 @@ func current(effectiveTo *string) bool {
 	return effectiveTo == nil || *effectiveTo == ""
 }
 
-// ContactDetails reads a contact's current primary email, phone and address.
+// ContactDetails reads a contact's current primary email, phone and address, and every
+// current phone number.
 func (c *Client) ContactDetails(ctx context.Context, a Auth, contact string) (Details, error) {
 	q := "?" + url.Values{"contact_id": {contact}}.Encode()
 	var d Details
@@ -281,7 +284,11 @@ func (c *Client) ContactDetails(ctx context.Context, a Auth, contact string) (De
 		return d, err
 	}
 	for _, p := range phones.Data {
-		if current(p.EffectiveTo) && (p.Primary || d.Phone == "") {
+		if !current(p.EffectiveTo) {
+			continue
+		}
+		d.Phones = append(d.Phones, p.E164)
+		if p.Primary || d.Phone == "" {
 			d.Phone = p.E164
 		}
 	}

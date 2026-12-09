@@ -2,7 +2,8 @@
 -- mapped DocuSeal template, to one or several signers. The fee agreement's signings table
 -- is unchanged; the all_requests and request_signers views show both kinds as requests
 -- with signers, a fee agreement as two (client and firm). Contact and user details are
--- read from the core at send time and never stored here.
+-- read from the core at send time and never stored here, except the one saved mobile
+-- number a sender picks for a signer's texts (signers.text_to_e164).
 
 CREATE TABLE document_requests (
   id TEXT PRIMARY KEY,
@@ -70,6 +71,9 @@ CREATE TABLE signers (
   declined_at TIMESTAMPTZ,
   -- What the sender sees about the last delivery: a refused text, a failed email.
   delivery_note TEXT NOT NULL DEFAULT '',
+  -- The mobile number the sender picked for texts, one of the contact's saved numbers;
+  -- '' texts the contact's primary number. Sent as sms.send.v1 to_e164.
+  text_to_e164 TEXT NOT NULL DEFAULT '' CHECK (text_to_e164 = '' OR text_to_e164 ~ '^\+[1-9][0-9]{6,14}$'),
   CHECK ((contact_id IS NULL) <> (user_id IS NULL)),
   CHECK ((role_kind = 'firm') = (user_id IS NOT NULL)),
   UNIQUE (request_id, position)
