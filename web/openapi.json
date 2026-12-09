@@ -2,7 +2,7 @@
  "openapi": "3.1.0",
  "info": {
   "title": "DocuSeal signing module API",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Agent API of the lawpay-docuseal Togavsu module (DocuSeal signing), served by the core under /m/lawpay-docuseal/api/. Every call carries the viewer's X-Togavsu-Context-Token, and the module acts only as that viewer can. Amounts are integer cents. The module takes no payments: card and bank payments and refunds run through the LawPay built into the core."
  },
  "servers": [
@@ -387,6 +387,434 @@
      }
     }
    }
+  },
+  "/api/templates": {
+   "get": {
+    "operationId": "listTemplates",
+    "summary": "DocuSeal templates with their maps",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "data": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/Template"
+           }
+          }
+         },
+         "required": [
+          "data"
+         ]
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/template-maps": {
+   "get": {
+    "operationId": "listTemplateMaps",
+    "summary": "Template maps",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "data": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/TemplateMap"
+           }
+          }
+         },
+         "required": [
+          "data"
+         ]
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   },
+   "post": {
+    "operationId": "saveTemplateMap",
+    "summary": "Map a DocuSeal template (admins only); a second save replaces the map",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/TemplateMapInput"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/TemplateMap"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/send-options": {
+   "get": {
+    "operationId": "sendOptions",
+    "summary": "What the send screen offers on a matter",
+    "parameters": [
+     {
+      "name": "matter_id",
+      "in": "query",
+      "required": true,
+      "description": "Core matter id",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/SendOptions"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/signable-files": {
+   "get": {
+    "operationId": "listSignableFiles",
+    "summary": "PDFs on a matter, and DOCX files when editor:run is granted",
+    "parameters": [
+     {
+      "name": "matter_id",
+      "in": "query",
+      "required": true,
+      "description": "Core matter id",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "data": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/SignableFile"
+           }
+          }
+         },
+         "required": [
+          "data"
+         ]
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/layouts/{file_id}": {
+   "parameters": [
+    {
+     "name": "file_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "get": {
+    "operationId": "getLayout",
+    "summary": "A file's saved field layout",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Layout"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   },
+   "put": {
+    "operationId": "saveLayout",
+    "summary": "Save a file's field layout",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/Layout"
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Layout"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/requests": {
+   "get": {
+    "operationId": "listRequests",
+    "summary": "Signature requests the viewer can see, fee agreements included",
+    "parameters": [
+     {
+      "name": "matter_id",
+      "in": "query",
+      "required": false,
+      "description": "Core matter id",
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "status",
+      "in": "query",
+      "required": false,
+      "description": "Request status",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "data": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/Request"
+           }
+          }
+         },
+         "required": [
+          "data"
+         ]
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   },
+   "post": {
+    "operationId": "sendRequest",
+    "summary": "Send a document or a mapped template for signature",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "$ref": "#/components/schemas/SendRequest"
+       }
+      }
+     }
+    },
+    "responses": {
+     "201": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Request"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/requests/{id}": {
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "get": {
+    "operationId": "getRequest",
+    "summary": "One signature request",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Request"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/requests/{id}/void": {
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "post": {
+    "operationId": "voidRequest",
+    "summary": "Void a sent document request and archive its DocuSeal submission",
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "reason": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "reason"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Request"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/requests/{id}/signers/{signer_id}/resend": {
+   "parameters": [
+    {
+     "name": "id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    },
+    {
+     "name": "signer_id",
+     "in": "path",
+     "required": true,
+     "schema": {
+      "type": "string"
+     }
+    }
+   ],
+   "post": {
+    "operationId": "resendSigner",
+    "summary": "Send a signer's link again by the same ways",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Request"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
   }
  },
  "components": {
@@ -475,6 +903,594 @@
      }
     },
     "required": []
+   },
+   "SignerInput": {
+    "type": "object",
+    "description": "A contact on the matter (contact_id) or an active firm user (user_id), never both.",
+    "properties": {
+     "key": {
+      "type": "string",
+      "description": "Names the signer for placed fields; default s1, s2, ... by position."
+     },
+     "role": {
+      "type": "string",
+      "description": "Role label (for a template, the DocuSeal role). Default Client, Signer or Firm."
+     },
+     "contact_id": {
+      "type": "string"
+     },
+     "user_id": {
+      "type": "string"
+     },
+     "deliver_by": {
+      "type": "array",
+      "items": {
+       "type": "string",
+       "enum": [
+        "email",
+        "text",
+        "portal"
+       ]
+      },
+      "description": "Default email. A firm user gets email only; portal needs client portal access."
+     },
+     "phone_e164": {
+      "type": "string",
+      "description": "Mobile number for texts when it isn't the contact's primary one. It must be one of the contact's saved phone numbers; every text to this signer goes there."
+     },
+     "order": {
+      "type": "integer",
+      "description": "Signing turn for in_order; equal numbers sign together."
+     }
+    }
+   },
+   "FieldInput": {
+    "type": "object",
+    "description": "A field placed on the PDF. x, y, w and h are fractions of the page from its top left.",
+    "properties": {
+     "signer": {
+      "type": "string",
+      "description": "The signer's key."
+     },
+     "type": {
+      "type": "string",
+      "enum": [
+       "signature",
+       "initials",
+       "date_signed",
+       "text",
+       "checkbox",
+       "name"
+      ]
+     },
+     "name": {
+      "type": "string"
+     },
+     "required": {
+      "type": "boolean"
+     },
+     "page": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "x": {
+      "type": "number"
+     },
+     "y": {
+      "type": "number"
+     },
+     "w": {
+      "type": "number"
+     },
+     "h": {
+      "type": "number"
+     }
+    },
+    "required": [
+     "signer",
+     "type",
+     "page",
+     "x",
+     "y",
+     "w",
+     "h"
+    ]
+   },
+   "Reminders": {
+    "type": "object",
+    "properties": {
+     "every_days": {
+      "type": "integer"
+     },
+     "max": {
+      "type": "integer"
+     }
+    },
+    "description": "0 turns reminders off."
+   },
+   "SendRequest": {
+    "type": "object",
+    "description": "A file (file_id) or a mapped template (template_map_id or docuseal_template_id), not both. Any file needs docuseal_edition pro.",
+    "properties": {
+     "matter_id": {
+      "type": "string"
+     },
+     "title": {
+      "type": "string"
+     },
+     "file_id": {
+      "type": "string"
+     },
+     "template_map_id": {
+      "type": "string"
+     },
+     "docuseal_template_id": {
+      "type": "integer",
+      "format": "int64"
+     },
+     "signers": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/SignerInput"
+      }
+     },
+     "fields": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/FieldInput"
+      }
+     },
+     "use_layout": {
+      "type": "boolean",
+      "description": "Use the file's saved layout when fields is empty."
+     },
+     "as_is": {
+      "type": "boolean",
+      "description": "Send a file that carries DocuSeal text tags with no placed fields."
+     },
+     "order": {
+      "type": "string",
+      "enum": [
+       "all_at_once",
+       "in_order"
+      ]
+     },
+     "subject": {
+      "type": "string"
+     },
+     "message": {
+      "type": "string"
+     },
+     "expire_days": {
+      "type": "integer",
+      "description": "0 means no expiry. Default the expire_days setting."
+     },
+     "reminders": {
+      "$ref": "#/components/schemas/Reminders"
+     }
+    },
+    "required": [
+     "matter_id",
+     "signers"
+    ]
+   },
+   "RequestSigner": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "position": {
+      "type": "integer"
+     },
+     "role": {
+      "type": "string"
+     },
+     "kind": {
+      "type": "string",
+      "enum": [
+       "client",
+       "other",
+       "firm"
+      ]
+     },
+     "contact_id": {
+      "type": "string"
+     },
+     "user_id": {
+      "type": "string"
+     },
+     "deliver_by": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "order": {
+      "type": "integer"
+     },
+     "status": {
+      "type": "string",
+      "enum": [
+       "waiting",
+       "sent",
+       "signed",
+       "declined",
+       "stopped"
+      ]
+     },
+     "sent_at": {
+      "type": "string"
+     },
+     "signed_at": {
+      "type": "string"
+     },
+     "declined_at": {
+      "type": "string"
+     },
+     "delivery_note": {
+      "type": "string",
+      "description": "Why a way of delivery didn't go, for the sender."
+     },
+     "reminders_sent": {
+      "type": "integer"
+     },
+     "next_reminder_at": {
+      "type": "string"
+     }
+    }
+   },
+   "Request": {
+    "type": "object",
+    "description": "A signature request: a document, or a fee agreement shown as a two-signer request. Signing links never appear.",
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "kind": {
+      "type": "string",
+      "enum": [
+       "document",
+       "fee_agreement"
+      ]
+     },
+     "title": {
+      "type": "string"
+     },
+     "matter_id": {
+      "type": "string"
+     },
+     "file_id": {
+      "type": "string"
+     },
+     "fee_agreement_id": {
+      "type": "string"
+     },
+     "source": {
+      "type": "string",
+      "enum": [
+       "template",
+       "pdf",
+       "tags"
+      ]
+     },
+     "docuseal_template_id": {
+      "type": "integer",
+      "format": "int64"
+     },
+     "order": {
+      "type": "string"
+     },
+     "state": {
+      "type": "string"
+     },
+     "status": {
+      "type": "string",
+      "enum": [
+       "sending",
+       "sent",
+       "partially_signed",
+       "completed",
+       "declined",
+       "expired",
+       "voided",
+       "error"
+      ]
+     },
+     "label": {
+      "type": "string"
+     },
+     "sent_at": {
+      "type": "string"
+     },
+     "expires_at": {
+      "type": "string"
+     },
+     "completed_at": {
+      "type": "string"
+     },
+     "executed_file_id": {
+      "type": "string"
+     },
+     "audit_file_id": {
+      "type": "string"
+     },
+     "sent_file_id": {
+      "type": "string"
+     },
+     "void_reason": {
+      "type": "string"
+     },
+     "last_error": {
+      "type": "string"
+     },
+     "sent_by": {
+      "type": "string"
+     },
+     "reminders": {
+      "$ref": "#/components/schemas/Reminders"
+     },
+     "signers": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/RequestSigner"
+      }
+     }
+    }
+   },
+   "TemplateMapInput": {
+    "type": "object",
+    "properties": {
+     "docuseal_template_id": {
+      "type": "integer",
+      "format": "int64"
+     },
+     "name": {
+      "type": "string"
+     },
+     "practice_area_ids": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "role_map": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "role": {
+         "type": "string"
+        },
+        "signer_type": {
+         "type": "string",
+         "enum": [
+          "client",
+          "other",
+          "firm"
+         ]
+        }
+       }
+      }
+     },
+     "field_map": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "field": {
+         "type": "string"
+        },
+        "token": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "active": {
+      "type": "boolean"
+     }
+    },
+    "required": [
+     "docuseal_template_id",
+     "name",
+     "role_map"
+    ]
+   },
+   "TemplateMap": {
+    "allOf": [
+     {
+      "$ref": "#/components/schemas/TemplateMapInput"
+     },
+     {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "string"
+       },
+       "updated_at": {
+        "type": "string"
+       }
+      }
+     }
+    ]
+   },
+   "Template": {
+    "type": "object",
+    "description": "A DocuSeal template with its map, if any.",
+    "properties": {
+     "id": {
+      "type": "integer",
+      "format": "int64"
+     },
+     "name": {
+      "type": "string"
+     },
+     "roles": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     },
+     "fields": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        },
+        "type": {
+         "type": "string"
+        },
+        "role": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "map": {
+      "$ref": "#/components/schemas/TemplateMap"
+     }
+    }
+   },
+   "Layout": {
+    "type": "object",
+    "properties": {
+     "file_id": {
+      "type": "string"
+     },
+     "version_id": {
+      "type": "string"
+     },
+     "signers": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "key": {
+         "type": "string"
+        },
+        "role": {
+         "type": "string"
+        },
+        "color": {
+         "type": "string"
+        }
+       }
+      }
+     },
+     "fields": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/FieldInput"
+      }
+     },
+     "updated_at": {
+      "type": "string"
+     }
+    }
+   },
+   "SendOptions": {
+    "type": "object",
+    "properties": {
+     "edition": {
+      "type": "string",
+      "enum": [
+       "free",
+       "pro"
+      ]
+     },
+     "can_send_any_file": {
+      "type": "boolean"
+     },
+     "pro_message": {
+      "type": "string"
+     },
+     "editor_run": {
+      "type": "boolean"
+     },
+     "templates": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/TemplateMap"
+      }
+     },
+     "defaults": {
+      "type": "object"
+     },
+     "parties": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/OptionPerson"
+      }
+     },
+     "firm_users": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/OptionPerson"
+      }
+     },
+     "tokens": {
+      "type": "array",
+      "items": {
+       "type": "string"
+      }
+     }
+    }
+   },
+   "OptionPerson": {
+    "type": "object",
+    "properties": {
+     "contact_id": {
+      "type": "string"
+     },
+     "user_id": {
+      "type": "string"
+     },
+     "name": {
+      "type": "string"
+     },
+     "role": {
+      "type": "string"
+     },
+     "kind": {
+      "type": "string"
+     },
+     "has_email": {
+      "type": "boolean"
+     },
+     "has_mobile": {
+      "type": "boolean"
+     },
+     "portal_access": {
+      "type": "boolean"
+     }
+    }
+   },
+   "SignableFile": {
+    "type": "object",
+    "properties": {
+     "id": {
+      "type": "string"
+     },
+     "name": {
+      "type": "string"
+     },
+     "kind": {
+      "type": "string",
+      "enum": [
+       "pdf",
+       "docx"
+      ]
+     },
+     "version_id": {
+      "type": "string"
+     },
+     "has_layout": {
+      "type": "boolean"
+     }
+    }
    }
   }
  }

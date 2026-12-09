@@ -1,11 +1,12 @@
 # DocuSeal signing for Togavsu: fee agreements sent through DocuSeal, signed by the client
-# in the portal and countersigned by the firm. Payments, refunds, and reconciliation are
+# in the portal and countersigned by the firm, and any document on a matter sent to one or
+# several signers (PRD section 11). Payments, refunds, and reconciliation are
 # the core's built-in LawPay (Administrative > Payments) and the LawPay dashboard; this
 # module touches no payment. The id stays lawpay-docuseal because installs and other
 # modules already know it by that id.
 id: lawpay-docuseal
 name: DocuSeal signing
-version: "2.0.0"
+version: "2.1.0"
 author: Chariton Media
 homepage: https://github.com/CharitonMedia/togavsu-lawpay-docuseal
 license: Same as Togavsu
@@ -50,6 +51,31 @@ permissions:
     reason: Read the firm's time zone for the date a fee agreement was signed, when no one is signed in.
   - scope: client_access:read
     reason: Check that the client can sign in to the portal before sending a fee agreement.
+  - scope: editor:run
+    required: false
+    reason: Send a DOCX as its PDF from the core's conversion. Without it only PDFs can be sent.
+  - scope: users:directory
+    required: false
+    reason: Add firm users as signers, with the work email DocuSeal needs.
+  - scope: contracts:call
+    required: false
+    reason: Text signing links and reminders through the texting module (sms.send.v1).
+  - scope: contracts:provide
+    required: false
+    reason: Let other modules send documents for signature (signature.request.v1).
+provides:
+  - contract: signature.request.v1
+    operations:
+      - name: create
+        path: /contracts/signature.request.v1/create
+      - name: status
+        path: /contracts/signature.request.v1/status
+      - name: void
+        path: /contracts/signature.request.v1/void
+      - name: resend
+        path: /contracts/signature.request.v1/resend
+consumes:
+  - contract: sms.send.v1
 inbound_webhooks:
   - id: docuseal
     path: /hooks/docuseal
@@ -57,6 +83,9 @@ notifications:
   - kind: exception
     label: Fee agreement signing exceptions
     default_channels: [in_app, email]
+  - kind: signing
+    label: Signature requests declined or expired
+    default_channels: [in_app]
 widgets:
   - id: awaiting-signature
     title: Fee agreements awaiting signature
@@ -157,6 +186,46 @@ help:
         admins also see the open signing exceptions there: a signed PDF that couldn't be
         filed, a DocuSeal submission left behind, or a client who declined. Each has
         **Resolve**, which needs a note.
+    - id: any-document
+      title: Sending any document for signature
+      keywords: [sign, signature, docuseal, template, pdf, docx, reminder, void, resend, text]
+      covers: [/modules/lawpay-docuseal/tabs/agreements]
+      body: |
+        Any document on a matter can go out for signature through the firm's DocuSeal,
+        to one signer or several: contacts on the matter and firm users, each with a role
+        label.
+
+        **Which DocuSeal you have** (setting *DocuSeal edition*): on **free**, staff send
+        a DocuSeal template the admin has mapped. On **pro**, staff can also send any PDF
+        on the matter, or a DOCX as its PDF when the module has the editor:run
+        permission. A file with DocuSeal text tags goes as it is.
+
+        **Mapping a template:** give it a name, the practice areas it shows for, a signer
+        type for each DocuSeal role (client, another contact on the matter, or a firm
+        user) and, for any field, a matter value such as client_full_name or
+        matter_number, which arrives filled in.
+
+        **Order:** all at once (the default) or in order, where each signer gets the link
+        after the one before signs.
+
+        **How the link goes:** by email from the firm's mail, by text through the texting
+        module, and to the client portal's Sign tab for clients with portal access.
+        DocuSeal's own emails stay off. If a text can't go, the email still goes and the
+        request says why.
+
+        **Reminders** go every *reminder_every_days* days, at most *reminder_max*, the
+        same ways the link went, and stop when the signer signs, the request is voided
+        or it expires (*expire_days*).
+
+        When everyone has signed, the signed PDF and DocuSeal's audit trail are filed on
+        the matter, the PDF marked executed. **Void** stops an open request and its
+        links; **Resend** sends one signer the same link again.
+
+        **Endpoints for agents** (under /m/lawpay-docuseal/api/, see openapi.json):
+        GET /api/templates, GET and POST /api/template-maps, GET /api/send-options,
+        GET /api/signable-files, GET and PUT /api/layouts/{file_id}, GET and POST
+        /api/requests, GET /api/requests/{id}, POST /api/requests/{id}/void and POST
+        /api/requests/{id}/signers/{signer_id}/resend.
 events:
   - fee_agreement.updated
   - file.background_authorized
@@ -220,3 +289,33 @@ settings:
     label: Automatic retries before a signing exception
     type: int
     default: "3"
+  - key: docuseal_edition
+    label: DocuSeal edition (free sends templates only; pro also sends any PDF or DOCX)
+    type: enum
+    options: [free, pro]
+    default: free
+  - key: expire_days
+    label: Days before a signature request expires in DocuSeal
+    type: int
+    default: "30"
+  - key: reminder_every_days
+    label: Days between reminders to a signer who hasn't signed
+    type: int
+    default: "3"
+  - key: reminder_max
+    label: Most reminders a signer gets (0 none)
+    type: int
+    default: "3"
+  - key: email_subject
+    label: Default subject of the signing email ({document} and {firm_name} are filled in)
+    type: string
+    default: "Please sign {document}"
+  - key: email_body
+    label: Default text of the signing email ({document} and {firm_name} are filled in)
+    type: string
+    default: "{firm_name} sent you {document} to sign. Use the link below to review and sign it."
+  - key: default_order
+    label: Default signing order for a document (all_at_once or in_order)
+    type: enum
+    options: [all_at_once, in_order]
+    default: all_at_once

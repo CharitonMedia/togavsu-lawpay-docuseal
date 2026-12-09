@@ -107,6 +107,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("GET /hooks/docuseal", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, map[string]bool{"ok": true}) })
 	s.pageRoutes(m)
 	s.apiRoutes(m)
+	s.requestRoutes(m)
 	return m
 }
 
@@ -118,6 +119,12 @@ type Settings struct {
 	TemplateID                                   int64
 	SignerName, SignerEmail                      string
 	ExpireDays, RetryLimit, SweepMinutes         int
+
+	// Signing any document (PRD 11.9).
+	Edition                        string
+	DocExpireDays                  int
+	ReminderEvery, ReminderMax     int
+	EmailSubject, EmailBody, Order string
 }
 
 func atoi(v string) int {
@@ -135,8 +142,28 @@ func parseSettings(m map[string]string) Settings {
 		DocuSealBase: m["docuseal_base_url"], DocuSealKey: m["docuseal_api_key"], DocuSealHookToken: m["docuseal_webhook_token"],
 		TemplateID: atoi64(m["docuseal_template_id"]), SignerName: m["firm_signer_name"], SignerEmail: m["firm_signer_email"],
 		ExpireDays: atoi(m["signing_expire_days"]), RetryLimit: atoi(m["retry_limit"]), SweepMinutes: atoi(m["reconcile_interval_minutes"]),
+		Edition: orDefault(m, "docuseal_edition"), DocExpireDays: atoi(orDefault(m, "expire_days")),
+		ReminderEvery: atoi(orDefault(m, "reminder_every_days")), ReminderMax: atoi(orDefault(m, "reminder_max")),
+		EmailSubject: orDefault(m, "email_subject"), EmailBody: orDefault(m, "email_body"), Order: orDefault(m, "default_order"),
 	}
 }
+
+// orDefault is the setting's value, or its manifest default when the core has none.
+func orDefault(m map[string]string, key string) string {
+	if v, ok := m[key]; ok && strings.TrimSpace(v) != "" {
+		return v
+	}
+	return settingDefault(key)
+}
+
+// DocumentsReady reports whether DocuSeal is set up for sending any document: its
+// address, API key and webhook token. The fee agreement settings aren't needed.
+func (st Settings) DocumentsReady() bool {
+	return st.DocuSealBase != "" && st.DocuSealKey != "" && st.DocuSealHookToken != ""
+}
+
+// Pro reports whether the firm's DocuSeal sends uploaded files (docuseal_edition pro).
+func (st Settings) Pro() bool { return st.Edition == "pro" }
 
 // DocuSealReady reports whether every DocuSeal setting is set.
 func (st Settings) DocuSealReady() bool {

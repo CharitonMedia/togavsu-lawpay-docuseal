@@ -6,6 +6,10 @@ The module touches no payments. Card and bank payments, refunds, and payment fix
 
 The module runs in its own container, talks to the core only through the core API, and keeps its records in its own schema, tied to core records by `ON DELETE RESTRICT` foreign keys. [docs/SPEC.md](docs/SPEC.md) is the full design. It's free and licensed the same as Togavsu (see LICENSE).
 
+## Version 2.1.0 signs any document
+
+Staff can also send any document on a matter for signature, to one signer or several: contacts on the matter and firm users. On DocuSeal's free edition they send a DocuSeal template the admin has mapped; on Pro they can also send any PDF with fields placed, or a DOCX as its PDF. Links go by email, by text through the texting module, and to the client portal. The module sends reminders, and files the signed PDF and the audit trail on the matter. Other modules send documents through the `signature.request.v1` contract ([docs/contracts/signature.request.v1.md](docs/contracts/signature.request.v1.md)). Set **DocuSeal edition** to match your DocuSeal.
+
 ## Version 2.0.0 dropped payments
 
 Version 2.0.0 removed the module's own LawPay charges, refunds, reconciliation, and payment pages; migration `0007_drop_payments.sql` drops their tables. The module id stays `lawpay-docuseal`, because installs and other modules already know it by that id.

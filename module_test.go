@@ -12,7 +12,7 @@ func TestManifestIdentityAndSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	m := string(files[ManifestFile])
-	for _, line := range []string{"id: lawpay-docuseal", `version: "2.0.0"`, "name: DocuSeal signing", "author: Chariton Media", "license: Same as Togavsu", "price: Free"} {
+	for _, line := range []string{"id: lawpay-docuseal", `version: "2.1.0"`, "name: DocuSeal signing", "author: Chariton Media", "license: Same as Togavsu", "price: Free"} {
 		if !strings.Contains(m, "\n"+line+"\n") {
 			t.Errorf("manifest lacks %q", line)
 		}
