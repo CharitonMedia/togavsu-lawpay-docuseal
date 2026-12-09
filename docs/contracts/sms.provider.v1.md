@@ -1,0 +1,107 @@
+# sms.provider.v1
+
+Send and receive text messages through a carrier. Provided by phone-zoom (Zoom Phone SMS) and texting-telnyx
+(Telnyx); consumed by texting. Many providers per firm: texting sends through the one its provider setting picks
+and takes inbound messages from every linked provider.
+
+## Setup
+
+Each provider declares `provides: sms.provider.v1` with `many: true` and the numbers, send and media operations,
+and requests `contracts:provide`. Texting declares `consumes: sms.provider.v1` and requests `contracts:call`.
+The admin approves both and links texting to each provider. Calls follow the broker rules in
+[the README](README.md). Texting lists its linked providers with
+`GET /api/v1/modules/contracts/sms.provider.v1/providers` and names the one its provider setting picks in
+`X-Togavsu-Contract-Provider` on every call.
+
+## Operations the provider serves
+
+- **numbers** `{}` returns `{ "numbers": [ { "provider_number_id": "...", "e164": "+1...", "label": "...",
+  "provider_user_id": string|null } ] }`: the firm numbers the provider can text from. `provider_user_id` is the
+  provider's user the number is assigned to, or null for a shared number.
+- **send** `{ "provider_number_id": "...", "to_e164": "+1...", "body": "...", "media": [ "<CORE-44 file share
+  link>" ] }` returns `{ "provider_message_id": "...", "status": "queued" | "sent" | "delivered" | "failed" |
+  "undelivered", "carrier_record": <carrier record> | null }`. `carrier_record` holds the carrier's own answer
+  to the send (see Carrier records below), or null when the provider has none. `media` may be empty. The provider fetches each link once and never stores, logs or returns
+  it. Errors add `too_large` (a media file is over the provider's size limit; the message names the limit). A
+  carrier refusal after the provider accepts the message, such as a 10DLC registration refusal, comes back as a
+  message.status event with status `failed`, not as an error, and the provider doesn't send it again.
+- **media** `{ "media_ref": "..." }` returns `{ "content_type": "...", "bytes_base64": "..." }`. Errors add
+  `too_large` (the file is over the core's modules.contract_call_max_bytes setting) and `expired` (the provider
+  no longer holds the file).
+
+  A successful media answer (`"ok": true`) is texting's confirmation that the file is filed. Texting saves the
+  bytes before it does anything else with the answer: it files them as a core file on the conversation's matter,
+  or holds them in its own staging until the conversation is linked (PRD 8.9). A provider that keeps its own
+  copy of inbound files deletes the file once it has sent that answer, or when its own limit runs out if texting
+  never fetches it (30 days for texting-telnyx, PRD 10.2). After deletion every media call for that `media_ref`
+  answers `expired`, including a replay of the same `request_id`. An error answer confirms nothing and the
+  provider keeps the file.
+
+## Events (provider to consumer)
+
+- **message.received:** `{ "provider": "<provider module id>", "provider_message_id": "...",
+  "provider_number_id": "...", "from_e164": "+1...", "to_e164": "+1...", "body": "...", "media_refs": [ "..." ],
+  "received_at": "<ISO 8601>", "carrier_record": <carrier record> | null }`. Every field is present on every
+  event. `body` is a string and is `""` when the message has no words, such as a picture alone; it is never
+  null. `media_refs` are opaque values for the media operation and is `[]` when the message has no pictures.
+  `received_at` is the time the carrier gives for the message, passed through as the carrier gave it (ISO
+  8601); when the carrier gives none, it is the time the provider received the webhook, in RFC 3339 UTC. `carrier_record` is the carrier's webhook as the
+  provider received it (see Carrier records below), or null when the provider has none.
+- **message.status:** `{ "provider_message_id": "...", "status": "queued" | "sent" | "delivered" | "failed" |
+  "undelivered", "status_at": "<ISO 8601>", "error_code": string|null, "error_text": string|null,
+  "cost": string|null, "currency": string|null, "carrier_record": <carrier record> | null }`. Every field is
+  present on every event. A message gets one event for each status change the carrier reports, so the events
+  for one `provider_message_id` are its delivery history. `status_at` is the time the carrier gives for that
+  status, passed through as the carrier gave it (ISO 8601), or the time the provider received the webhook, in
+  RFC 3339 UTC, when the carrier gives none.
+  `cost` is a decimal string as the provider reports it and `currency` is its ISO 4217 code; both are null
+  when the provider doesn't report a cost. `carrier_record` is as in message.received.
+
+## Carrier records
+
+A carrier record keeps what the carrier sent, unchanged, so the firm can show where a text came from and when
+as part of the matter's record of a text (Patrick's direction of December 9, 2026: every text is filed in
+full on its matter with its transmission data, for proof). Its shape is
+`{ "source": "webhook" | "api_response", "received_at": "<ISO 8601>", "headers": { "<name>": "<value>" },
+"payload_base64": "...", "signature_verified": true | false }`.
+
+- `source` is `webhook` for a carrier's webhook (message.received and message.status) and `api_response` for
+  the carrier's answer to a send.
+- `received_at` is when the provider received it, in RFC 3339 UTC.
+- `headers` holds, with names in lower case, only the headers the carrier uses to sign or time the delivery
+  (for example `telnyx-signature-ed25519` and `telnyx-timestamp`, or `x-zm-signature` and
+  `x-zm-request-timestamp`), plus `content-type`, `date` and the carrier's own request id header when present.
+  It never holds an `authorization` header, a cookie, an API key or any other credential.
+- `payload_base64` is the exact body bytes the provider received, in standard base64, before any parsing.
+- `signature_verified` is true when the provider checked the carrier's signature on these bytes and it passed.
+  An `api_response` record has no signature and is false.
+
+A record is at most 256 KiB of body bytes. A provider that receives a larger body sends `carrier_record: null`
+and logs that it did. The record is evidence, not a credential: a carrier signature proves who sent the bytes
+and lets no one send anything.
+
+Every linked texting consumer receives these events. Texting takes the provider from the delivery's verified
+`X-Togavsu-Sender`. The `provider` field in message.received is a copy for display; when it differs from the
+verified sender, texting drops the event.
+
+## Beyond PRD 8.3
+
+PRD 8.3 lists the fields of send, message.received and message.status. This contract adds, following Patrick's
+direction of December 9, 2026 that every text is kept in full with its transmission data: `carrier_record` in
+send's result and in both events, and `status_at` in message.status. Both are always present; a provider with
+nothing to put there sends null for `carrier_record`. Providers built before these fields existed leave them
+out, so a consumer treats a missing `carrier_record` as null and a missing `status_at` as the time the event
+reached it.
+
+## Exceptions to the shared rules
+
+- **No secrets in bodies.** Each entry in send's `media` is a CORE-44 file share link, a signed URL. It is the
+  only one this contract carries. Neither side stores, logs or shows it, and no response or event repeats it.
+- **No secrets in bodies (bytes and signature headers).** `carrier_record` carries the carrier's own body bytes
+  in `payload_base64` and the carrier's signature and time headers in `headers`, in send's result and in both
+  events. These are the carrier's signature on its own delivery, kept as evidence; they are not the broker's
+  signature headers and grant no access. No other bytes and no other headers cross this contract this way, and
+  `headers` never holds an authorization header, cookie, API key or other credential.
+- **Request envelope replay.** Once a provider has deleted a file after a successful media answer, a replay of
+  that media call's `request_id` answers `expired` instead of the saved result. This covers only the media
+  operation.
