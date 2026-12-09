@@ -53,6 +53,8 @@ type docEnv struct {
 
 	dsMu sync.Mutex
 	dss  *fake.DocuSealServer
+	// hold, when set, runs before each DocuSeal call, so a test can keep one waiting.
+	hold func(*http.Request)
 
 	smsMu    sync.Mutex
 	texts    []textCall
@@ -70,6 +72,18 @@ func (d *docEnv) docuseal() *fake.DocuSealServer {
 	return d.dss
 }
 
+func (d *docEnv) setHold(f func(*http.Request)) {
+	d.dsMu.Lock()
+	defer d.dsMu.Unlock()
+	d.hold = f
+}
+
+func (d *docEnv) holdFor() func(*http.Request) {
+	d.dsMu.Lock()
+	defer d.dsMu.Unlock()
+	return d.hold
+}
+
 // routeTransport sends the module's calls to the core or the DocuSeal fake and refuses
 // every other host, so no test reaches the network.
 type routeTransport struct{ d *docEnv }
@@ -80,6 +94,9 @@ func (r routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	if req.URL.Hostname() == fake.Host {
 		if ds := r.d.docuseal(); ds != nil {
+			if hold := r.d.holdFor(); hold != nil {
+				hold(req)
+			}
 			return ds.Transport().RoundTrip(req)
 		}
 	}
@@ -234,7 +251,8 @@ func (d *docEnv) contact(who *coretest.User, matter, given, family, email, phone
 }
 
 // texting is the sms.send.v1 fixture: it takes {request_id, input} and answers the
-// contract's envelope, refusing a contact who opted out.
+// contract's envelope, refusing a contact who opted out and a to_e164 that isn't one of
+// the contact's saved phone numbers (not_contact_number).
 func (d *docEnv) texting(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	var env struct {
@@ -250,7 +268,24 @@ func (d *docEnv) texting(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"ok":false,"error":{"code":"opted_out","message":"The contact replied STOP."}}`))
 		return
 	}
+	if to, ok := env.Input["to_e164"].(string); ok && !d.savedNumber(fmt.Sprint(env.Input["contact_id"]), to) {
+		_, _ = w.Write([]byte(`{"ok":false,"error":{"code":"not_contact_number","message":"That number isn't one of the contact's saved phone numbers."}}`))
+		return
+	}
 	_, _ = w.Write([]byte(`{"ok":true,"result":{"message_id":"synthetic-text","status":"queued"}}`))
+}
+
+// savedNumber reports whether phone is one of contact's current phone numbers in the core.
+func (d *docEnv) savedNumber(contact, phone string) bool {
+	r := d.c.Admin.Do(http.MethodGet, "/api/v1/contact-phones?contact_id="+url.QueryEscape(contact), nil)
+	rows, _ := r.JSON["data"].([]any)
+	for _, it := range rows {
+		row, _ := it.(map[string]any)
+		if to, _ := row["effective_to"].(string); to == "" && row["e164"] == phone {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *docEnv) textsTo(contact string) []textCall {

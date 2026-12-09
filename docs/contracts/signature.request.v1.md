@@ -29,7 +29,9 @@ the first answer again, except an `unavailable` one.
   - `signers[].deliver_by`: list of `email`, `text`, `portal`. Default `["email"]`, plus `portal` for a client with
     portal access when `notify_client_by_portal` is true. A text goes through the texting module's `sms.send.v1`;
     when it is refused or texting isn't installed, the email still goes and the reason is kept on the signer.
-  - `signers[].phone_e164`: mobile number for the text when it isn't the contact's own (`+15555550100` form).
+  - `signers[].phone_e164`: mobile number for the text when it isn't the contact's primary one (`+15555550100` form). It
+    must be one of the contact's saved phone numbers, else `invalid_input`. Every text to that signer (link, resend,
+    reminder) goes to it.
   - `docuseal_template_id`: send a mapped DocuSeal template instead of a file. Signers fill the template's roles by
     their `role` as the firm's template map says.
   - `fields`: placed fields for the file, each `{ "signer": "s1", "type": "signature" | "initials" | "date_signed" |
