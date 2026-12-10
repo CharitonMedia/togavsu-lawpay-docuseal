@@ -1,18 +1,38 @@
 # sms.provider.v1
 
 Send and receive text messages through a carrier. Provided by phone-zoom (Zoom Phone SMS) and texting-telnyx
-(Telnyx); consumed by texting. Many providers per firm: texting sends through the one its provider setting picks
-and takes inbound messages from every linked provider.
+(Telnyx); consumed by texting. Many providers per firm: texting lists numbers from every linked provider, takes
+inbound messages from every linked provider, and sends each text through the provider Setup names for it.
 
 ## Setup
 
 Each provider declares `provides: sms.provider.v1` with `many: true` and the numbers, send, media and
-media_filed operations, and requests `contracts:provide`. Texting declares `consumes: sms.provider.v1` and
-requests `contracts:call`. The admin approves both and links texting to each provider. Calls follow the broker
-rules in [the README](README.md). Texting lists its linked providers with
-`GET /api/v1/modules/contracts/sms.provider.v1/providers` and names the one its provider setting picks in
-`X-Togavsu-Contract-Provider` on every call, except media and media_filed, which go to the provider that sent the
-`media_ref`.
+media_filed operations, and requests `contracts:provide` and `settings:read`. The media operation needs
+`settings:read`: its `too_large` check reads `modules.contract_call_max_bytes` with `GET /api/v1/settings`, which
+a module can read only with `settings:read` and an approved `contracts:provide` (docs/api/modules.md, Settings).
+Texting declares `consumes: sms.provider.v1` and requests `contracts:call`. The admin approves both and links
+texting to each provider. Calls follow the broker rules in [the README](README.md). Texting lists its linked
+providers with `GET /api/v1/modules/contracts/sms.provider.v1/providers` and names one of them in
+`X-Togavsu-Contract-Provider` on every call. Which one depends on the operation:
+
+- **numbers** goes to every linked provider, one call each, naming each provider in turn, so texting holds every
+  firm number a client can text. Texting keys each number by the provider that answered and its
+  `provider_number_id` (PRD 8.12), and the admin maps each as shared or assigned to a user, whichever provider it
+  belongs to (PRD 8.4).
+- **send** goes to the provider that owns the firm number the text goes from, and `provider_number_id` is always
+  one of that provider's numbers. A conversation is one firm number and one outside number (PRD 8.4), so a text
+  sent in a conversation goes from that conversation's firm number, through the provider that owns it, while that
+  provider is linked. This holds when the conversation began with an inbound text to a provider other than the one
+  the provider setting picks: the client gets the reply from the number they texted. Any other text, one sent in
+  no conversation yet (such as a staff text started from a matter or contact, a reminder, a notice or an
+  sms.send.v1 send), goes through the provider the provider setting picks (PRD 8.3, MOD-TXT-11), from that
+  provider's number assigned to the sender, or else one of its shared numbers. When the provider that owns a
+  conversation's firm number is no longer linked, a reply goes the same way, through the provider the setting
+  picks and from that provider's number. Because a conversation is one firm number, that reply opens or continues
+  the conversation between the new firm number and the same outside number, linked to the same contact and
+  matter, and the earlier conversation's thread notes that texts to this client now go from the new firm number.
+- **media** and **media_filed** go to the provider that sent the `media_ref`: the verified `X-Togavsu-Sender` of
+  the message.received that carried it.
 
 ## Operations the provider serves
 
@@ -30,9 +50,9 @@ rules in [the README](README.md). Texting lists its linked providers with
   message.status event with status `failed`, not as an error, and the provider doesn't send it again.
 - **media** `{ "media_ref": "..." }` returns `{ "content_type": "...", "bytes_base64": "..." }`. Errors add
   `too_large` and `expired`. `too_large` means the encoded answer would be over the core's
-  modules.contract_call_max_bytes setting: the provider compares the size of the whole answer body it would send
-  (the base64 bytes plus the JSON envelope around them) with that setting, not the file's raw size, because base64
-  makes the bytes about 4/3 larger. `expired` means the provider no longer holds the file.
+  modules.contract_call_max_bytes setting, which the provider reads with `settings:read` (see Setup): the
+  provider compares the size of the whole answer body it would send (the base64 bytes plus the JSON envelope
+  around them) with that setting, not the file's raw size, because base64 makes the bytes about 4/3 larger. `expired` means the provider no longer holds the file.
 - **media_filed** `{ "media_ref": "..." }` returns `{}`. Texting calls it for a `media_ref` only after it has
   saved that file's bytes: filed as a core file on the conversation's matter, or held in its own staging until the
   conversation is linked (PRD 8.9). It is idempotent: an unknown, already confirmed or already deleted
