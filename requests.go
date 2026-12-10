@@ -147,6 +147,10 @@ var (
 type resolvedSigner struct {
 	SignerInput
 	kind, name, email, phone, textTo string
+	// textNote says why a text a signature.request.v1 consumer asked for was dropped at
+	// send time (the signer has no client portal access on this matter); it is kept on
+	// the signer as a delivery note.
+	textNote string
 }
 
 // fileSource is the PDF to send and where it came from.
@@ -309,9 +313,17 @@ func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Reques
 	for i, sg := range signers {
 		signerIDs[i] = s.id()
 		if _, err := tx.ExecContext(ctx, `INSERT INTO signers (id, request_id, position, role_label, role_kind, contact_id, user_id, deliver_by,
-			sign_order, status, docuseal_role, text_to_e164) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'waiting', $4, $10)`,
-			signerIDs[i], id, i+one, sg.Role, sg.kind, nullable(sg.ContactID), nullable(sg.UserID), sg.DeliverBy, sg.Order, sg.textTo); err != nil {
+			sign_order, status, docuseal_role, text_to_e164, delivery_note) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'waiting', $4, $10, $11)`,
+			signerIDs[i], id, i+one, sg.Role, sg.kind, nullable(sg.ContactID), nullable(sg.UserID), sg.DeliverBy, sg.Order, sg.textTo,
+			sg.textNote); err != nil {
 			return Request{}, err
+		}
+		// A dropped text is recorded once, so every later delivery keeps saying so.
+		if sg.textNote != "" {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO signer_deliveries (id, signer_id, request_id, channel, purpose, status, code, detail, at)
+				VALUES ($1, $2, $3, 'text', 'link', 'refused', $4, $5, $6)`, s.id(), signerIDs[i], id, codeTextDropped, sg.textNote, now); err != nil {
+				return Request{}, err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -361,6 +373,7 @@ func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Reques
 				Detail: "A DocuSeal submission was left behind after a failed send. Archive it in DocuSeal."})
 			return Request{}, fail(http.StatusBadGateway, "send_failed", "The document wasn't sent. "+cause)
 		}
+		_, _ = s.c.DB.ExecContext(bg, `DELETE FROM signer_deliveries WHERE request_id = $1`, id)
 		_, _ = s.c.DB.ExecContext(bg, `DELETE FROM signers WHERE request_id = $1`, id)
 		_, _ = s.c.DB.ExecContext(bg, `DELETE FROM document_requests WHERE id = $1`, id)
 		return Request{}, fail(http.StatusBadGateway, "send_failed", "The document wasn't sent. "+cause)
@@ -450,13 +463,24 @@ func fill(text, document, firm string) string {
 	return strings.NewReplacer("{document}", document, "{firm_name}", firm).Replace(text)
 }
 
+// anyPortal reports whether a signer signs in the client portal: a client party on the
+// matter (the only contacts the core lets into the portal for it) with the portal or a
+// text ticked. Only then is the unsigned copy shared with the client.
 func anyPortal(signers []resolvedSigner) bool {
 	for _, sg := range signers {
-		if sg.ContactID != "" && signsInPortal(sg.DeliverBy) {
+		if sg.ContactID != "" && sg.kind == kindClient && signsInPortal(sg.DeliverBy) {
 			return true
 		}
 	}
 	return false
+}
+
+// portalSigner reports whether a request's signer signs in the client portal: a client
+// party on the matter with the portal or a text ticked, on a request whose unsigned
+// copy was shared for the portal. A request sent before texts opened in the portal may
+// have a text signer with no shared copy; that signer has no portal page.
+func portalSigner(g Request, sg RequestSigner) bool {
+	return sg.ContactID != "" && sg.Kind == kindClient && signsInPortal(sg.DeliverBy) && g.SentFileID != ""
 }
 
 // signsInPortal reports whether a contact signer with these ways signs in the client
@@ -638,19 +662,37 @@ func (s *Server) resolveSigners(ctx context.Context, a actor, m coreapi.Matter, 
 				return nil, invalidInput("signer_missing_email", r.name+" has no email.", field+".contact_id")
 			}
 			// A texted link is the client portal's signing page (CORE-42), so a text, like
-			// the portal, needs portal access: a signer without it couldn't open the link.
+			// the portal, needs portal access. The core lets a client into the portal only
+			// for a matter where they are a client party, so the signer must be one here
+			// and have active access; access from another matter doesn't count.
 			if signsInPortal(r.DeliverBy) {
-				access, err := s.core.GetClientAccess(ctx, a.auth, r.ContactID)
-				if (err != nil && coreapi.Is(err, http.StatusNotFound)) || (err == nil && !access.Active) {
+				ok, err := s.portalAccess(ctx, a.auth, r)
+				if err != nil {
+					return nil, err
+				}
+				if !ok && a.consumer != "" && has(r.DeliverBy, byText) {
+					// signature.request.v1: a text that can't go never stops the request or
+					// the email. The text is dropped and the signer keeps a note.
+					r.DeliverBy = without(r.DeliverBy, byText)
+					r.textNote = noteNoPortalText
+					if len(r.DeliverBy) == zero {
+						r.DeliverBy = []string{byEmail}
+						r.textNote += " The link goes by email instead."
+					} else if has(r.DeliverBy, byEmail) {
+						r.textNote += " The email still goes."
+					}
+					if has(r.DeliverBy, byEmail) && r.email == "" {
+						return nil, invalidInput("signer_missing_email", r.name+" has no email, and a text can't go: "+r.name+
+							" has no client portal access on this matter.", field+".contact_id")
+					}
+				}
+				if !ok && signsInPortal(r.DeliverBy) {
 					msg := r.name + " has no client portal access, so the link can't go to the portal."
 					if !has(r.DeliverBy, byPortal) {
 						msg = r.name + " has no client portal access. A texted signing link opens in the client portal, so give " +
 							r.name + " portal access first or send the link by email."
 					}
 					return nil, invalidInput("no_portal_access", msg, field+".deliver_by")
-				}
-				if err != nil {
-					return nil, err
 				}
 			}
 		}
@@ -678,6 +720,32 @@ func (s *Server) resolveSigners(ctx context.Context, a actor, m coreapi.Matter, 
 		out = append(out, r)
 	}
 	return out, nil
+}
+
+// portalAccess reports whether a contact signer can sign in the client portal on this
+// matter: a client party on it with active client portal access.
+func (s *Server) portalAccess(ctx context.Context, a coreapi.Auth, r resolvedSigner) (bool, error) {
+	if r.kind != kindClient {
+		return false, nil
+	}
+	access, err := s.core.GetClientAccess(ctx, a, r.ContactID)
+	if err != nil && coreapi.Is(err, http.StatusNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return access.Active, nil
+}
+
+func without(list []string, v string) []string {
+	var out []string
+	for _, x := range list {
+		if x != v {
+			out = append(out, x)
+		}
+	}
+	return out
 }
 
 // placeFields checks the placements and makes DocuSeal's fields.
@@ -816,12 +884,20 @@ func (s *Server) sendNext(ctx context.Context, a coreapi.Auth, st Settings, g Re
 // deliver sends one signer the link by every way ticked, records each try, and keeps a
 // note the sender sees when one didn't go. A text that can't go never stops the email.
 func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Request, sg RequestSigner, purpose string) []string {
-	// The DocuSeal link is read only when an email carries it: to a firm user, or to a
-	// signer who isn't signing in the portal. A text never carries it: it carries the
-	// portal's signing page, which texting gets from the core (CORE-42).
+	// A text carries the portal's signing page, so it goes only when that page can open
+	// for this signer; a request sent before texts opened in the portal may have no page.
+	textOK, textNote := true, ""
+	if has(sg.DeliverBy, byText) {
+		textOK, textNote = s.textReady(ctx, a, g, sg)
+	}
+	// A contact who signs in the portal gets the portal's sign link by email; the DocuSeal
+	// link is read only when an email carries it: to a firm user, or to a signer who
+	// doesn't sign in the portal. A text never carries it: it carries the portal's
+	// signing page, which texting gets from the core (CORE-42).
+	viaPortal := sg.UserID == "" && (has(sg.DeliverBy, byPortal) || (has(sg.DeliverBy, byText) && textOK))
 	var url string
 	var linkErr error
-	needsLink := has(sg.DeliverBy, byEmail) && (sg.UserID != "" || !has(sg.DeliverBy, byPortal))
+	needsLink := has(sg.DeliverBy, byEmail) && !viaPortal
 	if needsLink {
 		url, linkErr = s.signingLink(ctx, st, g, sg)
 		if linkErr != nil {
@@ -867,7 +943,7 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 			}
 			if sg.UserID != "" {
 				res, err = s.core.MailUsers(ctx, a, g.MatterID, []string{sg.UserID}, subject, body+"\n\nSign here: "+url, "")
-			} else if has(sg.DeliverBy, byPortal) {
+			} else if viaPortal {
 				res, err = s.core.Mail(ctx, a, g.MatterID, []string{sg.ContactID}, subject,
 					body+"\n\nSign in to the client portal to review and sign it.", signLink(g.ID))
 			} else {
@@ -886,6 +962,10 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 				record(byEmail, "sent", "", "")
 			}
 		case byText:
+			if !textOK {
+				record(byText, "refused", "no_portal_access", textNote+emailStill(sg))
+				continue
+			}
 			// The text carries the core's portal address for this request in place of
 			// {link} (sms.send.v1 link_kind signature): it needs the portal sign-in, and
 			// the module never builds it or puts the DocuSeal link in a text.
@@ -929,8 +1009,45 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 			}
 		}
 	}
+	// A text dropped at send time stays on the note.
+	var dropped string
+	if err := s.c.DB.QueryRowContext(ctx, `SELECT detail FROM signer_deliveries WHERE signer_id = $1 AND code = $2 ORDER BY at LIMIT 1`,
+		sg.ID, codeTextDropped).Scan(&dropped); err == nil && dropped != "" {
+		notes = append([]string{dropped}, notes...)
+	}
 	_, _ = s.c.DB.ExecContext(ctx, `UPDATE signers SET delivery_note = $2 WHERE id = $1`, sg.ID, strings.Join(notes, " "))
 	return notes
+}
+
+// Delivery notes for a text that can't open the portal's signing page.
+const (
+	// codeTextDropped marks a text a signature.request.v1 consumer asked for that was
+	// dropped at send time.
+	codeTextDropped  = "text_dropped"
+	noteNoPortalText = "The text wasn't sent: this signer has no client portal access on this matter, and a texted signing link opens in the client portal."
+	noteTextNoAccess = "The text wasn't sent: this signer has no client portal access on this matter, and a texted signing link opens in the client portal. " +
+		"Send it by email, or give this person client portal access and send it again."
+	noteTextBeforePortal = "The text wasn't sent: this request was sent before signing links by text opened in the client portal. " +
+		"Send it by email, or give this person client portal access and send it again."
+)
+
+// textReady reports whether a signing text can go to sg: the request has the shared
+// copy the portal's signing page reads, the signer is a client party on the matter, and
+// they still have client portal access. Otherwise it gives the note to keep. When the
+// module may not read client access itself (a reminder runs as the module), the send's
+// check stands and the core's signing page checks access again.
+func (s *Server) textReady(ctx context.Context, a coreapi.Auth, g Request, sg RequestSigner) (bool, string) {
+	if !portalSigner(g, sg) {
+		return false, noteTextBeforePortal
+	}
+	access, err := s.core.GetClientAccess(ctx, a, sg.ContactID)
+	switch {
+	case err == nil && access.Active:
+		return true, ""
+	case err == nil || coreapi.Is(err, http.StatusNotFound):
+		return false, noteTextNoAccess
+	}
+	return true, ""
 }
 
 // smsContract is the texting module's contract (PRD 8.3).

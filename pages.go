@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	"github.com/CharitonMedia/togavsu/pkg/modulekit"
+
+	"github.com/CharitonMedia/togavsu-lawpay-docuseal/internal/coreapi"
 )
 
 //go:embed web/pages.html
@@ -155,7 +157,10 @@ func (s *Server) clientSign(ctx context.Context, v viewer, r *http.Request) (str
 // clientSignDocument is the sign tab for a document request: the viewer's own signer
 // slot, when its link goes to the portal or by text (a texted link is the portal's
 // signing page, CORE-42). The tab is framed only with a signed-in client's context
-// token, so no one reaches it without the portal sign-in.
+// token, so no one reaches it without the portal sign-in. The core then decides, as
+// that client, whether they may read the request's shared copy: walls, client parties
+// and the client access window after a matter closes all apply. A client who can't read
+// it gets no page and no link.
 func (s *Server) clientSignDocument(ctx context.Context, v viewer, id, back string) (string, data, error) {
 	d := data{"Back": back}
 	g, found, err := s.requestByID(ctx, id)
@@ -166,8 +171,14 @@ func (s *Server) clientSignDocument(ctx context.Context, v viewer, id, back stri
 		return "", d, errNotFound
 	}
 	for _, sg := range g.Signers {
-		if sg.ContactID != v.ContactID || !signsInPortal(sg.DeliverBy) || sg.Status == "waiting" {
+		if sg.ContactID != v.ContactID || !portalSigner(g, sg) || sg.Status == "waiting" {
 			continue
+		}
+		if _, err := s.core.GetFileInfo(ctx, v.auth(), g.SentFileID); err != nil {
+			if coreapi.Is(err, http.StatusNotFound) || coreapi.Is(err, http.StatusForbidden) {
+				return "", d, errNotFound
+			}
+			return "", d, err
 		}
 		// Past its expiry the request is closed, even before DocuSeal's expired webhook.
 		lapsed := g.ExpiresAt != nil && !g.ExpiresAt.After(s.now())

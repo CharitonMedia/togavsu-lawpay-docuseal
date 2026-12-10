@@ -1,7 +1,8 @@
 -- A signer whose link goes by text signs in the client portal too. The text carries the
 -- core's portal signing page (CORE-42 kind signature), which needs the portal sign-in,
 -- reads this view and opens the Sign tab. So a document request's row is now made for
--- each contact signer with the portal or text ticked, once that signer's turn has come.
+-- each signer who is a client party on the matter (the only contacts the core lets into
+-- the portal for it) with the portal or text ticked, once that signer's turn has come.
 -- The columns and the fee agreement rows don't change.
 DROP VIEW IF EXISTS signature_requests;
 CREATE VIEW signature_requests AS
@@ -34,4 +35,4 @@ CREATE VIEW signature_requests AS
   FROM document_requests d
   JOIN signers s ON s.request_id = d.id
   WHERE d.sent_file_id IS NOT NULL AND d.state NOT IN ('sending', 'error') AND s.contact_id IS NOT NULL
-    AND s.deliver_by && ARRAY['portal', 'text']::TEXT[] AND s.status <> 'waiting';
+    AND s.role_kind = 'client' AND s.deliver_by && ARRAY['portal', 'text']::TEXT[] AND s.status <> 'waiting';
