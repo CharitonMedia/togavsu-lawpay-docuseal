@@ -592,14 +592,18 @@ func TestCoreModSig05(t *testing.T) {
 	d.smsMu.Lock()
 	d.optedOut[d.taylor] = true
 	d.smsMu.Unlock()
+	// A texted link opens in the client portal, so a signer set to text has portal access.
+	d.portalAccess(d.taylor)
 	g := d.sendDoc(map[string]any{"file_id": pdf, "order": "all_at_once", "signers": []map[string]any{
 		{"role": "Client", "contact_id": d.avery, "deliver_by": []string{"email", "text"}},
 		{"role": "Opposing party", "contact_id": d.taylor, "deliver_by": []string{"email", "text"}}},
 		"fields": []map[string]any{placed("s1", "signature", 1, 0.1, 0.8), placed("s2", "signature", 1, 0.5, 0.8)}})
 	client, other := signer(t, g, "Client"), signer(t, g, "Opposing party")
+	// The text carries the core's portal signing page for this request (CORE-42 kind
+	// signature), never the DocuSeal link.
 	texts := d.textsTo(d.avery)
 	if len(texts) != 1 || texts[0].Consumer != modID || texts[0].Input["kind"] != "link_notice" || texts[0].Input["matter_id"] != d.matter ||
-		!strings.Contains(fmt.Sprint(texts[0].Input["body"]), "https://"+fake.Host+"/s/") {
+		!signingText(texts[0], jsonStr(t, g, "id")) {
 		t.Fatalf("texts %+v", texts)
 	}
 	if d.sent(jsonStr(t, client, "id"), "text", "link") != 1 || client["delivery_note"] != nil {
@@ -978,7 +982,7 @@ func TestCoreDocSigLinksSealed(t *testing.T) {
 	id := jsonStr(t, g, "id")
 	client, other := jsonStr(t, signer(t, g, "Client"), "id"), jsonStr(t, signer(t, g, "Opposing party"), "id")
 	link := "https://" + fake.Host + "/s/slug"
-	if texts := d.textsTo(d.avery); len(texts) != 1 || !strings.Contains(fmt.Sprint(texts[0].Input["body"]), link) {
+	if texts := d.textsTo(d.avery); len(texts) != 1 || !signingText(texts[0], id) {
 		t.Fatalf("texts %+v", texts)
 	}
 	if d.sent(other, "email", "link") != 1 {
@@ -1014,18 +1018,31 @@ func TestCoreDocSigLinksSealed(t *testing.T) {
 		t.Fatal("the links aren't sealed")
 	}
 
-	// A sealed link that no longer opens is read again from DocuSeal and sealed again.
-	if _, err := d.mdb.Exec(`UPDATE signers SET signing_link_sealed = 'v1.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' WHERE id = $1`, client); err != nil {
+	// A sealed link that no longer opens is read again from DocuSeal and sealed again,
+	// for the Sign tab and for an email that carries the link. A resend text carries the
+	// same portal page again.
+	broken := "v1.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	if _, err := d.mdb.Exec(`UPDATE signers SET signing_link_sealed = $3 WHERE id IN ($1, $2)`, client, other, broken); err != nil {
 		t.Fatal(err)
 	}
 	if r := d.api(http.MethodPost, "/api/requests/"+id+"/signers/"+client+"/resend", coretest.Staff, nil); r.status != http.StatusOK {
 		t.Fatalf("resend: %d %s", r.status, r.body)
 	}
-	if texts := d.textsTo(d.avery); len(texts) != 2 || !strings.Contains(fmt.Sprint(texts[1].Input["body"]), link) {
+	if texts := d.textsTo(d.avery); len(texts) != 2 || !signingText(texts[1], id) {
 		t.Fatalf("texts after resend %+v", texts)
 	}
-	if d.text(`SELECT signing_link_sealed FROM signers WHERE id = $1`, client) == "v1.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" {
-		t.Fatal("the link wasn't sealed again")
+	if page := d.page("/client/sign", coretest.ClientRole, url.Values{"signing_request_id": {id}}); page.status != http.StatusOK ||
+		!strings.Contains(string(page.body), link) {
+		t.Fatalf("sign page after the reseal: %d %s", page.status, page.body)
+	}
+	if r := d.api(http.MethodPost, "/api/requests/"+id+"/signers/"+other+"/resend", coretest.Staff, nil); r.status != http.StatusOK ||
+		d.sent(other, "email", "resend") != 1 {
+		t.Fatalf("resend the email: %d %s", r.status, r.body)
+	}
+	for _, sid := range []string{client, other} {
+		if d.text(`SELECT signing_link_sealed FROM signers WHERE id = $1`, sid) == broken {
+			t.Fatal("the link wasn't sealed again")
+		}
 	}
 	d.hook(d.docuseal().Sign(d.docuseal().Last().ID, "Client", d.clock.Now()))
 	noLinks("after a signature")

@@ -256,7 +256,9 @@ help:
 
         **How the link goes:** by email from the firm's mail, by text through the texting
         module, and to the client portal's Sign tab for clients with portal access.
-        DocuSeal's own emails stay off. If a text can't go, the email still goes and the
+        DocuSeal's own emails stay off. A text carries the link to the client portal's
+        signing page, so a signer who gets a text needs portal access; they sign in to
+        the portal and sign there. If a text can't go, the email still goes and the
         request says why.
 
         **Reminders** go every *reminder_every_days* days, at most *reminder_max*, the

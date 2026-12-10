@@ -153,7 +153,9 @@ func (s *Server) clientSign(ctx context.Context, v viewer, r *http.Request) (str
 }
 
 // clientSignDocument is the sign tab for a document request: the viewer's own signer
-// slot, when its link goes to the portal.
+// slot, when its link goes to the portal or by text (a texted link is the portal's
+// signing page, CORE-42). The tab is framed only with a signed-in client's context
+// token, so no one reaches it without the portal sign-in.
 func (s *Server) clientSignDocument(ctx context.Context, v viewer, id, back string) (string, data, error) {
 	d := data{"Back": back}
 	g, found, err := s.requestByID(ctx, id)
@@ -164,10 +166,12 @@ func (s *Server) clientSignDocument(ctx context.Context, v viewer, id, back stri
 		return "", d, errNotFound
 	}
 	for _, sg := range g.Signers {
-		if sg.ContactID != v.ContactID || !has(sg.DeliverBy, byPortal) || sg.Status == "waiting" {
+		if sg.ContactID != v.ContactID || !signsInPortal(sg.DeliverBy) || sg.Status == "waiting" {
 			continue
 		}
-		open := g.State == "sent" && sg.Status == "sent"
+		// Past its expiry the request is closed, even before DocuSeal's expired webhook.
+		lapsed := g.ExpiresAt != nil && !g.ExpiresAt.After(s.now())
+		open := g.State == "sent" && sg.Status == "sent" && !lapsed
 		var url string
 		if open {
 			st, err := s.settings(ctx)
@@ -179,8 +183,11 @@ func (s *Server) clientSignDocument(ctx context.Context, v viewer, id, back stri
 			}
 		}
 		status := g.Label
-		if sg.Status == "signed" && g.Status != "completed" {
+		switch {
+		case sg.Status == "signed" && g.Status != "completed":
 			status = "You signed. Waiting for the others."
+		case lapsed && g.State == "sent":
+			status = "This signing link has expired. Contact the firm for a new one."
 		}
 		return "signdoc", data{"Title": g.Title, "Open": open, "Status": status,
 			"URL": template.URL(url), "Back": back}, nil

@@ -703,6 +703,7 @@ func TestCoreModSig05Screens(t *testing.T) {
 	d.smsMu.Lock()
 	d.optedOut[d.taylor] = true
 	d.smsMu.Unlock()
+	d.portalAccess(d.taylor)
 	p := d.openItem(coretest.Staff, "send-for-signature", d.matter)
 	p.get(p.path + "&" + url.Values{"file_id": {pdf}, "as_is": {"true"}}.Encode())
 	sf := p.form("sign", "Send for signature")

@@ -452,11 +452,19 @@ func fill(text, document, firm string) string {
 
 func anyPortal(signers []resolvedSigner) bool {
 	for _, sg := range signers {
-		if has(sg.DeliverBy, byPortal) {
+		if sg.ContactID != "" && signsInPortal(sg.DeliverBy) {
 			return true
 		}
 	}
 	return false
+}
+
+// signsInPortal reports whether a contact signer with these ways signs in the client
+// portal: the link goes to the portal's Sign tab, or by text, which carries the portal's
+// signing page (CORE-42 kind signature). Either way the signer is a row in the
+// signature_requests view and opens the Sign tab once signed in to the portal.
+func signsInPortal(ways []string) bool {
+	return has(ways, byPortal) || has(ways, byText)
 }
 
 func has(list []string, v string) bool {
@@ -629,10 +637,17 @@ func (s *Server) resolveSigners(ctx context.Context, a actor, m coreapi.Matter, 
 			if r.email == "" && r.phone == "" {
 				return nil, invalidInput("signer_missing_email", r.name+" has no email.", field+".contact_id")
 			}
-			if has(r.DeliverBy, byPortal) {
+			// A texted link is the client portal's signing page (CORE-42), so a text, like
+			// the portal, needs portal access: a signer without it couldn't open the link.
+			if signsInPortal(r.DeliverBy) {
 				access, err := s.core.GetClientAccess(ctx, a.auth, r.ContactID)
 				if (err != nil && coreapi.Is(err, http.StatusNotFound)) || (err == nil && !access.Active) {
-					return nil, invalidInput("no_portal_access", r.name+" has no client portal access, so the link can't go to the portal.", field+".deliver_by")
+					msg := r.name + " has no client portal access, so the link can't go to the portal."
+					if !has(r.DeliverBy, byPortal) {
+						msg = r.name + " has no client portal access. A texted signing link opens in the client portal, so give " +
+							r.name + " portal access first or send the link by email."
+					}
+					return nil, invalidInput("no_portal_access", msg, field+".deliver_by")
 				}
 				if err != nil {
 					return nil, err
@@ -801,11 +816,12 @@ func (s *Server) sendNext(ctx context.Context, a coreapi.Auth, st Settings, g Re
 // deliver sends one signer the link by every way ticked, records each try, and keeps a
 // note the sender sees when one didn't go. A text that can't go never stops the email.
 func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Request, sg RequestSigner, purpose string) []string {
-	// The link is read only when a message carries it: an email or text to a signer who
-	// isn't signing in the portal.
+	// The DocuSeal link is read only when an email carries it: to a firm user, or to a
+	// signer who isn't signing in the portal. A text never carries it: it carries the
+	// portal's signing page, which texting gets from the core (CORE-42).
 	var url string
 	var linkErr error
-	needsLink := has(sg.DeliverBy, byText) || (has(sg.DeliverBy, byEmail) && (sg.UserID != "" || !has(sg.DeliverBy, byPortal)))
+	needsLink := has(sg.DeliverBy, byEmail) && (sg.UserID != "" || !has(sg.DeliverBy, byPortal))
 	if needsLink {
 		url, linkErr = s.signingLink(ctx, st, g, sg)
 		if linkErr != nil {
@@ -870,21 +886,21 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 				record(byEmail, "sent", "", "")
 			}
 		case byText:
-			if url == "" {
-				record(byText, "failed", "no_link", "The text wasn't sent: DocuSeal didn't give the signing link.")
-				continue
-			}
+			// The text carries the core's portal address for this request in place of
+			// {link} (sms.send.v1 link_kind signature): it needs the portal sign-in, and
+			// the module never builds it or puts the DocuSeal link in a text.
 			kind := "link_notice"
-			text := firm + ": " + g.Title + " is ready for you to sign: " + url
+			text := noLinkTag(firm) + ": " + noLinkTag(g.Title) + " is ready for you to sign: " + smsLinkTag
 			if purpose != "link" {
 				kind = "reminder"
-				text = firm + ": reminder, " + g.Title + " is still waiting for your signature: " + url
+				text = noLinkTag(firm) + ": reminder, " + noLinkTag(g.Title) + " is still waiting for your signature: " + smsLinkTag
 			}
 			var out struct {
 				MessageID string `json:"message_id"`
 				Status    string `json:"status"`
 			}
-			in := map[string]any{"contact_id": sg.ContactID, "matter_id": g.MatterID, "body": text, "kind": kind}
+			in := map[string]any{"contact_id": sg.ContactID, "matter_id": g.MatterID, "body": text, "kind": kind,
+				"link_kind": smsLinkKind, "link_id": g.ID}
 			// The number the sender picked goes with every text: the first link, a resend
 			// and each reminder.
 			var to string
@@ -919,6 +935,18 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 
 // smsContract is the texting module's contract (PRD 8.3).
 const smsContract = "sms.send.v1"
+
+// A signing text's link: texting puts the CORE-42 address for link_kind signature and
+// link_id (the request id) where the body has {link}.
+const (
+	smsLinkKind = "signature"
+	smsLinkTag  = "{link}"
+)
+
+// noLinkTag keeps a name or title from carrying a second {link} into a text's body.
+func noLinkTag(v string) string {
+	return strings.ReplaceAll(v, smsLinkTag, "link")
+}
 
 func emailStill(sg RequestSigner) string {
 	if has(sg.DeliverBy, byEmail) {

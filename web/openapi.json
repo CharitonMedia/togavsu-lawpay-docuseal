@@ -975,7 +975,7 @@
         "portal"
        ]
       },
-      "description": "Default email. A firm user gets email only; portal needs client portal access."
+      "description": "Default email. A firm user gets email only. Portal and text need client portal access: a text carries the portal's signing page (CORE-42), never the DocuSeal link."
      },
      "phone_e164": {
       "type": "string",
