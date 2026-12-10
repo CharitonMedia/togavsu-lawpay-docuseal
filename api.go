@@ -114,6 +114,10 @@ func (s *Server) apiRoutes(m *http.ServeMux) {
 		n, err := s.AwaitingCount(ctx, v)
 		return http.StatusOK, map[string]any{"counts": n, "total": n["sent"] + n["client_signed"]}, err
 	}))
+	m.HandleFunc("GET /api/setup", s.api(func(ctx context.Context, v viewer, r *http.Request) (int, any, error) {
+		st, err := s.Setup(ctx, v)
+		return http.StatusOK, st, err
+	}))
 	m.HandleFunc("POST /api/setup/test", s.api(func(ctx context.Context, v viewer, r *http.Request) (int, any, error) {
 		res, err := s.TestConnection(ctx, v)
 		return http.StatusOK, res, err
@@ -145,6 +149,33 @@ func (s *Server) Agreements(ctx context.Context, v viewer, matter, state string)
 		}
 	}
 	return out, nil
+}
+
+// SetupStatus is what the DocuSeal setup tab shows: whether every DocuSeal setting is
+// filled, the DocuSeal address, where an admin changes the settings, and the webhook
+// address and header to enter in DocuSeal. It holds no secret.
+type SetupStatus struct {
+	DocuSeal      string `json:"docuseal"`
+	DocuSealBase  string `json:"docuseal_base_url"`
+	SettingsLink  string `json:"settings_link"`
+	WebhookPath   string `json:"webhook_path"`
+	WebhookHeader string `json:"webhook_header"`
+}
+
+// webhookPath is the DocuSeal webhook address under the firm's Togavsu address.
+const webhookPath = "/hooks/" + ID + "/docuseal"
+
+// Setup reads the setup tab's status without calling DocuSeal. Admins only.
+func (s *Server) Setup(ctx context.Context, v viewer) (SetupStatus, error) {
+	if !v.Has("admin") {
+		return SetupStatus{}, errForbidden
+	}
+	st, err := s.settings(ctx)
+	if err != nil {
+		return SetupStatus{}, err
+	}
+	return SetupStatus{DocuSeal: map[bool]string{true: "set", false: "not set up"}[st.DocuSealReady()], DocuSealBase: st.DocuSealBase,
+		SettingsLink: settingsLink, WebhookPath: webhookPath, WebhookHeader: "X-Webhook-Token"}, nil
 }
 
 // TestResult is the setup tab's connection check.
