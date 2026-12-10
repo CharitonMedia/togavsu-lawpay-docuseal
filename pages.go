@@ -299,22 +299,17 @@ func (s *Server) resolvePost(ctx context.Context, v viewer, r *http.Request) (st
 }
 
 func (s *Server) setupTab(ctx context.Context, v viewer, r *http.Request) (string, data, error) {
-	if !v.Has("admin") {
-		return "", nil, errForbidden
-	}
-	st, err := s.settings(ctx)
+	st, err := s.Setup(ctx, v)
 	if err != nil {
 		return "", nil, err
 	}
-	d := data{"Title": "DocuSeal setup", "SettingsLink": settingsLink, "DocuSeal": "not checked", "DocuSealBase": st.DocuSealBase}
+	d := data{"Title": "DocuSeal setup", "SettingsLink": st.SettingsLink, "DocuSeal": st.DocuSeal, "DocuSealBase": st.DocuSealBase}
 	if r.Method == http.MethodPost {
 		res, err := s.TestConnection(ctx, v)
 		if err != nil {
 			return "", nil, err
 		}
 		d["DocuSeal"] = res.DocuSeal
-	} else {
-		d["DocuSeal"] = map[bool]string{true: "set", false: "not set up"}[st.DocuSealReady()]
 	}
 	return "setup", d, nil
 }
