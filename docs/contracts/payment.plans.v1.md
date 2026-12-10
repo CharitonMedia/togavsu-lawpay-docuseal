@@ -1,9 +1,15 @@
 # payment.plans.v1
 
-Run payment plans and invoice autopay through a processor module that the firm uses in place of built-in LawPay
+Run payment plans through a processor module that the firm uses in place of built-in LawPay
 (togavsu-features-batch3-prd.md section 5.8). Provided by such a processor module; consumed by the core's payment
-plans and autopay. None is built in this batch. One provider per firm. Without a provider, plans and autopay
-don't show and the Billing tab says "Payment plans need LawPay or a payment module that supports plans."
+plans. None is built in this batch. One provider per firm. Without a provider, plans don't show and the Billing
+tab says "Payment plans need LawPay or a payment module that supports plans."
+
+Invoice autopay (section 5.7) isn't offered when `payments.processor` names a processor module, with or without a
+provider of this contract: the pay page shows no autopay box, whatever `payments.autopay_enabled` says, and the
+core schedules no autopay charge. Only built-in LawPay offers autopay in this batch. Autopay charges the payment
+method of an earlier portal charge, and this contract carries no such charge or method, so it has no autopay
+operations (see Reserved names below).
 
 The processor holds the schedule and charges on its own dates, as LawPay does (section 5.3). The core records what
 the processor reports. The plan's authorization text, time, user, IP address and kind stay in the core and aren't
@@ -13,10 +19,11 @@ sent. All amounts are integer cents. Dates are `YYYY-MM-DD` in the firm's time z
 
 The provider is the module named in the core's `payments.processor` setting (Payment processor) when that isn't
 `lawpay`. It must be enabled and declare `payment_processor` with the destinations it charges and
-`provides: payment.plans.v1` with all five operations below, and the admin must approve its `contracts:provide`
-and `payments:write` scopes. Its current bearer token must hold both scopes on every event push. Plans and
-autopay show only while all of that holds. The consumer is the core itself, so no module consumes this contract
-and there's no consumer-provider link: the admin's choice in `payments.processor` takes the link's place.
+`provides: payment.plans.v1` with the three operations below (create_plan, update_method and cancel_plan), and
+the admin must approve its `contracts:provide` and `payments:write` scopes. Its current bearer token must hold both
+scopes on every event push. Plans show only while all of that holds. The consumer is the core itself, so no
+module consumes this contract and there's no consumer-provider link: the admin's choice in `payments.processor`
+takes the link's place.
 
 ## How the core calls the provider
 
@@ -71,14 +78,6 @@ core, the core calls again only with the same `request_id`.
   cancels the schedule it set up for the plan, even when the core hasn't recorded `recurring_id` yet. A down
   payment already charged stays charged and is reported in plan.authorization_finished. A plan with no session and
   no schedule answers `cancelled`. Errors add `plan_ended` (the schedule is already complete).
-- **schedule_invoice** `{ "autopay_id": "<core invoice autopay id>", "invoice_id": "...", "matter_id": "...",
-  "source_charge_id": "<processor transaction id of the client's autopay charge>", "amount_cents": integer,
-  "scheduled_for": "<date>" }` returns `{ "scheduled_id": "...", "status": "scheduled" }`. The provider charges
-  the source charge's payment method once on `scheduled_for`, which is tomorrow or later. To reschedule, the
-  consumer cancels and schedules again. Errors add `source_unusable` (the source charge's payment method can't be
-  charged again; the client must pay with the autopay box ticked again).
-- **cancel_scheduled** `{ "scheduled_id": "..." }` returns `{ "scheduled_id": "...", "status": "cancelled" }`.
-  Errors add `already_charged`.
 
 ## Events (provider to consumer)
 
@@ -100,21 +99,20 @@ same `event_id`.
   - `setup_failed` (create_plan): the down payment was charged but no schedule exists. The provider doesn't
     charge again.
   - `declined`: the processor declined the method or the down payment. Nothing was charged and nothing changed.
-  - `outcome_unknown` (create_plan): the processor's answer was unclear. The consumer treats it as
-    payment_outcome_unknown under the pay page's rules and opens no new session for that plan until staff
-    resolve it.
+  - `outcome_unknown` (create_plan or update_method): the processor's answer was unclear. For create_plan, the
+    consumer treats it as payment_outcome_unknown under the pay page's rules and opens no new session for that
+    plan until staff resolve it. For update_method, the consumer treats the plan's current method as still the one
+    on file (the plan keeps its status and `recurring_id`), shows the plan as needing attention, and opens no new
+    method session for that plan until staff resolve it. In both cases it records every occurrence event for the
+    plan as it arrives, whichever method the processor charged.
   - `updated` (update_method): the schedule now charges the new payment method.
   - `ended`: the session ended with no authorization, because the payer left, the provider's own session ended,
     or a later session or cancel_plan replaced it. Nothing was charged and nothing changed.
 
-The two occurrence events below carry the same fields. `kind` is `plan` for a plan installment, with `plan_id`
-and `recurring_id` set and the autopay fields null, or `autopay` for a scheduled invoice charge, with
-`autopay_id`, `invoice_id` and `scheduled_id` set and the plan fields null.
+The two occurrence events below report plan installments only and carry the same fields.
 
-- **plan.occurrence_paid:** `{ "kind": "plan" | "autopay", "plan_id": string|null, "recurring_id":
-  string|null, "autopay_id": string|null, "invoice_id": string|null, "scheduled_id": string|null,
-  "provider_occurrence_id": "...", "due_on": "<date>", "amount_cents": integer, "attempts": integer,
-  "transaction_id": "...", "paid_at": "..." }`.
+- **plan.occurrence_paid:** `{ "plan_id": "...", "recurring_id": "...", "provider_occurrence_id": "...",
+  "due_on": "<date>", "amount_cents": integer, "attempts": integer, "transaction_id": "...", "paid_at": "..." }`.
 - **plan.occurrence_failed:** the same fields, with `transaction_id` null when no transaction exists,
   `"failed_at": "..."` in place of `paid_at`, and `"reason": "<plain words for staff>"`. The consumer never asks
   the provider to retry; a retry the processor makes on its own arrives as a later event for the same
@@ -131,15 +129,41 @@ own page at `authorization_url`. The core loads no payment fields for this proce
 processor keeps the payment method with its schedule, and update_method replaces it the same way.
 
 `authorization_url`, in the results of create_plan and update_method, is the only address this contract carries
-that may work without the core's sign-in. It's an exception to the shared "No secrets in bodies" rule and covers
-only that field. The core sends the payer's browser there at once and doesn't store, log, audit or show it
-anywhere else, and no event carries it. A replay of the same `request_id` returns the same result, which stops
-working once the session ends.
+that may work without the core's sign-in. It's an exception to the shared "No secrets in bodies" rule (see
+Exceptions to the shared rules below) and covers only that field. The core sends the payer's browser there at
+once and doesn't store, log, audit or show it anywhere else, and no event carries it. A replay of the same
+`request_id` returns the same result, which stops working once the session ends.
+
+## Reserved names
+
+PRD 5.8 names schedule_invoice and cancel_scheduled for invoice autopay. Because autopay isn't offered with a
+processor module in this batch, payment.plans.v1 doesn't define them: a provider declares no path for either, the
+core never calls either, and no field or error of theirs (such as `source_charge_id`, `scheduled_id` or
+`source_unusable`) is part of this contract. Both names are reserved for a later contract version that defines
+autopay through a processor module, which is a new name (`.v2`) under the shared versioning rule.
 
 ## Beyond PRD 5.8
 
-PRD 5.8 names five operations and the events plan.occurrence_paid and plan.occurrence_failed. Because the payer
-authorizes on the provider's own page, this contract adds `return_url` to create_plan and update_method, returns
+PRD 5.8 names five operations and the events plan.occurrence_paid and plan.occurrence_failed. This contract
+defines three of the operations and reserves the other two (see Reserved names above). Because the payer
+authorizes on the provider's own page, it adds `return_url` to create_plan and update_method, returns
 `session_id` and `authorization_url` from both in place of a charge result, adds `plan_id` to update_method and
-cancel_plan, adds the error `already_active`, and adds the event plan.authorization_finished, which carries
-the session's outcome, the recurring id and the down payment.
+cancel_plan, adds the error `already_active`, and adds the event plan.authorization_finished, which carries the
+session's outcome, the recurring id and the down payment.
+
+## Exceptions to the shared rules
+
+- **Scopes and links.** No module consumes this contract, so there's no consumer manifest and no
+  consumer-provider link. The core's `payments.processor` setting takes the link's place: the provider is the
+  module it names, under the conditions in Setup.
+- **Calls.** The core calls the provider directly, as the consumer, instead of forwarding a module's call. It
+  signs each call with the provider's webhook secret and its own signer (`X-Togavsu-Sender: core` and
+  `X-Togavsu-Contract-Consumer: core`) and sends no `X-Togavsu-Context-Token` (see How the core calls the
+  provider). The provider accepts only the sender `core`.
+- **Events.** A pushed event goes to no module. The core accepts it only from the module `payments.processor`
+  names while Setup holds, records it itself in the same request, and answers 204 once it's recorded (or for a
+  repeat `event_id`).
+- **No secrets in bodies.** `authorization_url` in the results of create_plan and update_method is the address of
+  the provider's own authorization page and may work without the core's sign-in. It covers only that field; the
+  limits are in Payment methods above. No payment token, card number or bank account number crosses this
+  contract.

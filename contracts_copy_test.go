@@ -16,10 +16,10 @@ import (
 // and the copy follows (CU3-01). signature.request.v1.md is this module's own
 // batch 2 contract and isn't one of these copies.
 var contractCopies = map[string]string{
-	"sms.provider.v1.md":  "ede2378e67ac1905cc9e06537db2ddc263b67d55c4a8f88ed204361d985af361",
+	"sms.provider.v1.md":  "78646e5386678cfc7ba488e9d014d5b38cd2808788cbe7a109c8a43c07440d4c",
 	"sms.send.v1.md":      "fbbf046311f3e99c4158a22d8d0a0b96f2af12f8be4ec60a4fe9058fb724fac1",
-	"payment.plans.v1.md": "8e4c91cb748ee866fe6807fb52947567d50c761ef1c8eae878db1e4a5c1f85ef",
-	"README.md":           "7c1ac6992b9826b14393fd3691b591397b2036bc8e0d8bcf8171649b5cd022d0",
+	"payment.plans.v1.md": "ef3336d147b546efe14d313d47d656a02d5a36baffb568f0dd96e3950cbf5be1",
+	"README.md":           "749eab42e32c2f253816f7c9056d85491fa2497c8648214a6758809a709ea82e",
 }
 
 // TestContractCopiesUnchanged fails when a copy in docs/contracts/ differs from the

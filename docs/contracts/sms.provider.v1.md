@@ -6,12 +6,13 @@ and takes inbound messages from every linked provider.
 
 ## Setup
 
-Each provider declares `provides: sms.provider.v1` with `many: true` and the numbers, send and media operations,
-and requests `contracts:provide`. Texting declares `consumes: sms.provider.v1` and requests `contracts:call`.
-The admin approves both and links texting to each provider. Calls follow the broker rules in
-[the README](README.md). Texting lists its linked providers with
+Each provider declares `provides: sms.provider.v1` with `many: true` and the numbers, send, media and
+media_filed operations, and requests `contracts:provide`. Texting declares `consumes: sms.provider.v1` and
+requests `contracts:call`. The admin approves both and links texting to each provider. Calls follow the broker
+rules in [the README](README.md). Texting lists its linked providers with
 `GET /api/v1/modules/contracts/sms.provider.v1/providers` and names the one its provider setting picks in
-`X-Togavsu-Contract-Provider` on every call.
+`X-Togavsu-Contract-Provider` on every call, except media and media_filed, which go to the provider that sent the
+`media_ref`.
 
 ## Operations the provider serves
 
@@ -28,16 +29,20 @@ The admin approves both and links texting to each provider. Calls follow the bro
   carrier refusal after the provider accepts the message, such as a 10DLC registration refusal, comes back as a
   message.status event with status `failed`, not as an error, and the provider doesn't send it again.
 - **media** `{ "media_ref": "..." }` returns `{ "content_type": "...", "bytes_base64": "..." }`. Errors add
-  `too_large` (the file is over the core's modules.contract_call_max_bytes setting) and `expired` (the provider
-  no longer holds the file).
+  `too_large` and `expired`. `too_large` means the encoded answer would be over the core's
+  modules.contract_call_max_bytes setting: the provider compares the size of the whole answer body it would send
+  (the base64 bytes plus the JSON envelope around them) with that setting, not the file's raw size, because base64
+  makes the bytes about 4/3 larger. `expired` means the provider no longer holds the file.
+- **media_filed** `{ "media_ref": "..." }` returns `{}`. Texting calls it for a `media_ref` only after it has
+  saved that file's bytes: filed as a core file on the conversation's matter, or held in its own staging until the
+  conversation is linked (PRD 8.9). It is idempotent: an unknown, already confirmed or already deleted
+  `media_ref` answers `"ok": true`. Texting retries it until it gets an `"ok": true` answer.
 
-  A successful media answer (`"ok": true`) is texting's confirmation that the file is filed. Texting saves the
-  bytes before it does anything else with the answer: it files them as a core file on the conversation's matter,
-  or holds them in its own staging until the conversation is linked (PRD 8.9). A provider that keeps its own
-  copy of inbound files deletes the file once it has sent that answer, or when its own limit runs out if texting
-  never fetches it (30 days for texting-telnyx, PRD 10.2). After deletion every media call for that `media_ref`
-  answers `expired`, including a replay of the same `request_id`. An error answer confirms nothing and the
-  provider keeps the file.
+  A provider that keeps its own copy of inbound files keeps each file until media_filed for that `media_ref`, or
+  until its own limit runs out if texting never confirms (30 days for texting-telnyx, PRD 10.2), and then deletes
+  it. Until then every media call for that `media_ref`, including a replay of the same `request_id`, answers with
+  the file. After deletion media answers `expired`, including a replay of an earlier `request_id` (see Exceptions). A media answer confirms nothing; only media_filed does. A
+  provider that keeps no copy of its own answers media_filed with `{}` and changes nothing.
 
 ## Events (provider to consumer)
 
@@ -45,7 +50,8 @@ The admin approves both and links texting to each provider. Calls follow the bro
   "provider_number_id": "...", "from_e164": "+1...", "to_e164": "+1...", "body": "...", "media_refs": [ "..." ],
   "received_at": "<ISO 8601>", "carrier_record": <carrier record> | null }`. Every field is present on every
   event. `body` is a string and is `""` when the message has no words, such as a picture alone; it is never
-  null. `media_refs` are opaque values for the media operation and is `[]` when the message has no pictures.
+  null. `media_refs` are opaque values for the media and media_filed operations and is `[]` when the message has
+  no pictures.
   `received_at` is the time the carrier gives for the message, passed through as the carrier gave it (ISO
   8601); when the carrier gives none, it is the time the provider received the webhook, in RFC 3339 UTC. `carrier_record` is the carrier's webhook as the
   provider received it (see Carrier records below), or null when the provider has none.
@@ -107,12 +113,14 @@ verified sender, texting drops the event.
 
 ## Beyond PRD 8.3
 
-PRD 8.3 lists the fields of send, message.received and message.status. This contract adds, following Patrick's
-direction of December 9, 2026 that every text is kept in full with its transmission data: `carrier_record` in
-send's result and in both events, and `status_at` in message.status. Both are always present; a provider with
-nothing to put there sends null for `carrier_record`. Providers built before these fields existed leave them
-out, so a consumer treats a missing `carrier_record` as null and a missing `status_at` as the time the event
-reached it.
+PRD 8.3 lists the operations numbers, send and media and the fields of send, message.received and
+message.status. This contract adds the operation media_filed, following PRD 10.2's rule that the provider deletes
+an inbound file "once texting confirms it's filed": media_filed is that confirmation, so a lost or refused media
+answer never costs the file. It also adds, following Patrick's direction of December 9, 2026 that every text is
+kept in full with its transmission data: `carrier_record` in send's result and in both events, and `status_at` in
+message.status. Both are always present; a provider with nothing to put there sends null for `carrier_record`.
+Providers built before these fields existed leave them out, so a consumer treats a missing `carrier_record` as
+null and a missing `status_at` as the time the event reached it.
 
 ## Exceptions to the shared rules
 
@@ -126,6 +134,7 @@ reached it.
   URL, share link or media address crosses this contract in a record. No other bytes and no other headers cross
   this contract this way, and `headers` never holds an authorization header, cookie, API key or other
   credential.
-- **Request envelope replay.** Once a provider has deleted a file after a successful media answer, a replay of
-  that media call's `request_id` answers `expired` instead of the saved result. This covers only the media
-  operation.
+- **Request envelope (media replay after deletion).** Once a provider has deleted a file, after media_filed or
+  when its own limit ran out, a replay of an earlier media call's `request_id` answers `expired` instead of the
+  saved result, even within the 7 days the shared rule names. This covers only the media operation, and only
+  after deletion; until then a replay answers with the file.

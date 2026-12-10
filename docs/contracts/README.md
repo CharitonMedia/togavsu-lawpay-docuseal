@@ -20,7 +20,7 @@ source text.
 ## How the core brokers a call
 
 These rules are what the core's broker does today (docs/contracts/README.md and docs/api/modules.md in the core
-repository). A contract below can't loosen them.
+repository). A contract below can't loosen them, except where the Exceptions list below names it.
 
 - **Scopes and links.** The consumer's manifest lists the contract under `consumes` and its admin-approved
   scopes include `contracts:call`. The provider's manifest lists it under `provides`, declares a path for each
@@ -92,8 +92,8 @@ repository). A contract below can't loosen them.
 
 ## Exceptions
 
-A contract makes an exception to these rules only where this list names it, and only for the field named. The
-contract's own file repeats the exception and its limits.
+A contract makes an exception to these rules, or to the broker rules above, only where this list names it, and
+only for the field or rule named. The contract's own file repeats the exception and its limits.
 
 - **sms.provider.v1, No secrets in bodies:** each entry in send's `media` is a CORE-44 file share link, a signed
   URL.
@@ -103,12 +103,22 @@ contract's own file repeats the exception and its limits.
   share link and every carrier media address in the bytes with `[removed]` and lists each in `redacted`; the
   signature is checked on the original bytes. A record never holds a credential, a signed URL, a share link or
   a media address.
-- **sms.provider.v1, Request envelope:** after a provider deletes a file following a successful media answer, a
-  replay of that media call's `request_id` answers `expired` instead of the saved result.
+- **sms.provider.v1, Request envelope:** once a provider has deleted a file, after media_filed or when its own
+  limit ran out, a replay of an earlier media call's `request_id` answers `expired` instead of the saved result.
+  This covers only the media operation, and only after deletion.
 - **sms.send.v1, Response envelope:** the `quiet_hours` error carries `message_id` and `send_at` beside `code`
   and `message`.
 - **sms.send.v1, Shared error codes:** on a send with no context token, `not_allowed` refers to the calling
   module's service principal rather than a viewer.
+- **payment.plans.v1, Scopes and links:** no module consumes the contract, so there's no consumer manifest and
+  no consumer-provider link. The core's `payments.processor` setting takes the link's place: the provider is the
+  module it names.
+- **payment.plans.v1, Calls:** the core calls the provider directly, as the consumer, instead of forwarding a
+  module's call. It signs each call with the provider's webhook secret and its own signer, with
+  `X-Togavsu-Sender: core` and `X-Togavsu-Contract-Consumer: core`, and sends no `X-Togavsu-Context-Token`.
+- **payment.plans.v1, Events:** a pushed event goes to no module. The core accepts it only from the module
+  `payments.processor` names, records it itself in the same request, and answers 204 once it's recorded (or for a
+  repeat `event_id`).
 - **payment.plans.v1, No secrets in bodies:** `authorization_url` in the results of create_plan and
   update_method, the address of the provider's own authorization page. No payment token, card number or bank
   account number crosses this contract: the payer enters payment details only on that page, and the provider
@@ -120,4 +130,4 @@ contract's own file repeats the exception and its limits.
 | --- | --- | --- | --- |
 | [sms.provider.v1](sms.provider.v1.md) | phone-zoom, texting-telnyx | texting | many providers per firm |
 | [sms.send.v1](sms.send.v1.md) | texting | any module (lawpay-docuseal in this batch) | one provider per firm |
-| [payment.plans.v1](payment.plans.v1.md) | a processor module used in place of built-in LawPay (none in this batch) | the core's payment plans and autopay | one provider per firm |
+| [payment.plans.v1](payment.plans.v1.md) | a processor module used in place of built-in LawPay (none in this batch) | the core's payment plans (no autopay through a processor module in this batch) | one provider per firm |
