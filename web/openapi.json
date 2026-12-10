@@ -367,6 +367,27 @@
     }
    }
   },
+  "/api/setup": {
+   "get": {
+    "operationId": "getSetup",
+    "summary": "Read the DocuSeal setup status without calling DocuSeal (admin)",
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/SetupStatus"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
   "/api/setup/test": {
    "post": {
     "operationId": "testConnection",
@@ -1555,6 +1576,42 @@
      "page",
      "width_pt",
      "height_pt"
+    ]
+   },
+   "SetupStatus": {
+    "type": "object",
+    "properties": {
+     "docuseal": {
+      "type": "string",
+      "enum": [
+       "set",
+       "not set up"
+      ],
+      "description": "set when the DocuSeal address, API key and webhook token are all filled in."
+     },
+     "docuseal_base_url": {
+      "type": "string",
+      "description": "The DocuSeal address from the module settings."
+     },
+     "settings_link": {
+      "type": "string",
+      "description": "Where an admin changes the module settings."
+     },
+     "webhook_path": {
+      "type": "string",
+      "description": "The webhook path to add in DocuSeal after the firm's Togavsu address."
+     },
+     "webhook_header": {
+      "type": "string",
+      "description": "The header DocuSeal sends with the webhook token."
+     }
+    },
+    "required": [
+     "docuseal",
+     "docuseal_base_url",
+     "settings_link",
+     "webhook_path",
+     "webhook_header"
     ]
    }
   }

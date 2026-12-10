@@ -190,6 +190,12 @@ help:
         **Widgets:** *Fee agreements awaiting signature* counts sent and client-signed
         agreements on matters you can see. *Signing exceptions* (attorneys and admins)
         lists what needs a person; click a line to open the Fee agreements tab.
+
+        **Endpoints for agents** (under /m/lawpay-docuseal/api/, see openapi.json): GET
+        /api/setup reads what the setup tab shows, POST /api/setup/test runs **Test
+        connection**, GET /api/widgets/awaiting-signature gives the widget's counts, and
+        GET /api/exceptions lists the signing exceptions. All but the widget count are
+        for admins; attorneys can also read the exceptions.
     - id: fee-agreement
       title: Sending a fee agreement
       keywords: [fee agreement, docuseal, sign, void, resend]
@@ -212,6 +218,12 @@ help:
         admins also see the open signing exceptions there: a signed PDF that couldn't be
         filed, a DocuSeal submission left behind, or a client who declined. Each has
         **Resolve**, which needs a note.
+
+        **Endpoints for agents** (under /m/lawpay-docuseal/api/, see openapi.json): GET
+        and POST /api/agreements list signings and save a draft, POST
+        /api/agreements/{id}/send sends a draft, GET /api/signings/{id} reads a signing,
+        POST /api/signings/{id}/resend and POST /api/signings/{id}/void resend the link or
+        void it, and POST /api/exceptions/{id}/resolve resolves an exception with a note.
     - id: any-document
       title: Sending any document for signature
       keywords: [sign, signature, docuseal, template, pdf, docx, reminder, void, resend, text]
