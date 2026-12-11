@@ -157,13 +157,6 @@ type resolvedSigner struct {
 	textNote string
 }
 
-// fileSource is the PDF to send and where it came from.
-type fileSource struct {
-	original, version string
-	name              string
-	pdf               []byte
-}
-
 // SendRequest sends a document or template for signature.
 func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Request, error) {
 	return s.sendRequest(ctx, a, in, nil, nil)
@@ -217,7 +210,9 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *sql
 	// What is sent: a mapped template, or a file.
 	var tm TemplateMap
 	var tpl adapters.Template
-	var src fileSource
+	var file coreapi.FileInfo
+	var pdf []byte
+	var version string
 	source := "template"
 	switch {
 	case in.FileID != "" && (in.TemplateMapID != "" || in.DocuSealTemplateID != zero):
@@ -235,9 +230,15 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *sql
 		if !st.Pro() {
 			return Request{}, errNeedsPro
 		}
-		src, err = s.signableFile(ctx, a, in.MatterID, in.FileID)
+		file, err = s.signableFile(ctx, a, in.MatterID, in.FileID)
 		if err != nil {
 			return Request{}, err
+		}
+		if file.Kind() == "pdf" {
+			pdf, version, err = s.readSignablePDF(ctx, a, file)
+			if err != nil {
+				return Request{}, err
+			}
 		}
 		source = "pdf"
 	default:
@@ -252,7 +253,7 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *sql
 	if source == "pdf" {
 		fields := in.Fields
 		if len(fields) == zero && in.UseLayout {
-			l, found, err := queryLayout(ctx, db, src.original)
+			l, found, err := queryLayout(ctx, db, file.ID)
 			if err != nil {
 				return Request{}, err
 			}
@@ -279,7 +280,7 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *sql
 	if title == "" {
 		title = tm.Name
 		if source != "template" {
-			title = strings.TrimSuffix(src.name, ".pdf")
+			title = strings.TrimSuffix(file.Name, ".pdf")
 			title = strings.TrimSuffix(title, ".docx")
 		}
 	}
@@ -318,10 +319,29 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *sql
 		}
 		defer func() { _ = tx.Rollback() }()
 	}
+	committed := false
+	if file.Kind() == "docx" {
+		converted, err := s.core.Convert(ctx, a.auth, file.ID)
+		defer func() {
+			if committed || converted.ID == "" {
+				return
+			}
+			if err := s.core.TrashFile(context.WithoutCancel(ctx), a.auth, converted.ID); err != nil {
+				s.c.Logf("lawpay-docuseal: removing converted PDF %s: %v", converted.ID, err)
+			}
+		}()
+		if err != nil {
+			return Request{}, fail(http.StatusBadGateway, "conversion_failed", "The DOCX couldn't be converted to PDF: "+asAppError(err).Message)
+		}
+		pdf, version, err = s.readSignablePDF(ctx, a, converted)
+		if err != nil {
+			return Request{}, err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO document_requests (id, matter_id, state, title, file_id, file_version_id, source, docuseal_template_id,
 		order_mode, message_subject, message_body, sent_by, consumer_module, consumer_request_id, last_action_by, created_at, updated_at)
 		VALUES ($1, $2, 'sending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $11, $14, $14)`,
-		id, in.MatterID, title, nullable(src.original), src.version, source, tplID, order, subject, body, a.userID, a.consumer, a.requestID, now); err != nil {
+		id, in.MatterID, title, nullable(file.ID), version, source, tplID, order, subject, body, a.userID, a.consumer, a.requestID, now); err != nil {
 		return Request{}, err
 	}
 	signerIDs := make([]string, len(signers))
@@ -350,6 +370,7 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *sql
 	if err := tx.Commit(); err != nil {
 		return Request{}, err
 	}
+	committed = true
 
 	bg := context.WithoutCancel(ctx)
 	ds := s.docuseal(st)
@@ -380,7 +401,7 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *sql
 	if source == "template" {
 		sub, err = ds.CreateSubmission(bg, adapters.SubmissionRequest{TemplateID: tm.DocuSealTemplateID, ExpireAt: expireAt, Submitters: subs, Order: dsOrder})
 	} else {
-		sub, err = ds.CreateFromPDF(bg, adapters.PDFRequest{Name: title, File: src.pdf, Fields: placed, Submitters: subs, ExpireAt: expireAt, Order: dsOrder})
+		sub, err = ds.CreateFromPDF(bg, adapters.PDFRequest{Name: title, File: pdf, Fields: placed, Submitters: subs, ExpireAt: expireAt, Order: dsOrder})
 	}
 	if err != nil {
 		_ = s.setRequest(bg, id, `state = 'error', last_error = $3`, "DocuSeal refused the request: "+docusealMessage(err))
@@ -543,50 +564,47 @@ func has(list []string, v string) bool {
 	return false
 }
 
-// signableFile reads a PDF on the matter, or converts a DOCX to its PDF when editor:run
-// is granted (PRD 11.3).
-func (s *Server) signableFile(ctx context.Context, a actor, matter, id string) (fileSource, error) {
+// signableFile checks that a file is a PDF on the matter or a DOCX the module can convert.
+func (s *Server) signableFile(ctx context.Context, a actor, matter, id string) (coreapi.FileInfo, error) {
 	f, err := s.core.GetFileInfo(ctx, a.auth, id)
 	if err != nil {
-		return fileSource{}, notFoundAs(err)
+		return coreapi.FileInfo{}, notFoundAs(err)
 	}
 	if f.Matter() != matter {
-		return fileSource{}, invalidInput("file_not_signable", "That file isn't on this matter.", "file_id")
+		return coreapi.FileInfo{}, invalidInput("file_not_signable", "That file isn't on this matter.", "file_id")
 	}
-	src := fileSource{original: f.ID, name: f.Name}
-	pdfFile := f
 	switch f.Kind() {
 	case "pdf":
 	case "docx":
 		ok, err := s.core.EditorRun(ctx, a.auth)
 		if err != nil {
-			return fileSource{}, err
+			return coreapi.FileInfo{}, err
 		}
 		if !ok {
-			return fileSource{}, errNoEditor
-		}
-		pdfFile, err = s.core.Convert(ctx, a.auth, f.ID)
-		if err != nil {
-			return fileSource{}, fail(http.StatusBadGateway, "conversion_failed", "The DOCX couldn't be converted to PDF: "+asAppError(err).Message)
+			return coreapi.FileInfo{}, errNoEditor
 		}
 	default:
-		return fileSource{}, invalidInput("file_not_signable", "Only a PDF or DOCX can be sent for signature.", "file_id")
+		return coreapi.FileInfo{}, invalidInput("file_not_signable", "Only a PDF or DOCX can be sent for signature.", "file_id")
 	}
-	if pdfFile.CurrentVersionID == "" {
-		pdfFile, err = s.core.GetFileInfo(ctx, a.auth, pdfFile.ID)
+	return f, nil
+}
+
+func (s *Server) readSignablePDF(ctx context.Context, a actor, f coreapi.FileInfo) ([]byte, string, error) {
+	if f.CurrentVersionID == "" {
+		info, err := s.core.GetFileInfo(ctx, a.auth, f.ID)
 		if err != nil {
-			return fileSource{}, err
+			return nil, "", err
 		}
+		f = info
 	}
-	src.version = pdfFile.CurrentVersionID
-	src.pdf, err = s.core.DownloadVersion(ctx, a.auth, pdfFile.ID, pdfFile.CurrentVersionID)
+	pdf, err := s.core.DownloadVersion(ctx, a.auth, f.ID, f.CurrentVersionID)
 	if err != nil {
-		return fileSource{}, asAppError(err)
+		return nil, "", asAppError(err)
 	}
-	if !strings.HasPrefix(string(src.pdf), "%PDF-") {
-		return fileSource{}, invalidInput("file_not_signable", "The file isn't a readable PDF.", "file_id")
+	if !strings.HasPrefix(string(pdf), "%PDF-") {
+		return nil, "", invalidInput("file_not_signable", "The file isn't a readable PDF.", "file_id")
 	}
-	return src, nil
+	return pdf, f.CurrentVersionID, nil
 }
 
 // resolveSigners checks every signer against the core: a contact on the matter with an

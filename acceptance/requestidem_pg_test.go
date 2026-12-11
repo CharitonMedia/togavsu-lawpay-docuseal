@@ -20,7 +20,7 @@ import (
 
 func (d *docEnv) postRequest(token, key string, body []byte) resp {
 	d.t.Helper()
-	r, err := d.postRequestContext(d.ctx, token, key, body)
+	r, err := d.postRequestContext(requestTestContext(d.t), token, key, body)
 	if err != nil {
 		d.t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func (d *docEnv) postRequestContext(ctx context.Context, token, key string, body
 	}
 	defer res.Body.Close()
 	b, err := io.ReadAll(res.Body)
-	return resp{status: res.StatusCode, body: b}, err
+	return resp{status: res.StatusCode, body: b, header: res.Header}, err
 }
 
 func (d *docEnv) requestBody() map[string]any {
@@ -251,15 +251,10 @@ func TestCoreDocSigRequestIdempotencyConcurrent(t *testing.T) {
 
 func TestCoreDocSigRequestIdempotencyConcurrentDOCX(t *testing.T) {
 	d := newDocEnv(t, docOpts{edition: "pro"})
-	docx := d.upload(d.c.Staff, d.matter, "Letter.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-		[]byte("synthetic docx body"))
-	body := map[string]any{
-		"matter_id": d.matter, "file_id": docx,
-		"signers": []map[string]any{{"contact_id": d.avery}},
-		"fields":  []map[string]any{placed("s1", "signature", 1, 0.1, 0.8)},
-	}
+	body := d.docxRequestBody()
+	conversionPath := "/api/v1/files/" + body["file_id"].(string) + "/conversions"
 	d.checkConcurrentRequests(body, func(r *http.Request) bool {
-		return r.Method == http.MethodPost && r.URL.Path == "/api/v1/files/"+docx+"/conversions"
+		return r.Method == http.MethodPost && r.URL.Path == conversionPath
 	})
 	if calls := d.c.Converter.Calls(); len(calls) != 1 || calls[0].To != "pdf" {
 		t.Fatalf("converter calls %+v, want one PDF conversion", calls)
@@ -272,6 +267,71 @@ func TestCoreDocSigRequestIdempotencyConcurrentDOCX(t *testing.T) {
 	}
 	if pdfs != 1 {
 		t.Fatalf("found %d PDFs on the matter, want 1", pdfs)
+	}
+}
+
+func (d *docEnv) docxRequestBody() map[string]any {
+	d.t.Helper()
+	docx := d.upload(d.c.Staff, d.matter, "Letter.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+		[]byte("synthetic docx body"))
+	return map[string]any{
+		"matter_id": d.matter, "file_id": docx,
+		"signers": []map[string]any{{"contact_id": d.avery}},
+		"fields":  []map[string]any{placed("s1", "signature", 1, 0.1, 0.8)},
+	}
+}
+
+func TestCoreDocSigRequestIdempotencyDOCXCleanup(t *testing.T) {
+	for _, mode := range []string{"keyed", "unkeyed"} {
+		t.Run(mode, func(t *testing.T) {
+			d := newDocEnv(t, docOpts{edition: "pro"})
+			body := d.docxRequestBody()
+			token := d.ctxFor(coretest.Staff)
+			key := ""
+			if mode == "keyed" {
+				key = "synthetic-docx-cleanup-" + randHex()
+			}
+
+			body["subject"] = "First line\nSecond line"
+			invalid := d.postRequest(token, key, requestJSON(t, body))
+			if invalid.status != http.StatusUnprocessableEntity || invalid.str(t, "code") != "validation_failed" {
+				t.Fatalf("invalid subject: %d %s", invalid.status, invalid.body)
+			}
+			if calls := d.c.Converter.Calls(); len(calls) != 0 {
+				t.Fatalf("invalid request made %d conversions, want 0", len(calls))
+			}
+			delete(body, "subject")
+			raw := requestJSON(t, body)
+
+			d.tr.failNextLike(http.MethodGet, "/api/v1/files/", "/download", 1)
+			failed := d.postRequest(token, key, raw)
+			if failed.status != http.StatusServiceUnavailable || failed.str(t, "code") != "unavailable" {
+				t.Fatalf("converted PDF download: %d %s", failed.status, failed.body)
+			}
+			if n := len(d.c.Converter.Calls()); n != 1 {
+				t.Fatalf("failed request made %d conversions, want 1", n)
+			}
+			if files := d.files(d.matter); len(files) != 1 || files[0]["id"] != body["file_id"] {
+				t.Fatalf("after failed download, active matter files = %+v, want only the original DOCX", files)
+			}
+			if n := d.count(`SELECT count(*) FROM api_request_keys`); n != 0 {
+				t.Fatalf("failed request left %d key rows, want 0", n)
+			}
+			if n := d.count(`SELECT count(*) FROM document_requests`); n != 0 {
+				t.Fatalf("failed download left %d requests, want 0", n)
+			}
+
+			retry := d.postRequest(token, key, raw)
+			if retry.status != http.StatusCreated || retry.str(t, "state") != "sent" {
+				t.Fatalf("retry: %d %s, want 201 and sent", retry.status, retry.body)
+			}
+			if n := len(d.c.Converter.Calls()); n != 2 {
+				t.Fatalf("failed request and retry made %d conversions, want 2", n)
+			}
+			if n := len(d.files(d.matter)); n != 2 {
+				t.Fatalf("after retry, found %d active matter files, want the DOCX and one PDF", n)
+			}
+		})
 	}
 }
 
@@ -299,15 +359,11 @@ func (d *docEnv) checkConcurrentRequests(body map[string]any, beforeInsert func(
 		response resp
 		err      error
 	}
-	start := func() <-chan result {
-		ch := make(chan result, 1)
-		go func() {
-			r, err := d.postRequestContext(ctx, token, key, raw)
-			ch <- result{r, err}
-		}()
-		return ch
-	}
-	first := start()
+	first := make(chan result, 1)
+	go func() {
+		r, err := d.postRequestContext(ctx, token, key, raw)
+		first <- result{r, err}
+	}()
 	select {
 	case <-preparing:
 	case returned := <-first:
@@ -315,48 +371,38 @@ func (d *docEnv) checkConcurrentRequests(body map[string]any, beforeInsert func(
 	case <-ctx.Done():
 		t.Fatalf("waiting for first call to reach preparation: %v", ctx.Err())
 	}
-	second := start()
-	// The first call is still before the insert. Observe the second in Postgres
-	// before releasing the first, so a replay after a completed send can't pass.
-	const keyWait = `SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 1 AND NOT granted
-		AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))`
-	probe := time.NewTicker(5 * time.Millisecond)
-	defer probe.Stop()
-	for {
-		var waiting bool
-		if err := d.mdb.QueryRowContext(ctx, keyWait).Scan(&waiting); err != nil {
-			t.Fatalf("checking for a request waiting on the key: %v", err)
-		}
-		if waiting {
-			break
-		}
-		select {
-		case returned := <-second:
-			t.Fatalf("second call returned without waiting on the key: %d %s (%v)", returned.response.status, returned.response.body, returned.err)
-		case <-creating:
-			t.Fatal("a call reached DocuSeal before the first call finished preparing")
-		case <-ctx.Done():
-			t.Fatalf("waiting for second call to block on the key: %v", ctx.Err())
-		case <-probe.C:
-		}
+	busy, err := d.postRequestContext(ctx, token, key, raw)
+	if err != nil {
+		t.Fatalf("second call while the first is preparing: %v", err)
+	}
+	const retryMessage = "A request with this key is still being prepared. Retry with the same key and body."
+	if busy.status != http.StatusConflict || busy.header.Get("Retry-After") != "1" ||
+		busy.str(t, "code") != "request_in_progress" || busy.str(t, "message") != retryMessage {
+		t.Fatalf("second call while the first is preparing: %d %s, Retry-After %q", busy.status, busy.body, busy.header.Get("Retry-After"))
 	}
 	releasePreparation()
-	var replay, sender result
 	select {
-	case replay = <-second:
+	case <-creating:
+	case returned := <-first:
+		t.Fatalf("first call returned before reaching DocuSeal: %d %s (%v)", returned.response.status, returned.response.body, returned.err)
 	case <-ctx.Done():
-		t.Fatalf("waiting for replay while DocuSeal is held: %v", ctx.Err())
+		t.Fatalf("waiting for the first call to commit and reach DocuSeal: %v", ctx.Err())
+	}
+	again, err := d.postRequestContext(ctx, token, key, raw)
+	if err != nil {
+		t.Fatalf("replaying the request while DocuSeal is held: %v", err)
 	}
 	releaseCreate()
+	var sender result
 	select {
 	case sender = <-first:
 	case <-ctx.Done():
 		t.Fatalf("waiting for original send: %v", ctx.Err())
 	}
-	if sender.err != nil || replay.err != nil {
-		t.Fatalf("send error %v, replay error %v", sender.err, replay.err)
+	if sender.err != nil {
+		t.Fatalf("original send: %v", sender.err)
 	}
-	sent, again := sender.response, replay.response
+	sent := sender.response
 
 	if sent.status != http.StatusCreated || again.status != http.StatusCreated || sent.str(t, "id") != again.str(t, "id") {
 		t.Fatalf("concurrent sends: %d %s and %d %s, want 201 and the same request", sent.status, sent.body, again.status, again.body)

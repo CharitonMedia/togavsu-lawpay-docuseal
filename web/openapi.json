@@ -739,7 +739,7 @@
       "name": "Idempotency-Key",
       "in": "header",
       "required": false,
-      "description": "Once a request is created, a retry with the same key, body and matter returns the same request in its current state. To try again after a failed send, use a new key.",
+      "description": "Once a request is created, a retry with the same key, body and matter returns the same request in its current state. After any 5xx response or a lost response, retry with the same key and body.",
       "schema": {
        "type": "string"
       }
@@ -767,7 +767,16 @@
       }
      },
      "409": {
-      "description": "DocuSeal isn't set up (not_configured).",
+      "description": "DocuSeal isn't set up (not_configured), or a request with this key is still being prepared (request_in_progress). For request_in_progress, wait one second and retry with the same key and body.",
+      "headers": {
+       "Retry-After": {
+        "description": "Seconds to wait before retrying. Sent with request_in_progress.",
+        "schema": {
+         "type": "integer",
+         "const": 1
+        }
+       }
+      },
       "content": {
        "application/json": {
         "schema": {
@@ -797,7 +806,7 @@
       }
      },
      "502": {
-      "description": "The send failed. If the call created a request with an Idempotency-Key, a retry with that key returns the request in error state. Use a new key to try another send.",
+      "description": "After any 5xx response or a lost response, retry with the same Idempotency-Key and body. If a request was created, the retry returns it in its current state. Use a new key only when you intend to start a separate send, for example after a replay shows the request in error.",
       "content": {
        "application/json": {
         "schema": {

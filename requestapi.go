@@ -120,8 +120,13 @@ func (s *Server) sendKeyedRequest(ctx context.Context, a actor, in SendInput, ke
 	defer func() { _ = tx.Rollback() }()
 	lockHash := sha256.Sum256([]byte("api_request_keys\x00" + key.userID + "\x00" + key.digest))
 	lockID := int64(binary.BigEndian.Uint64(lockHash[:]))
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, lockID); err != nil {
+	var locked bool
+	if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock($1)`, lockID).Scan(&locked); err != nil {
 		return Request{}, err
+	}
+	if !locked {
+		return Request{}, &appError{Status: http.StatusConflict, Code: "request_in_progress", RetryAfter: "1",
+			Message: "A request with this key is still being prepared. Retry with the same key and body."}
 	}
 	var fingerprint, id string
 	err = tx.QueryRowContext(ctx, `SELECT fingerprint, request_id FROM api_request_keys

@@ -218,11 +218,12 @@ type scanner interface{ Scan(dest ...any) error }
 
 // appError is a refusal the payer or staff user sees.
 type appError struct {
-	Status  int
-	Code    string
-	Message string
-	Fields  []string
-	Extra   map[string]any
+	Status     int
+	Code       string
+	Message    string
+	Fields     []string
+	Extra      map[string]any
+	RetryAfter string
 }
 
 func (e *appError) Error() string { return e.Code + ": " + e.Message }
@@ -275,6 +276,9 @@ func (s *Server) writeErr(w http.ResponseWriter, err error) {
 	}
 	for k, v := range ae.Extra {
 		body[k] = v
+	}
+	if ae.RetryAfter != "" {
+		w.Header().Set("Retry-After", ae.RetryAfter)
 	}
 	writeJSON(w, ae.Status, body)
 }

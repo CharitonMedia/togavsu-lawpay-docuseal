@@ -116,6 +116,7 @@ func manifestDefaults(t *testing.T) map[string]string {
 type resp struct {
 	status int
 	body   []byte
+	header http.Header
 }
 
 func (r resp) json(t *testing.T) map[string]any {

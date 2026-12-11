@@ -142,6 +142,11 @@ func (c *Client) Convert(ctx context.Context, a Auth, file string) (FileInfo, er
 	return out.File, err
 }
 
+// TrashFile moves a file out of the matter's active files (trashFile).
+func (c *Client) TrashFile(ctx context.Context, a Auth, file string) error {
+	return c.Do(ctx, http.MethodPost, Path("/api/v1/files", file, "trash"), a, nil, nil)
+}
+
 // LinkFiles links from to to as an attachment (createFileLink).
 func (c *Client) LinkFiles(ctx context.Context, a Auth, from, to string) error {
 	return c.Do(ctx, http.MethodPost, Path("/api/v1/files", from, "links"), a, map[string]string{"to_file_id": to, "relationship": "attachment"}, nil)
