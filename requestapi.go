@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"hash/fnv"
 	"io"
 	"net/http"
 )
@@ -83,6 +84,18 @@ func (s *Server) requestRoutes(m *http.ServeMux) {
 			digest:      hex.EncodeToString(digest[:]),
 			fingerprint: hex.EncodeToString(fingerprint[:]),
 		}
+
+		// For file uploads (DOCX or PDF), take a per-key lock before reading the file
+		// so concurrent calls with the same key don't both convert the same DOCX.
+		if in.FileID != "" {
+			lockKey := advisoryLockKey(requestKey.userID, requestKey.digest)
+			if err := s.withAdvisoryLock(ctx, lockKey, func(ctx context.Context) (Request, bool, error) {
+				return s.replayRequest(ctx, v, requestKey)
+			}); err != nil {
+				return zero, nil, err
+			}
+		}
+
 		g, found, err := s.replayRequest(ctx, v, requestKey)
 		if found || err != nil {
 			return http.StatusCreated, g, err
@@ -136,5 +149,38 @@ func (s *Server) replayRequest(ctx context.Context, v viewer, key apiRequestKey)
 			"This Idempotency-Key was already used with a different request body or matter. Use a new key.")
 	}
 	g, err := s.GetRequest(ctx, v.actor(), id)
+	// If the request is stuck in sending state past the timeout, mark it error.
+	if err == nil && g.State == "sending" && g.sendingAt != nil && s.now().Sub(*g.sendingAt) > sendTimeoutLimit {
+		reason := "The send did not finish and may need checking in DocuSeal."
+		_ = s.setRequest(ctx, id, `state = 'error', last_error = $3`, reason)
+		g.State = "error"
+		g.LastError = reason
+	}
 	return g, true, err
+}
+
+// advisoryLockKey computes a 64-bit hash for pg_advisory_xact_lock from user id and key digest.
+func advisoryLockKey(userID, digest string) int64 {
+	h := fnv.New64a()
+	h.Write([]byte(userID))
+	h.Write([]byte{byte(zero)})
+	h.Write([]byte(digest))
+	return int64(h.Sum64())
+}
+
+// withAdvisoryLock runs fn inside a short transaction holding pg_advisory_xact_lock.
+func (s *Server) withAdvisoryLock(ctx context.Context, key int64, fn func(context.Context) (Request, bool, error)) error {
+	tx, err := s.c.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, key); err != nil {
+		return err
+	}
+	// Use the transaction's context for the callback.
+	if _, _, err := fn(ctx); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

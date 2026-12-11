@@ -310,8 +310,8 @@ func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Reques
 	}
 	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, `INSERT INTO document_requests (id, matter_id, state, title, file_id, file_version_id, source, docuseal_template_id,
-		order_mode, message_subject, message_body, sent_by, consumer_module, consumer_request_id, last_action_by, created_at, updated_at)
-		VALUES ($1, $2, 'sending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $11, $14, $14)`,
+		order_mode, message_subject, message_body, sent_by, consumer_module, consumer_request_id, last_action_by, created_at, updated_at, sending_at)
+		VALUES ($1, $2, 'sending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $11, $14, $14, $14)`,
 		id, in.MatterID, title, nullable(src.original), src.version, source, tplID, order, subject, body, a.userID, a.consumer, a.requestID, now); err != nil {
 		return Request{}, err
 	}
@@ -394,7 +394,15 @@ func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Reques
 				Detail: "A DocuSeal submission was left behind after a failed send. Archive it in DocuSeal."})
 			return Request{}, fail(http.StatusBadGateway, "send_failed", "The document wasn't sent. "+cause)
 		}
-		if err := s.deleteArchivedRequest(bg, id, in.requestKey != nil); err != nil {
+		if in.requestKey != nil {
+			// Keyed request: keep the request in error state with the key linked so retries return the same id.
+			if err := s.setRequest(bg, id, `state = 'error', last_error = $3`, "The document wasn't sent. "+cause); err != nil {
+				return Request{}, err
+			}
+			return Request{}, fail(http.StatusBadGateway, "send_failed", "The document wasn't sent. "+cause)
+		}
+		// Unkeyed request: clean up as before.
+		if err := s.deleteArchivedRequest(bg, id); err != nil {
 			s.c.Logf("lawpay-docuseal: deleting archived request %s: %v", id, err)
 		}
 		return Request{}, fail(http.StatusBadGateway, "send_failed", "The document wasn't sent. "+cause)
@@ -456,17 +464,12 @@ func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Reques
 	return s.requestView(bg, id)
 }
 
-func (s *Server) deleteArchivedRequest(ctx context.Context, id string, keyed bool) error {
+func (s *Server) deleteArchivedRequest(ctx context.Context, id string) error {
 	tx, err := s.c.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if keyed {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM api_request_keys WHERE request_id = $1`, id); err != nil {
-			return err
-		}
-	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM signer_deliveries WHERE request_id = $1`, id); err != nil {
 		return err
 	}
@@ -1250,6 +1253,7 @@ type Request struct {
 
 	submissionID, subject, body, consumer string
 	reminderEvery, reminderMax            int
+	sendingAt                             *time.Time
 }
 
 // RequestSigner is one signer of a request.
@@ -1276,7 +1280,7 @@ type RequestSigner struct {
 const requestCols = `g.id, g.kind, g.title, g.matter_id, COALESCE(g.file_id, ''), COALESCE(g.fee_agreement_id, ''), g.source, g.docuseal_template_id,
 	g.order_mode, g.state, g.sent_at, g.expires_at, g.executed_at, COALESCE(g.executed_file_id, ''), COALESCE(g.audit_file_id, ''),
 	COALESCE(g.sent_file_id, ''), g.void_reason, g.last_error, g.sent_by, COALESCE(g.docuseal_submission_id, ''), g.message_subject,
-	g.message_body, g.consumer_module, g.reminder_every, g.reminder_max`
+	g.message_body, g.consumer_module, g.reminder_every, g.reminder_max, g.sending_at`
 
 func tp(n sql.NullTime) *time.Time {
 	if !n.Valid {
@@ -1289,14 +1293,14 @@ func tp(n sql.NullTime) *time.Time {
 func scanRequest(r scanner) (Request, error) {
 	var g Request
 	var tpl sql.NullInt64
-	var sent, exp, done sql.NullTime
+	var sent, exp, done, sending sql.NullTime
 	err := r.Scan(&g.ID, &g.Kind, &g.Title, &g.MatterID, &g.FileID, &g.FeeAgreementID, &g.Source, &tpl, &g.Order, &g.State, &sent, &exp,
 		&done, &g.ExecutedFileID, &g.AuditFileID, &g.SentFileID, &g.VoidReason, &g.LastError, &g.SentBy, &g.submissionID, &g.subject,
-		&g.body, &g.consumer, &g.reminderEvery, &g.reminderMax)
+		&g.body, &g.consumer, &g.reminderEvery, &g.reminderMax, &sending)
 	if tpl.Valid {
 		g.DocuSealTemplateID = &tpl.Int64
 	}
-	g.SentAt, g.ExpiresAt, g.CompletedAt = tp(sent), tp(exp), tp(done)
+	g.SentAt, g.ExpiresAt, g.CompletedAt, g.sendingAt = tp(sent), tp(exp), tp(done), tp(sending)
 	g.Reminders = ReminderInput{EveryDays: g.reminderEvery, Max: g.reminderMax}
 	if g.Kind == "fee_agreement" {
 		g.Title, g.Source, g.Order = "Fee agreement", "template", orderInOrder

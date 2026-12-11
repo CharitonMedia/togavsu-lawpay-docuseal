@@ -74,6 +74,10 @@ const (
 // so only a call that never finished (the module stopped mid-call) is taken over.
 const contractClaimStale = ten * minute
 
+// sendTimeoutLimit is how long a keyed request may stay in sending state before a retry
+// marks it error. Longer than any normal send (conversion + DocuSeal create + links).
+const sendTimeoutLimit = five * minute
+
 // The placement screen draws pages at 96 dots per inch, a screen's own scale, and keeps
 // the last ten PDFs opened on it in memory so their pages draw without another download.
 const (

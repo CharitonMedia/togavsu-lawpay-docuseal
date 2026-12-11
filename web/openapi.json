@@ -767,7 +767,7 @@
       }
      },
      "409": {
-      "description": "DocuSeal isn't set up (not_configured), or another call with this Idempotency-Key just finished and its request was removed (request_in_progress). For request_in_progress, retry the same call.",
+      "description": "DocuSeal isn't set up (not_configured), or another call with this Idempotency-Key is still in progress (request_in_progress). For request_in_progress, retry the same call.",
       "content": {
        "application/json": {
         "schema": {
