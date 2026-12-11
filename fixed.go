@@ -69,10 +69,10 @@ const (
 	day    = two * two * two * three * hour
 )
 
-// Retry database writes that record a terminal send failure.
+// Retry database writes that finish a send attempt.
 const (
-	requestFailureWriteAttempts = three
-	requestFailureWriteBackoff  = ten * (second / thousand)
+	requestWriteAttempts = three
+	requestWriteBackoff  = ten * (second / thousand)
 )
 
 // contractClaimStale is how long a claimed signature.request.v1 request id waits for its

@@ -818,6 +818,15 @@
      },
      "503": {
       "description": "A service was unavailable during preparation, or the module could not confirm that the request was saved (request_claim_uncertain). For a keyed call, retry with the same Idempotency-Key, body and matter.",
+      "headers": {
+       "Retry-After": {
+        "description": "Seconds to wait before retrying. Sent with request_claim_uncertain.",
+        "schema": {
+         "type": "integer",
+         "const": 1
+        }
+       }
+      },
       "content": {
        "application/json": {
         "schema": {

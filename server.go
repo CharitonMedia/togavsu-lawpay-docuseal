@@ -73,8 +73,9 @@ type Server struct {
 	core  *coreapi.Client
 	pages pageCache
 
-	requestOwnerMu sync.Mutex
-	requestOwner   *sql.Conn
+	requestOwnerMu  sync.Mutex
+	requestOwner    *requestClaimOwner
+	requestAttempts sync.Map
 
 	// test hooks for fault injection; nil in production.
 	failStoreIDs func() error

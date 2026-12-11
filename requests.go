@@ -430,23 +430,18 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, claim *
 		sub, err = ds.CreateFromPDF(bg, adapters.PDFRequest{Name: title, File: pdf, Fields: placed, Submitters: subs, ExpireAt: expireAt, Order: dsOrder})
 	}
 	if err != nil {
-		_ = s.setRequest(bg, id, `state = 'error', last_error = $3`, "DocuSeal refused the request: "+docusealMessage(err))
+		s.recordRequestFailure(bg, id, claim, "DocuSeal refused the request: "+docusealMessage(err), false)
 		return Request{}, fail(http.StatusBadGateway, "docuseal_failed", "DocuSeal couldn't create the signing: "+docusealMessage(err))
 	}
 	undo := func(cause string) (Request, error) {
 		if aerr := ds.Archive(bg, sub.ID); aerr != nil {
-			_ = s.setRequest(bg, id, `state = 'error', docuseal_submission_id = NULL, last_error = $3`,
-				"Orphan DocuSeal submission "+sub.ID+" could not be archived after: "+cause)
+			s.recordRequestFailure(bg, id, claim, "Orphan DocuSeal submission "+sub.ID+" could not be archived after: "+cause, true)
 			s.openException(bg, exception{Kind: "docuseal_orphan", MatterID: in.MatterID, SigningID: id, TransactionID: sub.ID,
 				Detail: "A DocuSeal submission was left behind after a failed send. Archive it in DocuSeal."})
 			return Request{}, fail(http.StatusBadGateway, "send_failed", "The document wasn't sent. "+cause)
 		}
 		if claim != nil {
-			if !s.retryRequestFailure(bg, "recording failed request", id, func(ctx context.Context) error {
-				return s.setRequest(ctx, id, `state = 'error', last_error = $3`, cause)
-			}) {
-				claim.failure = cause
-			}
+			s.recordRequestFailure(bg, id, claim, cause, false)
 		} else if err := s.deleteArchivedRequest(bg, id); err != nil {
 			s.c.Logf("lawpay-docuseal: deleting archived request %s: %v", id, err)
 		}
@@ -494,8 +489,15 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, claim *
 	if !expireAt.IsZero() {
 		exp = expireAt
 	}
-	if err := s.setRequest(bg, id, `state = 'sent', sent_at = $3, expires_at = $4, reminder_every = $5, reminder_max = $6`,
-		now, exp, every, most); err != nil {
+	markSent := func(ctx context.Context) error {
+		return s.setRequest(ctx, id, `state = 'sent', sent_at = $3, expires_at = $4, reminder_every = $5, reminder_max = $6`,
+			now, exp, every, most)
+	}
+	if claim != nil {
+		if err := s.retryRequestWrite(bg, "recording sent request", id, markSent); err != nil {
+			return undo("The signing couldn't be saved.")
+		}
+	} else if err := markSent(bg); err != nil {
 		return Request{}, err
 	}
 	g, _, err := s.requestByID(bg, id)
@@ -1289,6 +1291,24 @@ func (s *Server) setRequest(ctx context.Context, id, set string, args ...any) er
 	return err
 }
 
+func (s *Server) recordRequestFailure(ctx context.Context, id string, claim *requestClaim, reason string, clearSubmission bool) {
+	set := `state = 'error', last_error = $3`
+	if clearSubmission {
+		set += `, docuseal_submission_id = NULL`
+	}
+	err := s.retryRequestWrite(ctx, "recording failed request", id, func(ctx context.Context) error {
+		return s.setRequest(ctx, id, set, reason)
+	})
+	if err == nil || claim == nil {
+		return
+	}
+	_ = s.retryRequestWrite(ctx, "saving fallback for failed request", id, func(ctx context.Context) error {
+		_, err := s.c.DB.ExecContext(ctx, `INSERT INTO document_request_failures (request_id, reason, clear_submission)
+			VALUES ($1, $2, $3) ON CONFLICT (request_id) DO NOTHING`, id, reason, clearSubmission)
+		return err
+	})
+}
+
 // ---- reading requests ----
 
 // Request is a signature request as the API shows it. The DocuSeal signing links never
@@ -1344,9 +1364,14 @@ type RequestSigner struct {
 }
 
 const requestCols = `g.id, g.kind, g.title, g.matter_id, COALESCE(g.file_id, ''), COALESCE(g.fee_agreement_id, ''), g.source, g.docuseal_template_id,
-	g.order_mode, g.state, g.sent_at, g.expires_at, g.executed_at, COALESCE(g.executed_file_id, ''), COALESCE(g.audit_file_id, ''),
-	COALESCE(g.sent_file_id, ''), g.void_reason, g.last_error, g.sent_by, COALESCE(g.docuseal_submission_id, ''), g.message_subject,
+	g.order_mode, CASE WHEN f.request_id IS NOT NULL THEN 'error' ELSE g.state END,
+	g.sent_at, g.expires_at, g.executed_at, COALESCE(g.executed_file_id, ''), COALESCE(g.audit_file_id, ''),
+	COALESCE(g.sent_file_id, ''), g.void_reason, COALESCE(f.reason, g.last_error), g.sent_by,
+	CASE WHEN f.clear_submission THEN '' ELSE COALESCE(g.docuseal_submission_id, '') END, g.message_subject,
 	g.message_body, g.consumer_module, g.reminder_every, g.reminder_max`
+
+const requestFrom = ` FROM all_requests g LEFT JOIN document_request_failures f
+	ON f.request_id = g.id AND g.kind = 'document' AND g.state IN ('sending', 'sent')`
 
 func tp(n sql.NullTime) *time.Time {
 	if !n.Valid {
@@ -1376,7 +1401,7 @@ func scanRequest(r scanner) (Request, error) {
 
 // requestByID reads one request with its signers.
 func (s *Server) requestByID(ctx context.Context, id string) (Request, bool, error) {
-	g, err := scanRequest(s.c.DB.QueryRowContext(ctx, `SELECT `+requestCols+` FROM all_requests g WHERE g.id = $1`, id))
+	g, err := scanRequest(s.c.DB.QueryRowContext(ctx, `SELECT `+requestCols+requestFrom+` WHERE g.id = $1`, id))
 	if errors.Is(err, errNoRows) {
 		return g, false, nil
 	}
@@ -1487,7 +1512,7 @@ func (s *Server) Requests(ctx context.Context, v viewer, matter, status string) 
 	if matter != "" {
 		where, args = `g.matter_id = $1`, append(args, matter)
 	}
-	rows, err := s.c.DB.QueryContext(ctx, `SELECT `+requestCols+` FROM all_requests g WHERE `+where+` ORDER BY g.created_at DESC`, args...)
+	rows, err := s.c.DB.QueryContext(ctx, `SELECT `+requestCols+requestFrom+` WHERE `+where+` ORDER BY g.created_at DESC`, args...)
 	if err != nil {
 		return nil, err
 	}

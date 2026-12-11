@@ -43,6 +43,7 @@ type docOpts struct {
 	maxOpenConns  int
 	afterCoreCall func(*http.Request, *http.Response) error
 	wrapDB        func(*sql.DB) *sql.DB
+	failArchive   bool
 }
 
 // textCall is one sms.send.v1 call the texting fixture took.
@@ -53,8 +54,9 @@ type textCall struct {
 
 type docEnv struct {
 	*coreEnv
-	opts     docOpts
-	moduleDB *sql.DB
+	opts         docOpts
+	moduleDB     *sql.DB
+	moduleConfig lawpaydocuseal.Config
 
 	dsMu sync.Mutex
 	dss  *fake.DocuSealServer
@@ -108,6 +110,9 @@ func (r routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		return response, err
 	}
 	if req.URL.Hostname() == fake.Host {
+		if r.d.opts.failArchive && req.Method == http.MethodDelete && strings.HasPrefix(req.URL.Path, "/api/submissions/") {
+			return nil, errors.New("synthetic DocuSeal archive failure")
+		}
 		if ds := r.d.docuseal(); ds != nil {
 			return ds.Transport().RoundTrip(req)
 		}
@@ -165,8 +170,9 @@ func newDocEnv(t *testing.T, o docOpts) *docEnv {
 			// The process lock also reserves one session for the server lifetime.
 			db.SetMaxOpenConns(o.maxOpenConns + 1)
 		}
-		srv := lawpaydocuseal.New(lawpaydocuseal.Config{Core: m.CoreURL, Token: m.Token, WebhookSecret: m.WebhookSecret, DB: db,
-			HTTP: &http.Client{Transport: routeTransport{d}}, Clock: e.clock, SkewSeconds: 300, Logf: e.logs.Logf})
+		cfg := lawpaydocuseal.Config{Core: m.CoreURL, Token: m.Token, WebhookSecret: m.WebhookSecret, DB: db,
+			HTTP: &http.Client{Transport: routeTransport{d}}, Clock: e.clock, SkewSeconds: 300, Logf: e.logs.Logf}
+		srv := lawpaydocuseal.New(cfg)
 		if err := srv.StartRequestClaims(requestTestContext(t)); err != nil {
 			t.Fatal(err)
 		}
@@ -174,6 +180,7 @@ func newDocEnv(t *testing.T, o docOpts) *docEnv {
 		e.mu.Lock()
 		e.srv = srv
 		d.moduleDB = db
+		d.moduleConfig = cfg
 		e.mu.Unlock()
 		return srv.Handler()
 	})

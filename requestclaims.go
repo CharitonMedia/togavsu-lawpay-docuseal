@@ -9,39 +9,47 @@ import (
 	"encoding/binary"
 	"errors"
 	"net/http"
-	"sync"
 	"time"
 )
 
 const requestOwnerLock = "lawpay-docuseal request owner"
 
-var requestInstanceID = rand.Text()
-var requestAttempts sync.Map
+type requestClaimOwner struct {
+	id   string
+	conn *sql.Conn
+}
 
 func requestLockID(namespace, id string) int64 {
 	digest := sha256.Sum256([]byte(namespace + "\x00" + id))
 	return int64(binary.BigEndian.Uint64(digest[:]))
 }
 
-// StartRequestClaims reserves the process's advisory lock before serving requests.
+// StartRequestClaims reserves the advisory lock before serving requests.
 func (s *Server) StartRequestClaims(ctx context.Context) error {
 	_, err := s.requestOwnerSession(ctx)
 	return err
 }
 
-func (s *Server) requestOwnerSession(ctx context.Context) (*sql.Conn, error) {
+func (s *Server) requestOwnerSession(ctx context.Context) (*requestClaimOwner, error) {
 	s.requestOwnerMu.Lock()
 	defer s.requestOwnerMu.Unlock()
-	if s.requestOwner != nil {
-		return s.requestOwner, nil
+	if owner := s.requestOwner; owner != nil {
+		if err := owner.conn.PingContext(ctx); err == nil {
+			return owner, nil
+		}
+		discardRequestConnection(owner.conn)
+		s.requestOwner = nil
 	}
+
 	conn, err := s.c.DB.Conn(ctx)
 	if err != nil {
 		return nil, err
 	}
+	// Each new session uses a fresh ID so reconnecting cannot revive its predecessor's claims.
+	owner := &requestClaimOwner{id: rand.Text(), conn: conn}
 	var locked bool
 	if err := conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`,
-		requestLockID(requestOwnerLock, requestInstanceID)).Scan(&locked); err != nil {
+		requestLockID(requestOwnerLock, owner.id)).Scan(&locked); err != nil {
 		discardRequestConnection(conn)
 		return nil, err
 	}
@@ -49,16 +57,16 @@ func (s *Server) requestOwnerSession(ctx context.Context) (*sql.Conn, error) {
 		_ = conn.Close()
 		return nil, errors.New("request owner lock is already held")
 	}
-	s.requestOwner = conn
-	return conn, nil
+	s.requestOwner = owner
+	return owner, nil
 }
 
-// CloseRequestClaims releases the advisory lock after the server stops handling requests.
+// CloseRequestClaims releases the advisory lock.
 func (s *Server) CloseRequestClaims() {
 	s.requestOwnerMu.Lock()
 	defer s.requestOwnerMu.Unlock()
 	if s.requestOwner != nil {
-		discardRequestConnection(s.requestOwner)
+		discardRequestConnection(s.requestOwner.conn)
 		s.requestOwner = nil
 	}
 }
@@ -69,20 +77,31 @@ func discardRequestConnection(conn *sql.Conn) {
 	_ = conn.Close()
 }
 
-func (row requestClaimRow) active(ctx context.Context, owner *sql.Conn) (bool, error) {
-	if row.owner == requestInstanceID {
-		_, active := requestAttempts.Load(row.id)
+func (s *Server) requestOwnerFailed(owner *requestClaimOwner, err error) error {
+	if owner != nil {
+		s.requestOwnerMu.Lock()
+		if s.requestOwner == owner {
+			discardRequestConnection(owner.conn)
+			s.requestOwner = nil
+		}
+		s.requestOwnerMu.Unlock()
+	}
+	s.c.Logf("lawpay-docuseal: checking retry key lock: %v", err)
+	return errRequestClaimUncertain
+}
+
+func (s *Server) requestClaimActive(ctx context.Context, row requestClaimRow, owner *requestClaimOwner) (bool, error) {
+	if row.reclaimable {
+		return false, nil
+	}
+	if row.owner == owner.id {
+		_, active := s.requestAttempts.Load(row.id)
 		return active, nil
 	}
-	// The probe and unlock run on the same session. A canceled HTTP call must not
-	// interrupt the unlock and leave another instance's lock held here.
+	// The probe and unlock run on the same session, independently of HTTP cancellation.
 	var unlocked bool
-	err := owner.QueryRowContext(ctx, `SELECT CASE WHEN pg_try_advisory_lock($1)
-		THEN pg_advisory_unlock($1) ELSE false END`,
-		requestLockID(requestOwnerLock, row.owner)).Scan(&unlocked)
-	if err != nil {
-		discardRequestConnection(owner)
-	}
+	err := owner.conn.QueryRowContext(ctx, `SELECT CASE WHEN pg_try_advisory_lock($1)
+		THEN pg_advisory_unlock($1) ELSE false END`, requestLockID(requestOwnerLock, row.owner)).Scan(&unlocked)
 	return !unlocked, err
 }
 
@@ -93,48 +112,65 @@ type apiRequestKey struct {
 type requestClaim struct {
 	key         apiRequestKey
 	id          string // The candidate request ID also identifies this attempt before it is ready.
+	owner       string
 	convertedID string
+	pdfRecorded bool
 	ready       bool
 	lost        bool
-	failure     string
 }
 
 type requestClaimRow struct {
-	state, owner, id, requestID, fingerprint, convertedID string
+	owner, id, requestID, fingerprint, convertedID string
+	reclaimable                                    bool
 }
 
-var errRequestClaimUncertain = fail(http.StatusServiceUnavailable, "request_claim_uncertain",
-	"The request could not be saved. Retry with the same key and body.")
+var (
+	errRequestClaimUncertain = &appError{Status: http.StatusServiceUnavailable, Code: "request_claim_uncertain", RetryAfter: "1",
+		Message: "The request could not be saved. Retry with the same key and body."}
+	errRequestKeyReused = fail(http.StatusUnprocessableEntity, "idempotency_key_reused",
+		"This Idempotency-Key was already used with a different request body or matter. Use a new key.")
+	errRequestKeyTaken = errors.New("signing request key already linked")
+)
 
 func (s *Server) sendKeyedRequest(ctx context.Context, a actor, in SendInput, key apiRequestKey) (Request, error) {
+	linked, err := key.readLinked(ctx, s.c.DB.QueryRowContext)
+	if err == nil {
+		return s.replayRequest(ctx, a, key, linked)
+	}
+	if !errors.Is(err, errNoRows) {
+		s.c.Logf("lawpay-docuseal: reading retry key: %v", err)
+		return Request{}, errRequestClaimUncertain
+	}
+
 	claim := requestClaim{key: key, id: s.id()}
 	cleanup := context.WithoutCancel(ctx)
-	requestAttempts.Store(claim.id, struct{}{})
+	s.requestAttempts.Store(claim.id, struct{}{})
 	defer func() {
-		requestAttempts.Delete(claim.id)
-		if claim.failure != "" {
-			s.saveRequestClaimFailure(cleanup, &claim)
+		s.requestAttempts.Delete(claim.id)
+		if claim.owner != "" && !claim.ready && !claim.lost {
+			s.releaseRequestClaim(cleanup, &claim)
 		}
 	}()
 	row, commitErr, err := s.acquireRequestClaim(ctx, &claim)
 	if commitErr != nil {
 		s.c.Logf("lawpay-docuseal: committing retry key claim: %v", commitErr)
-		// Use the same attempt ID so a competing call from this process cannot be mistaken for this call.
-		row, commitErr, err = s.acquireRequestClaim(context.WithoutCancel(ctx), &claim)
-		if commitErr != nil || err != nil {
-			s.c.Logf("lawpay-docuseal: resolving retry key claim: commit %v, read %v", commitErr, err)
+		// Reuse the attempt ID so its own committed claim can be recognized.
+		row, commitErr, err = s.acquireRequestClaim(cleanup, &claim)
+		if commitErr != nil {
+			s.c.Logf("lawpay-docuseal: retrying retry key claim commit: %v", commitErr)
 			return Request{}, errRequestClaimUncertain
 		}
 	}
 	if err != nil {
-		return Request{}, err
-	}
-	if row.state == "ready" {
-		if row.fingerprint != key.fingerprint {
-			return Request{}, fail(http.StatusUnprocessableEntity, "idempotency_key_reused",
-				"This Idempotency-Key was already used with a different request body or matter. Use a new key.")
+		var ae *appError
+		if errors.As(err, &ae) {
+			return Request{}, ae
 		}
-		return s.replayRequest(ctx, a, key, row.requestID)
+		s.c.Logf("lawpay-docuseal: acquiring retry key: %v", err)
+		return Request{}, errRequestClaimUncertain
+	}
+	if row.requestID != "" {
+		return s.replayRequest(ctx, a, key, row)
 	}
 	if !claim.heldBy(row) {
 		return Request{}, &appError{Status: http.StatusConflict, Code: "request_in_progress", RetryAfter: "1",
@@ -156,77 +192,68 @@ func (s *Server) sendKeyedRequest(ctx context.Context, a actor, in SendInput, ke
 			return Request{}, err
 		}
 	}
-	return s.sendRequest(ctx, a, in, &claim)
-}
-
-func (s *Server) saveRequestClaimFailure(ctx context.Context, claim *requestClaim) {
-	// The attempt has finished before publishing this fallback, including for
-	// replays handled by a different process that cannot see our registry.
-	s.retryRequestFailure(ctx, "recording failure on retry key", claim.id, func(ctx context.Context) error {
-		_, err := s.c.DB.ExecContext(ctx, `UPDATE api_request_claims SET failure_reason = $4, updated_at = $5
-			WHERE user_id = $1 AND key_sha256 = $2 AND request_id = $3 AND state = 'ready'`,
-			claim.key.userID, claim.key.digest, claim.id, claim.failure, s.now())
-		return err
-	})
-}
-
-func (s *Server) replayRequest(ctx context.Context, a actor, key apiRequestKey, id string) (Request, error) {
-	g, err := s.GetRequest(ctx, a, id)
-	if err != nil || g.State != "sending" {
+	g, err := s.sendRequest(ctx, a, in, &claim)
+	if !errors.Is(err, errRequestKeyTaken) {
 		return g, err
 	}
-	if _, active := requestAttempts.Load(id); active {
-		return g, nil
+	// A version that writes directly to api_request_keys may win while we prepare.
+	linked, err = key.readLinked(ctx, s.c.DB.QueryRowContext)
+	if err != nil {
+		s.c.Logf("lawpay-docuseal: reading the winning retry key: %v", err)
+		return Request{}, errRequestClaimUncertain
 	}
-	var reason string
-	err = s.c.DB.QueryRowContext(ctx, `SELECT failure_reason FROM api_request_claims
-		WHERE user_id = $1 AND key_sha256 = $2 AND request_id = $3`, key.userID, key.digest, id).Scan(&reason)
-	if errors.Is(err, errNoRows) {
-		return g, nil
-	}
-	if reason != "" {
-		g.State, g.LastError = "error", reason
-		g.Status, g.Label = requestStatus(g)
-	}
-	return g, err
+	return s.replayRequest(ctx, a, key, linked)
 }
 
-func (s *Server) retryRequestFailure(ctx context.Context, action, id string, write func(context.Context) error) bool {
+func (s *Server) replayRequest(ctx context.Context, a actor, key apiRequestKey, row requestClaimRow) (Request, error) {
+	if row.fingerprint != key.fingerprint {
+		return Request{}, errRequestKeyReused
+	}
+	return s.GetRequest(ctx, a, row.requestID)
+}
+
+func (s *Server) retryRequestWrite(ctx context.Context, action, id string, write func(context.Context) error) error {
 	var err error
-	for attempt := range requestFailureWriteAttempts {
+	for attempt := range requestWriteAttempts {
 		if attempt > zero {
-			time.Sleep(time.Duration(attempt) * requestFailureWriteBackoff)
+			time.Sleep(time.Duration(attempt) * requestWriteBackoff)
 		}
 		if err = write(ctx); err == nil {
-			return true
+			return nil
 		}
 	}
 	s.c.Logf("lawpay-docuseal: %s for request %s: %v", action, id, err)
-	return false
+	return err
 }
 
 func (claim *requestClaim) heldBy(row requestClaimRow) bool {
-	return row.state == "preparing" && row.owner == requestInstanceID && row.id == claim.id
+	return !row.reclaimable && row.owner == claim.owner && row.id == claim.id
+}
+
+func (key apiRequestKey) readLinked(ctx context.Context, query func(context.Context, string, ...any) *sql.Row) (requestClaimRow, error) {
+	var row requestClaimRow
+	err := query(ctx, `SELECT fingerprint, request_id FROM api_request_keys WHERE user_id = $1 AND key_sha256 = $2`,
+		key.userID, key.digest).Scan(&row.fingerprint, &row.requestID)
+	return row, err
 }
 
 func (key apiRequestKey) readClaim(ctx context.Context, tx *sql.Tx, lock bool) (requestClaimRow, error) {
-	const columns = `SELECT state, COALESCE(claim_owner, ''), COALESCE(claim_id, ''), COALESCE(request_id, ''),
-		fingerprint, COALESCE(converted_document_id, '') FROM `
-	const byKey = ` WHERE user_id = $1 AND key_sha256 = $2`
-	query := columns + `api_request_key_states` + byKey
+	query := `SELECT claim_owner, claim_id, fingerprint, COALESCE(converted_document_id, ''), reclaimable
+		FROM api_request_claims WHERE user_id = $1 AND key_sha256 = $2`
 	if lock {
-		query = columns + `api_request_claims` + byKey + ` FOR UPDATE`
+		query += ` FOR UPDATE`
 	}
 	var row requestClaimRow
 	err := tx.QueryRowContext(ctx, query, key.userID, key.digest).
-		Scan(&row.state, &row.owner, &row.id, &row.requestID, &row.fingerprint, &row.convertedID)
+		Scan(&row.owner, &row.id, &row.fingerprint, &row.convertedID, &row.reclaimable)
 	return row, err
 }
 
 func (s *Server) acquireRequestClaim(ctx context.Context, claim *requestClaim) (row requestClaimRow, commitErr, err error) {
-	owner, err := s.requestOwnerSession(ctx)
+	probe := context.WithoutCancel(ctx)
+	owner, err := s.requestOwnerSession(probe)
 	if err != nil {
-		return row, nil, err
+		return row, nil, s.requestOwnerFailed(nil, err)
 	}
 	tx, err := s.c.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -237,32 +264,50 @@ func (s *Server) acquireRequestClaim(ctx context.Context, claim *requestClaim) (
 	for {
 		row, err = key.readClaim(ctx, tx, false)
 		missing := errors.Is(err, errNoRows)
+		if err != nil && !missing {
+			return row, nil, err
+		}
+		// Read the permanent key after the preparation row. Finalization swaps the two
+		// in one transaction, and an older version may write a key during preparation.
+		linked, err := key.readLinked(ctx, tx.QueryRowContext)
+		if !errors.Is(err, errNoRows) {
+			return linked, nil, err
+		}
 		if !missing {
-			if err != nil || row.state == "ready" || claim.heldBy(row) {
-				return row, nil, err
+			if row.fingerprint != key.fingerprint {
+				return row, nil, errRequestKeyReused
 			}
-			active, err := row.active(context.WithoutCancel(ctx), owner)
-			if err != nil || active {
-				return row, nil, err
+			if claim.heldBy(row) && row.owner == owner.id {
+				return row, nil, nil
+			}
+			active, err := s.requestClaimActive(probe, row, owner)
+			if err != nil {
+				_ = tx.Rollback()
+				return row, nil, s.requestOwnerFailed(owner, err)
+			}
+			if active {
+				return row, nil, nil
 			}
 		}
-		if err := owner.PingContext(context.WithoutCancel(ctx)); err != nil {
-			return row, nil, err
+		if err := owner.conn.PingContext(probe); err != nil {
+			_ = tx.Rollback()
+			return row, nil, s.requestOwnerFailed(owner, err)
 		}
 		now := s.now()
 		if missing {
 			err = tx.QueryRowContext(ctx, `INSERT INTO api_request_claims
-				(user_id, key_sha256, fingerprint, state, claim_owner, claim_id, created_at, updated_at)
-				VALUES ($1, $2, $3, 'preparing', $4, $5, $6, $6) ON CONFLICT DO NOTHING RETURNING claim_id`,
-				key.userID, key.digest, key.fingerprint, requestInstanceID, claim.id, now).Scan(&row.id)
+				(user_id, key_sha256, fingerprint, claim_owner, claim_id, created_at, updated_at)
+				VALUES ($1, $2, $3, $4, $5, $6, $6) ON CONFLICT DO NOTHING RETURNING claim_id`,
+				key.userID, key.digest, key.fingerprint, owner.id, claim.id, now).Scan(&row.id)
 		} else {
-			err = tx.QueryRowContext(ctx, `UPDATE api_request_claims SET fingerprint = $3, claim_owner = $4, claim_id = $5, updated_at = $6
-				WHERE user_id = $1 AND key_sha256 = $2 AND state = 'preparing' AND claim_id = $7 AND claim_owner = $8
+			err = tx.QueryRowContext(ctx, `UPDATE api_request_claims SET claim_owner = $3, claim_id = $4, updated_at = $5, reclaimable = false
+				WHERE user_id = $1 AND key_sha256 = $2 AND claim_id = $6 AND claim_owner = $7
 				RETURNING COALESCE(converted_document_id, '')`,
-				key.userID, key.digest, key.fingerprint, requestInstanceID, claim.id, now, row.id, row.owner).Scan(&row.convertedID)
+				key.userID, key.digest, owner.id, claim.id, now, row.id, row.owner).Scan(&row.convertedID)
 		}
 		if err == nil {
-			row.state, row.owner, row.id = "preparing", requestInstanceID, claim.id
+			claim.owner = owner.id
+			row.owner, row.id, row.reclaimable = owner.id, claim.id, false
 			return row, tx.Commit(), nil
 		}
 		if !errors.Is(err, errNoRows) {
@@ -278,19 +323,32 @@ func (s *Server) rereadRequestClaim(ctx context.Context, key apiRequestKey) (req
 		return requestClaimRow{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	// Wait for an in-flight update or delete of this claim to settle before acting on it.
-	return key.readClaim(ctx, tx, true)
+	// Wait for an in-flight update or delete of this claim to settle before reading the link.
+	row, err := key.readClaim(ctx, tx, true)
+	if err != nil && !errors.Is(err, errNoRows) {
+		return row, err
+	}
+	linked, linkErr := key.readLinked(ctx, tx.QueryRowContext)
+	if linkErr == nil {
+		row.requestID = linked.requestID
+		return row, nil
+	}
+	if !errors.Is(linkErr, errNoRows) {
+		return row, linkErr
+	}
+	return row, err
 }
 
 func (s *Server) recordRequestPDF(ctx context.Context, claim *requestClaim, fileID string) error {
 	var id string
 	err := s.c.DB.QueryRowContext(ctx, `UPDATE api_request_claims SET converted_document_id = $5, updated_at = $6
-		WHERE user_id = $1 AND key_sha256 = $2 AND claim_owner = $3 AND claim_id = $4 AND state = 'preparing' RETURNING claim_id`,
-		claim.key.userID, claim.key.digest, requestInstanceID, claim.id, nullable(fileID), s.now()).Scan(&id)
+		WHERE user_id = $1 AND key_sha256 = $2 AND claim_owner = $3 AND claim_id = $4 AND NOT reclaimable RETURNING claim_id`,
+		claim.key.userID, claim.key.digest, claim.owner, claim.id, nullable(fileID), s.now()).Scan(&id)
 	if errors.Is(err, errNoRows) {
 		claim.lost = true
 		return errRequestClaimUncertain
 	}
+	claim.pdfRecorded = err == nil && fileID != ""
 	return err
 }
 
@@ -312,10 +370,19 @@ func (s *Server) cleanupRequestClaim(ctx context.Context, a actor, claim *reques
 	row, err := s.rereadRequestClaim(ctx, claim.key)
 	if err != nil && !errors.Is(err, errNoRows) {
 		s.c.Logf("lawpay-docuseal: checking retry key before cleanup: %v", err)
+		// A failed write of the newly converted PDF stopped preparation before commit.
+		if claim.convertedID != "" && !claim.pdfRecorded {
+			if s.trashRequestPDF(ctx, a, claim.convertedID) == nil {
+				claim.convertedID = ""
+			}
+		}
+		return
+	}
+	if row.requestID == claim.id {
 		return
 	}
 	if err == nil && !claim.heldBy(row) {
-		if claim.convertedID != "" && row.requestID != claim.id {
+		if claim.convertedID != "" {
 			_ = s.trashRequestPDF(ctx, a, claim.convertedID)
 		}
 		return
@@ -342,29 +409,50 @@ func (s *Server) cleanupRequestClaim(ctx context.Context, a actor, claim *reques
 	}
 }
 
+const deleteRequestClaimSQL = `DELETE FROM api_request_claims
+	WHERE user_id = $1 AND key_sha256 = $2 AND claim_owner = $3 AND claim_id = $4 AND NOT reclaimable`
+
 func (s *Server) deleteRequestClaim(ctx context.Context, claim *requestClaim) error {
-	_, err := s.c.DB.ExecContext(ctx, `DELETE FROM api_request_claims
-		WHERE user_id = $1 AND key_sha256 = $2 AND claim_owner = $3 AND claim_id = $4 AND state = 'preparing'`,
-		claim.key.userID, claim.key.digest, requestInstanceID, claim.id)
+	_, err := s.c.DB.ExecContext(ctx, deleteRequestClaimSQL, claim.key.userID, claim.key.digest, claim.owner, claim.id)
+	if err == nil {
+		claim.owner = ""
+	}
 	return err
+}
+
+func (s *Server) releaseRequestClaim(ctx context.Context, claim *requestClaim) {
+	_ = s.retryRequestWrite(ctx, "releasing retry key claim", claim.id, func(ctx context.Context) error {
+		_, err := s.c.DB.ExecContext(ctx, `UPDATE api_request_claims SET reclaimable = true,
+			converted_document_id = COALESCE(converted_document_id, $5), updated_at = $6
+			WHERE user_id = $1 AND key_sha256 = $2 AND claim_owner = $3 AND claim_id = $4`,
+			claim.key.userID, claim.key.digest, claim.owner, claim.id, nullable(claim.convertedID), s.now())
+		return err
+	})
 }
 
 func (s *Server) markRequestReady(ctx context.Context, tx *sql.Tx, claim *requestClaim) error {
 	var id string
-	err := tx.QueryRowContext(ctx, `UPDATE api_request_claims SET state = 'ready', request_id = $4, claim_owner = NULL,
-		claim_id = NULL, updated_at = $5
-		WHERE user_id = $1 AND key_sha256 = $2 AND claim_owner = $3 AND claim_id = $4 AND state = 'preparing' RETURNING request_id`,
-		claim.key.userID, claim.key.digest, requestInstanceID, claim.id, s.now()).Scan(&id)
+	err := tx.QueryRowContext(ctx, deleteRequestClaimSQL+` RETURNING claim_id`,
+		claim.key.userID, claim.key.digest, claim.owner, claim.id).Scan(&id)
 	if errors.Is(err, errNoRows) {
 		claim.lost = true
 		return errRequestClaimUncertain
+	}
+	if err != nil {
+		return err
+	}
+	err = tx.QueryRowContext(ctx, `INSERT INTO api_request_keys (user_id, key_sha256, fingerprint, request_id, created_at)
+		VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING RETURNING request_id`,
+		claim.key.userID, claim.key.digest, claim.key.fingerprint, claim.id, s.now()).Scan(&id)
+	if errors.Is(err, errNoRows) {
+		return errRequestKeyTaken
 	}
 	return err
 }
 
 func (s *Server) resolveRequestCommit(ctx context.Context, claim *requestClaim, commitErr error) error {
 	row, err := s.rereadRequestClaim(ctx, claim.key)
-	if err == nil && row.state == "ready" && row.requestID == claim.id {
+	if err == nil && row.requestID == claim.id {
 		return nil
 	}
 	s.c.Logf("lawpay-docuseal: committing request %s: %v (retry key read: %v)", claim.id, commitErr, err)

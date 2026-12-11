@@ -78,7 +78,6 @@ func serve(args []string) {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer db.Close()
 	srv := lawpaydocuseal.New(lawpaydocuseal.Config{Core: *core, Token: secret(*dir, "togavsu_api_token"),
 		WebhookSecret: secret(*dir, "togavsu_webhook_secret"), DB: db, SkewSeconds: int(skewDur.Seconds())})
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -89,17 +88,18 @@ func serve(args []string) {
 	defer srv.CloseRequestClaims()
 	go srv.Run(ctx)
 	hs := &http.Server{Addr: *listen, Handler: srv.Handler()}
-	drained := make(chan struct{})
-	go func() {
-		defer close(drained)
-		<-ctx.Done()
-		_ = hs.Shutdown(context.Background())
-	}()
 	log.Printf("lawpay-docuseal listening on %s", *listen)
-	if err := hs.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+	if err := serveHTTP(ctx, hs.ListenAndServe, hs.Shutdown); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
-	<-drained
+}
+
+func serveHTTP(ctx context.Context, listen func() error, shutdown func(context.Context) error) error {
+	go func() {
+		<-ctx.Done()
+		_ = shutdown(context.Background())
+	}()
+	return listen()
 }
 
 func pack(args []string) {
