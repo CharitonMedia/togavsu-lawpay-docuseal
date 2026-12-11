@@ -473,6 +473,14 @@ func (s *Server) SendOptionsFor(ctx context.Context, v viewer, matter string) (S
 	if err != nil {
 		return SendOptions{}, err
 	}
+	// A contact on the matter twice is a client when either role is client, as the send
+	// takes them.
+	isClient := map[string]bool{}
+	for _, p := range parties {
+		if p.Role == kindClient {
+			isClient[p.ContactID] = true
+		}
+	}
 	seen := map[string]bool{}
 	for _, p := range parties {
 		if seen[p.ContactID] {
@@ -488,13 +496,20 @@ func (s *Server) SendOptionsFor(ctx context.Context, v viewer, matter string) (S
 			return SendOptions{}, err
 		}
 		kind := kindOther
-		if p.Role == kindClient {
+		if isClient[p.ContactID] {
 			kind = kindClient
 		}
-		access, aerr := s.core.GetClientAccess(ctx, v.auth(), p.ContactID)
+		// Portal access counts only for a client party here: the core lets a contact into
+		// the portal for this matter only as its client, so access from another matter
+		// doesn't let them sign this one there.
+		portal := false
+		if kind == kindClient {
+			access, aerr := s.core.GetClientAccess(ctx, v.auth(), p.ContactID)
+			portal = aerr == nil && access.Active
+		}
 		o.Parties = append(o.Parties, OptionPerson{ContactID: p.ContactID, Name: c.Name(), Role: p.Role, Kind: kind,
 			HasEmail: emailRe.MatchString(strings.TrimSpace(d.Email)), HasMobile: e164Re.MatchString(strings.TrimSpace(d.Phone)),
-			PortalAccess: aerr == nil && access.Active})
+			PortalAccess: portal})
 	}
 	if users, err := s.core.Directory(ctx, v.auth()); err == nil {
 		for _, u := range users {

@@ -36,6 +36,7 @@ func (d *docEnv) addMobile(contact, phone string) string {
 // that stops being saved is refused by texting in plain words and the email still goes.
 func TestCoreDocSigTextNumberKept(t *testing.T) {
 	d := newDocEnv(t, docOpts{edition: "pro", texting: true, consumer: true})
+	d.portalAccess(d.taylor)
 	row := d.addMobile(d.taylor, secondMobile)
 	pdf := d.upload(d.c.Staff, d.matter, "Letter.pdf", "application/pdf", []byte(sigPDF))
 	fields := []map[string]any{placed("s1", "signature", 1, 0.1, 0.8)}

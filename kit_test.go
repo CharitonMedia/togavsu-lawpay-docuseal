@@ -32,7 +32,8 @@ func TestFilesMatchPackageDir(t *testing.T) {
 	for _, want := range []string{ManifestFile, modulekit.PendingFile, "migrations/0001_lawpay.sql", "migrations/0002_docuseal.sql",
 		"migrations/0003_portal.sql", "migrations/0004_fee_agreement_links.sql", "migrations/0005_payment_refund_link.sql",
 		"migrations/0006_hold_fee_agreement_links.sql", "migrations/0007_drop_payments.sql",
-		"migrations/0008_any_document.sql", "migrations/0009_send_screen.sql", "migrations/0010_api_request_keys.sql"} {
+		"migrations/0008_any_document.sql", "migrations/0009_send_screen.sql", "migrations/0010_text_signers.sql",
+		"migrations/0011_api_request_keys.sql"} {
 		if _, ok := embedded[want]; !ok {
 			t.Errorf("package lacks %s", want)
 		}
