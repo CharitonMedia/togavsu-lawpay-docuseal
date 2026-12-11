@@ -91,12 +91,8 @@ func (s *Server) requestOwnerFailed(owner *requestClaimOwner, err error) error {
 }
 
 func (s *Server) requestClaimActive(ctx context.Context, row requestClaimRow, owner *requestClaimOwner) (bool, error) {
-	if row.reclaimable {
+	if row.reclaimable || row.owner == owner.id {
 		return false, nil
-	}
-	if row.owner == owner.id {
-		_, active := s.requestAttempts.Load(row.id)
-		return active, nil
 	}
 	// The probe and unlock run on the same session, independently of HTTP cancellation.
 	var unlocked bool
@@ -129,7 +125,8 @@ var (
 		Message: "The request could not be saved. Retry with the same key and body."}
 	errRequestKeyReused = fail(http.StatusUnprocessableEntity, "idempotency_key_reused",
 		"This Idempotency-Key was already used with a different request body or matter. Use a new key.")
-	errRequestKeyTaken = errors.New("signing request key already linked")
+	errRequestKeyTaken    = errors.New("signing request key already linked")
+	errRequestReleaseOwed = errors.New("retry key claim release is pending")
 )
 
 func (s *Server) sendKeyedRequest(ctx context.Context, a actor, in SendInput, key apiRequestKey) (Request, error) {
@@ -144,11 +141,12 @@ func (s *Server) sendKeyedRequest(ctx context.Context, a actor, in SendInput, ke
 
 	claim := requestClaim{key: key, id: s.id()}
 	cleanup := context.WithoutCancel(ctx)
-	s.requestAttempts.Store(claim.id, struct{}{})
+	s.requestAttempts.Store(claim.id, (*requestClaim)(nil))
 	defer func() {
-		s.requestAttempts.Delete(claim.id)
 		if claim.owner != "" && !claim.ready && !claim.lost {
-			s.releaseRequestClaim(cleanup, &claim)
+			_ = s.releaseRequestClaim(cleanup, &claim)
+		} else {
+			s.requestAttempts.Delete(claim.id)
 		}
 	}()
 	row, commitErr, err := s.acquireRequestClaim(ctx, &claim)
@@ -255,6 +253,25 @@ func (s *Server) acquireRequestClaim(ctx context.Context, claim *requestClaim) (
 	if err != nil {
 		return row, nil, s.requestOwnerFailed(nil, err)
 	}
+	for {
+		row, commitErr, err = s.acquireRequestClaimTx(ctx, claim, owner)
+		if !errors.Is(err, errRequestReleaseOwed) {
+			return row, commitErr, err
+		}
+		// The claim transaction has ended. Only one retry can run the release.
+		if previous, ok := s.requestAttempts.Load(row.id); ok {
+			owed := previous.(*requestClaim)
+			if owed != nil && s.requestAttempts.CompareAndSwap(row.id, owed, (*requestClaim)(nil)) {
+				if err := s.releaseRequestClaim(probe, owed); err != nil {
+					return row, nil, errRequestClaimUncertain
+				}
+			}
+		}
+	}
+}
+
+func (s *Server) acquireRequestClaimTx(ctx context.Context, claim *requestClaim, owner *requestClaimOwner) (row requestClaimRow, commitErr, err error) {
+	probe := context.WithoutCancel(ctx)
 	tx, err := s.c.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return row, nil, err
@@ -278,6 +295,12 @@ func (s *Server) acquireRequestClaim(ctx context.Context, claim *requestClaim) (
 				return row, nil, errRequestKeyReused
 			}
 			if claim.heldBy(row) && row.owner == owner.id {
+				return row, nil, nil
+			}
+			if attempt, ok := s.requestAttempts.Load(row.id); ok {
+				if attempt.(*requestClaim) != nil {
+					return row, nil, errRequestReleaseOwed
+				}
 				return row, nil, nil
 			}
 			active, err := s.requestClaimActive(probe, row, owner)
@@ -306,6 +329,17 @@ func (s *Server) acquireRequestClaim(ctx context.Context, claim *requestClaim) (
 				key.userID, key.digest, owner.id, claim.id, now, row.id, row.owner).Scan(&row.convertedID)
 		}
 		if err == nil {
+			// A concurrent send may have replaced its claim after both of our reads.
+			linked, err := key.readLinked(ctx, tx.QueryRowContext)
+			if err == nil {
+				if _, err := tx.ExecContext(ctx, deleteRequestClaimSQL, key.userID, key.digest, owner.id, claim.id); err != nil {
+					return row, nil, err
+				}
+				return linked, tx.Commit(), nil
+			}
+			if !errors.Is(err, errNoRows) {
+				return row, nil, err
+			}
 			claim.owner = owner.id
 			row.owner, row.id, row.reclaimable = owner.id, claim.id, false
 			return row, tx.Commit(), nil
@@ -420,14 +454,20 @@ func (s *Server) deleteRequestClaim(ctx context.Context, claim *requestClaim) er
 	return err
 }
 
-func (s *Server) releaseRequestClaim(ctx context.Context, claim *requestClaim) {
-	_ = s.retryRequestWrite(ctx, "releasing retry key claim", claim.id, func(ctx context.Context) error {
+func (s *Server) releaseRequestClaim(ctx context.Context, claim *requestClaim) error {
+	err := s.retryRequestWrite(ctx, "releasing retry key claim", claim.id, func(ctx context.Context) error {
 		_, err := s.c.DB.ExecContext(ctx, `UPDATE api_request_claims SET reclaimable = true,
 			converted_document_id = COALESCE(converted_document_id, $5), updated_at = $6
 			WHERE user_id = $1 AND key_sha256 = $2 AND claim_owner = $3 AND claim_id = $4`,
 			claim.key.userID, claim.key.digest, claim.owner, claim.id, nullable(claim.convertedID), s.now())
 		return err
 	})
+	if err != nil {
+		s.requestAttempts.Store(claim.id, claim)
+	} else {
+		s.requestAttempts.Delete(claim.id)
+	}
+	return err
 }
 
 func (s *Server) markRequestReady(ctx context.Context, tx *sql.Tx, claim *requestClaim) error {

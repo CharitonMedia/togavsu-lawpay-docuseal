@@ -1592,7 +1592,8 @@ func (s *Server) VoidRequest(ctx context.Context, a actor, id, reason string) (R
 		return Request{}, fail(http.StatusConflict, "already_completed", "Everyone has signed, so it can't be voided.")
 	}
 	res, err := s.c.DB.ExecContext(ctx, `UPDATE document_requests SET state = 'voiding', prior_state = state, void_reason = $2, last_action_by = $3, updated_at = $4
-		WHERE id = $1 AND state = 'sent'`, id, reason, a.userID, s.now())
+		WHERE id = $1 AND state = 'sent' AND NOT EXISTS (SELECT 1 FROM document_request_failures WHERE request_id = $1)`,
+		id, reason, a.userID, s.now())
 	if err != nil {
 		return Request{}, err
 	}

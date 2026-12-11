@@ -41,7 +41,9 @@ func main() {
 	}
 	switch os.Args[commandArg] {
 	case "serve":
-		serve(os.Args[flagsFrom:])
+		if err := serve(os.Args[flagsFrom:]); err != nil {
+			log.Fatal(err)
+		}
 	case "package":
 		pack(os.Args[flagsFrom:])
 	default:
@@ -57,7 +59,7 @@ func secret(dir, name string) string {
 	return strings.TrimSpace(string(b))
 }
 
-func serve(args []string) {
+func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	listen := fs.String("listen", ":8080", "address to listen on")
 	core := fs.String("core", "http://core:8080", "core base URL inside the stack")
@@ -69,37 +71,46 @@ func serve(args []string) {
 	_ = fs.Parse(args)
 	skewDur, err := time.ParseDuration(*skew)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	q := url.Values{"search_path": {secret(*dir, "togavsu_db_schema")}}
 	u := url.URL{Scheme: "postgres", User: url.UserPassword(secret(*dir, "togavsu_db_role"), secret(*dir, "togavsu_db_password")),
 		Host: *host, Path: "/" + *name, RawQuery: q.Encode()}
 	db, err := sql.Open("pgx", u.String())
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
+	defer func() { _ = db.Close() }()
 	srv := lawpaydocuseal.New(lawpaydocuseal.Config{Core: *core, Token: secret(*dir, "togavsu_api_token"),
 		WebhookSecret: secret(*dir, "togavsu_webhook_secret"), DB: db, SkewSeconds: int(skewDur.Seconds())})
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := srv.StartRequestClaims(ctx); err != nil {
-		log.Fatalf("start request claims: %v", err)
+		return fmt.Errorf("start request claims: %w", err)
 	}
 	defer srv.CloseRequestClaims()
 	go srv.Run(ctx)
 	hs := &http.Server{Addr: *listen, Handler: srv.Handler()}
 	log.Printf("lawpay-docuseal listening on %s", *listen)
 	if err := serveHTTP(ctx, hs.ListenAndServe, hs.Shutdown); err != nil && err != http.ErrServerClosed {
-		log.Fatal(err)
+		return err
 	}
+	return nil
 }
 
 func serveHTTP(ctx context.Context, listen func() error, shutdown func(context.Context) error) error {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	drained := make(chan struct{})
 	go func() {
+		defer close(drained)
 		<-ctx.Done()
 		_ = shutdown(context.Background())
 	}()
-	return listen()
+	err := listen()
+	stop()
+	<-drained
+	return err
 }
 
 func pack(args []string) {

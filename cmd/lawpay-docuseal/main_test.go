@@ -8,13 +8,12 @@ import (
 	"testing/synctest"
 )
 
-func TestServeReturnsBeforeShutdownDrains(t *testing.T) {
+func TestServeWaitsForShutdownToDrain(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, stop := context.WithCancel(t.Context())
 		defer stop()
 		listenerClosed := make(chan struct{})
 		handlerFinished := make(chan struct{})
-		defer close(handlerFinished)
 		listen := func() error {
 			<-listenerClosed
 			return http.ErrServerClosed
@@ -31,11 +30,13 @@ func TestServeReturnsBeforeShutdownDrains(t *testing.T) {
 		synctest.Wait()
 		select {
 		case err := <-done:
-			if !errors.Is(err, http.ErrServerClosed) {
-				t.Fatalf("stopping server: %v", err)
-			}
+			close(handlerFinished)
+			t.Fatalf("server returned before the handler finished: %v", err)
 		default:
-			t.Fatal("server is waiting for shutdown to drain the handler")
+		}
+		close(handlerFinished)
+		if err := <-done; !errors.Is(err, http.ErrServerClosed) {
+			t.Fatalf("stopping server: %v", err)
 		}
 	})
 }

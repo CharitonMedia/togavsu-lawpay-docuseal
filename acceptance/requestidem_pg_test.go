@@ -361,6 +361,33 @@ func (d *docEnv) checkFailedRequestReads(token, key string, raw []byte, id, reas
 	}
 }
 
+func TestCoreDocSigRequestIdempotencyCannotVoidSavedFailure(t *testing.T) {
+	d := newDocEnv(t, docOpts{edition: "pro"})
+	raw := requestJSON(t, d.requestBody())
+	first := d.postRequest(d.ctxFor(coretest.Staff), "synthetic-void-failure-"+randHex(), raw)
+	if first.status != http.StatusCreated || first.str(t, "state") != "sent" {
+		t.Fatalf("send: %d %s", first.status, first.body)
+	}
+	id := first.str(t, "id")
+	if _, err := d.mdb.ExecContext(t.Context(), `INSERT INTO document_request_failures (request_id, reason, clear_submission)
+		VALUES ($1, 'Saved send failure', false)`, id); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.request(id)["state"]; got != "error" {
+		t.Fatalf("request state = %q, want error", got)
+	}
+	voided := d.api(http.MethodPost, "/api/requests/"+id+"/void", coretest.Staff, map[string]any{"reason": "Duplicate"})
+	if voided.status != http.StatusConflict || voided.str(t, "code") != "not_voidable" {
+		t.Fatalf("void with a saved failure: %d %s, want 409 not_voidable", voided.status, voided.body)
+	}
+	if state := d.text(`SELECT state FROM document_requests WHERE id = $1`, id); state != "sent" {
+		t.Fatalf("stored state = %q, want sent", state)
+	}
+	if subs := d.docuseal().Submissions(); len(subs) != 1 || subs[0].Archived {
+		t.Fatalf("unexpected DocuSeal submissions after void: %+v", subs)
+	}
+}
+
 func TestCoreDocSigRequestIdempotencySentUpdate(t *testing.T) {
 	for _, mode := range []string{"transient", "persistent"} {
 		t.Run(mode, func(t *testing.T) {
@@ -406,6 +433,68 @@ func TestCoreDocSigRequestIdempotencyConcurrent(t *testing.T) {
 	d.checkConcurrentRequests(body, func(r *http.Request) bool {
 		return r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, versionPrefix) && strings.HasSuffix(r.URL.Path, "/download")
 	})
+}
+
+func TestCoreDocSigRequestIdempotencyKeySavedBeforeClaimInsert(t *testing.T) {
+	for _, mode := range []string{"same body", "different body"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := t.Context()
+			inserting, holdInsert, releaseInsert := requestGate(ctx)
+			defer releaseInsert()
+			d := newDocEnv(t, docOpts{edition: "pro", wrapDB: func(db *sql.DB) *sql.DB {
+				return withRequestDBFault(t, ctx, db, requestDBFault{beforeStatement: func(query string) error {
+					if strings.HasPrefix(query, "INSERT INTO api_request_claims") {
+						holdInsert()
+					}
+					return nil
+				}})
+			}})
+			body := d.docxRequestBody()
+			raw := requestJSON(t, body)
+			winnerBody := raw
+			if mode == "different body" {
+				body["title"] = "A different letter"
+				winnerBody = requestJSON(t, body)
+			}
+			token, key := d.ctxFor(coretest.Staff), "synthetic-claim-insert-"+randHex()
+			type result struct {
+				response resp
+				err      error
+			}
+			finished := make(chan result, 1)
+			go func() {
+				response, err := d.postRequestContext(ctx, token, key, raw)
+				finished <- result{response, err}
+			}()
+			select {
+			case <-inserting:
+			case out := <-finished:
+				t.Fatalf("request finished before claim insert: %d %s (%v)", out.response.status, out.response.body, out.err)
+			}
+			winner := d.postRequest(token, key, winnerBody)
+			if winner.status != http.StatusCreated || winner.str(t, "state") != "sent" {
+				t.Fatalf("winning request: %d %s", winner.status, winner.body)
+			}
+			releaseInsert()
+			out := <-finished
+			if out.err != nil {
+				t.Fatal(out.err)
+			}
+			if mode == "same body" {
+				if out.response.status != http.StatusCreated || out.response.str(t, "id") != winner.str(t, "id") {
+					t.Fatalf("delayed request: %d %s, want replay of %s", out.response.status, out.response.body, winner.body)
+				}
+			} else if out.response.status != http.StatusUnprocessableEntity || out.response.str(t, "code") != "idempotency_key_reused" {
+				t.Fatalf("delayed request with a different body: %d %s, want 422 idempotency_key_reused", out.response.status, out.response.body)
+			}
+			if conversions := len(d.c.Converter.Calls()); conversions != 1 {
+				t.Fatalf("made %d conversions, want only the winning conversion", conversions)
+			}
+			if claims := d.count(`SELECT count(*) FROM api_request_claims`); claims != 0 {
+				t.Fatalf("left %d temporary claims, want 0", claims)
+			}
+		})
+	}
 }
 
 func TestCoreDocSigRequestIdempotencyConcurrentReplays(t *testing.T) {
@@ -1030,6 +1119,72 @@ func TestCoreDocSigRequestIdempotencyUnrecordedPDFCleanup(t *testing.T) {
 	retry := d.postRequest(token, key, raw)
 	if retry.status != http.StatusCreated || retry.str(t, "state") != "sent" || len(d.files(d.matter)) != 2 {
 		t.Fatalf("retry after removing unrecorded PDF: %d %s", retry.status, retry.body)
+	}
+}
+
+func TestCoreDocSigRequestIdempotencyRetriesClaimRelease(t *testing.T) {
+	ctx := t.Context()
+	releasing, holdRelease, finishRelease := requestGate(ctx)
+	defer finishRelease()
+	var recordFault, failRelease atomic.Bool
+	failRelease.Store(true)
+	d := newDocEnv(t, docOpts{edition: "pro", wrapDB: func(db *sql.DB) *sql.DB {
+		return withRequestDBFault(t, ctx, db, requestDBFault{beforeStatement: func(query string) error {
+			if strings.HasPrefix(query, "UPDATE api_request_claims SET converted_document_id") && recordFault.CompareAndSwap(false, true) {
+				return errors.New("synthetic PDF record failure")
+			}
+			if strings.HasPrefix(query, "UPDATE api_request_claims SET reclaimable = true") {
+				holdRelease()
+				if failRelease.Load() {
+					return errors.New("synthetic claim release failure")
+				}
+			}
+			return nil
+		}})
+	}})
+	raw := requestJSON(t, d.docxRequestBody())
+	token, key := d.ctxFor(coretest.Staff), "synthetic-release-retry-"+randHex()
+	d.tr.failNextLike(http.MethodPost, "/api/v1/files/", "/trash", 1)
+	type result struct {
+		response resp
+		err      error
+	}
+	finished := make(chan result, 1)
+	go func() {
+		response, err := d.postRequestContext(ctx, token, key, raw)
+		finished <- result{response, err}
+	}()
+	select {
+	case <-releasing:
+	case out := <-finished:
+		t.Fatalf("request finished before release: %d %s (%v)", out.response.status, out.response.body, out.err)
+	}
+	busy := d.postRequest(token, key, raw)
+	if busy.status != http.StatusConflict || busy.str(t, "code") != "request_in_progress" {
+		t.Fatalf("retry while release is in flight: %d %s, want 409 request_in_progress", busy.status, busy.body)
+	}
+	finishRelease()
+	first := <-finished
+	if first.err != nil || first.response.status != http.StatusBadGateway {
+		t.Fatalf("send with an unrecorded PDF: %d %s (%v)", first.response.status, first.response.body, first.err)
+	}
+	blocked := d.postRequest(token, key, raw)
+	if blocked.status != http.StatusServiceUnavailable || blocked.str(t, "code") != "request_claim_uncertain" {
+		t.Fatalf("retry while the release write still fails: %d %s, want 503 request_claim_uncertain", blocked.status, blocked.body)
+	}
+	if conversions := len(d.c.Converter.Calls()); conversions != 1 {
+		t.Fatalf("made %d conversions before the release succeeded, want 1", conversions)
+	}
+	failRelease.Store(false)
+	retry := d.postRequest(token, key, raw)
+	if retry.status != http.StatusCreated || retry.str(t, "state") != "sent" {
+		t.Fatalf("retry after the release write recovered: %d %s", retry.status, retry.body)
+	}
+	if files := d.files(d.matter); len(files) != 2 {
+		t.Fatalf("active files = %+v, want the DOCX and the new PDF", files)
+	}
+	if conversions := len(d.c.Converter.Calls()); conversions != 2 {
+		t.Fatalf("made %d conversions after successful retry, want 2", conversions)
 	}
 }
 

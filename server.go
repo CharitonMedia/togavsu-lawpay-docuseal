@@ -75,7 +75,7 @@ type Server struct {
 
 	requestOwnerMu  sync.Mutex
 	requestOwner    *requestClaimOwner
-	requestAttempts sync.Map
+	requestAttempts sync.Map // Attempt ID to *requestClaim. Nil marks an active attempt.
 
 	// test hooks for fault injection; nil in production.
 	failStoreIDs func() error
