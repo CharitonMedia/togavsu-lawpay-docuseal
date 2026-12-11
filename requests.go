@@ -141,6 +141,25 @@ var (
 	errNoEditor = invalidInput("file_not_signable", "A DOCX can be sent only when the module may convert it to PDF (editor:run). Send a PDF instead.", "file_id")
 )
 
+// sendLateError wraps an error from after the signers' links went out. It carries the
+// request id so the API can tie a retry key to the request instead of sending again.
+type sendLateError struct {
+	err       error
+	requestID string
+}
+
+func (e *sendLateError) Error() string { return e.err.Error() }
+func (e *sendLateError) Unwrap() error { return e.err }
+
+// IsSendLateError reports whether err is a sendLateError and returns the request ID if so.
+func IsSendLateError(err error) (string, bool) {
+	var late *sendLateError
+	if errors.As(err, &late) {
+		return late.requestID, true
+	}
+	return "", false
+}
+
 // resolvedSigner is a signer with what the core says about them at send time. Name,
 // email and phone are only held for the send and never stored; textTo, the saved number
 // the sender picked for texts, is kept on the signer.
@@ -366,7 +385,7 @@ func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Reques
 		return Request{}, fail(http.StatusBadGateway, "send_failed", "The document wasn't sent. "+cause)
 	}
 	if err := s.setRequest(bg, id, `docuseal_submission_id = $3, audit_url = $4`, sub.ID, sub.AuditURL); err != nil {
-		return undo("The signing couldn't be saved.")
+		return Request{}, err
 	}
 	for i, sg := range signers {
 		ds, ok := sub.Submitter(sg.Role)
@@ -419,7 +438,13 @@ func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Reques
 	if err := s.sendNext(bg, a.auth, st, g); err != nil {
 		s.c.Logf("lawpay-docuseal: links for request %s: %v", id, err)
 	}
-	return s.requestView(bg, id)
+	// The links have gone out by now, so a failed read here must not let a retry send
+	// the document again: the error carries the request id.
+	r, err := s.requestView(bg, id)
+	if err != nil {
+		return Request{}, &sendLateError{err: err, requestID: id}
+	}
+	return r, nil
 }
 
 func distinctOrders(signers []resolvedSigner) bool {

@@ -776,6 +776,16 @@
        }
       }
      },
+     "413": {
+      "description": "The request body is too large (body_too_large).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
      "422": {
       "description": "The Idempotency-Key was already used with a different request body (idempotency_key_reused).",
       "content": {

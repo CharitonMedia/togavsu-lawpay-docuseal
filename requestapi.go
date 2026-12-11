@@ -3,10 +3,13 @@ package lawpaydocuseal
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // requestRoutes are the JSON endpoints for signing any document (PRD 11.9): DocuSeal
@@ -55,22 +58,16 @@ func (s *Server) requestRoutes(m *http.ServeMux) {
 	}))
 	m.HandleFunc("POST /api/requests", s.api(func(ctx context.Context, v viewer, r *http.Request) (int, any, error) {
 		key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+		body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+one))
+		if err != nil {
+			return 0, nil, err
+		}
+		if len(body) > maxBody {
+			return 0, nil, fail(http.StatusRequestEntityTooLarge, "body_too_large", "The request body is too large.")
+		}
 		var in SendInput
-		var bodyHash string
-		if key == "" {
-			if err := decode(r, &in); err != nil {
-				return 0, nil, err
-			}
-		} else {
-			body, err := io.ReadAll(io.LimitReader(r.Body, maxBody))
-			if err != nil {
-				return 0, nil, err
-			}
-			sum := sha256.Sum256(body)
-			bodyHash = hex.EncodeToString(sum[:])
-			if err := decodeBody(body, &in); err != nil {
-				return 0, nil, err
-			}
+		if err := decodeBody(body, &in); err != nil {
+			return 0, nil, err
 		}
 		if in.MatterID == "" {
 			in.MatterID = v.Matter()
@@ -79,40 +76,57 @@ func (s *Server) requestRoutes(m *http.ServeMux) {
 			g, err := s.SendRequest(ctx, v.actor(), in)
 			return http.StatusCreated, g, err
 		}
-		res, err := s.c.DB.ExecContext(ctx, `INSERT INTO form_sends (idempotency_key, user_id, body_sha256, created_at)
-			VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`, key, v.UserID, bodyHash, s.now())
+		// A replay must not hand back signing details to someone who may no longer send.
+		if !v.canEdit() {
+			return 0, nil, errForbidden
+		}
+		// The fingerprint covers the matter the request lands on, so the same bytes sent
+		// from two matters don't match.
+		sum := sha256.Sum256(append([]byte(in.MatterID+"\x00"), body...))
+		fp := hex.EncodeToString(sum[:])
+		now := s.now()
+		res, err := s.c.DB.ExecContext(ctx, `INSERT INTO api_request_keys (user_id, idempotency_key, fingerprint, created_at)
+			VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`, v.UserID, key, fp, now)
 		if err != nil {
 			return 0, nil, err
 		}
-		if n, _ := res.RowsAffected(); n == noRows {
-			var id, user, storedHash *string
-			if err := s.c.DB.QueryRowContext(ctx, `SELECT request_id, user_id, body_sha256 FROM form_sends WHERE idempotency_key = $1`,
-				key).Scan(&id, &user, &storedHash); err != nil {
-				return 0, nil, err
-			}
-			if user == nil || *user != v.UserID {
-				return 0, nil, errNotFound
-			}
-			if storedHash == nil || *storedHash != bodyHash {
-				return 0, nil, fail(http.StatusUnprocessableEntity, "idempotency_key_reused",
-					"This Idempotency-Key was already used with a different request body. Use a new key.")
-			}
-			if id == nil {
-				return 0, nil, fail(http.StatusConflict, "request_in_progress",
-					"This request is still going out. Check the signature requests in a moment.")
-			}
-			g, err := s.GetRequest(ctx, v.actor(), *id)
+		if n, _ := res.RowsAffected(); n != noRows {
+			return s.sendClaimed(ctx, v, key, in)
+		}
+		var reqID *string
+		var storedFP string
+		var createdAt time.Time
+		err = s.c.DB.QueryRowContext(ctx, `SELECT request_id, fingerprint, created_at FROM api_request_keys
+			WHERE user_id = $1 AND idempotency_key = $2`, v.UserID, key).Scan(&reqID, &storedFP, &createdAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			// The first call released its claim between our insert and this read.
+			return 0, nil, errRequestInProgress
+		}
+		if err != nil {
+			return 0, nil, err
+		}
+		if storedFP != fp {
+			return 0, nil, fail(http.StatusUnprocessableEntity, "idempotency_key_reused",
+				"This Idempotency-Key was already used with a different request body. Use a new key.")
+		}
+		if reqID != nil {
+			g, err := s.GetRequest(ctx, v.actor(), *reqID)
 			return http.StatusCreated, g, err
 		}
-		g, err := s.SendRequest(ctx, v.actor(), in)
-		if err != nil {
-			_, _ = s.c.DB.ExecContext(context.WithoutCancel(ctx), `DELETE FROM form_sends WHERE idempotency_key = $1 AND request_id IS NULL`, key)
-			return 0, nil, err
+		// A claim left with no request for 15 minutes is from a call that died between
+		// claiming and linking; one retry may take it over.
+		if now.Sub(createdAt) > 15*minute {
+			res, err := s.c.DB.ExecContext(ctx, `UPDATE api_request_keys SET created_at = $3
+				WHERE user_id = $1 AND idempotency_key = $2 AND request_id IS NULL AND created_at = $4`,
+				v.UserID, key, now, createdAt)
+			if err != nil {
+				return 0, nil, err
+			}
+			if n, _ := res.RowsAffected(); n != noRows {
+				return s.sendClaimed(ctx, v, key, in)
+			}
 		}
-		if _, err := s.c.DB.ExecContext(context.WithoutCancel(ctx), `UPDATE form_sends SET request_id = $2 WHERE idempotency_key = $1`, key, g.ID); err != nil {
-			s.c.Logf("lawpay-docuseal: send API key not linked: %v", err)
-		}
-		return http.StatusCreated, g, nil
+		return 0, nil, errRequestInProgress
 	}))
 	m.HandleFunc("GET /api/requests/{id}", s.api(func(ctx context.Context, v viewer, r *http.Request) (int, any, error) {
 		if !v.staff() {
@@ -135,4 +149,35 @@ func (s *Server) requestRoutes(m *http.ServeMux) {
 		g, err := s.ResendSigner(ctx, v.actor(), r.PathValue("id"), r.PathValue("signer_id"))
 		return http.StatusOK, g, err
 	}))
+}
+
+var errRequestInProgress = fail(http.StatusConflict, "request_in_progress",
+	"This request is still going out. Check the signature requests in a moment.")
+
+// sendClaimed sends a request whose Idempotency-Key this call holds. A failure before
+// the signers' links go out releases the key so a retry can send; a later failure ties
+// the key to the request, so a retry gets that request back and nothing is sent twice.
+func (s *Server) sendClaimed(ctx context.Context, v viewer, key string, in SendInput) (int, any, error) {
+	bg := context.WithoutCancel(ctx)
+	g, err := s.SendRequest(ctx, v.actor(), in)
+	id := g.ID
+	if err != nil {
+		late, ok := IsSendLateError(err)
+		if !ok {
+			_, _ = s.c.DB.ExecContext(bg, `DELETE FROM api_request_keys WHERE user_id = $1 AND idempotency_key = $2 AND request_id IS NULL`, v.UserID, key)
+			return 0, nil, err
+		}
+		id = late
+	}
+	if _, lerr := s.c.DB.ExecContext(bg, `UPDATE api_request_keys SET request_id = $3 WHERE user_id = $1 AND idempotency_key = $2`,
+		v.UserID, key, id); lerr != nil {
+		s.c.Logf("lawpay-docuseal: send API key %s not linked to request %s: %v", key, id, lerr)
+		if err == nil {
+			err = lerr
+		}
+	}
+	if err != nil {
+		return 0, nil, err
+	}
+	return http.StatusCreated, g, nil
 }
