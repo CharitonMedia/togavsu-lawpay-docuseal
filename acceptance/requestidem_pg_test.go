@@ -16,13 +16,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/CharitonMedia/togavsu-lawpay-docuseal/adapters"
+	"github.com/CharitonMedia/togavsu-lawpay-docuseal/fake"
 	"github.com/CharitonMedia/togavsu/pkg/modulekit/coretest"
 )
 
 const (
-	docxPDF       = "%PDF-1.4\n% synthetic DOCX converted to PDF\n%%EOF\n"
-	requestWait   = 5 * time.Second
-	pdfCreatePath = "/api/submissions/pdf"
+	docxPDF            = "%PDF-1.4\n% synthetic DOCX converted to PDF\n%%EOF\n"
+	requestWait        = 5 * time.Second
+	pdfCreatePath      = "/api/submissions/pdf"
+	otherDocuSealHost  = "docuseal-other.example.com"
+	portalCopyFilename = "Letter (sent for signature).pdf"
 )
 
 func (d *docEnv) postRequest(token, key string, body []byte) resp {
@@ -425,12 +429,12 @@ func TestCoreDocSigRequestIdempotencyKeyedErrorKept(t *testing.T) {
 	d.tr.failNext(http.MethodPost, "/api/v1/files", 1)
 	first := d.postRequest(token, key, raw)
 	if first.status != http.StatusBadGateway || first.str(t, "code") != "send_failed" ||
-		!strings.Contains(first.str(t, "message"), "couldn't be filed") {
+		!strings.Contains(first.str(t, "message"), "couldn't be shared") {
 		t.Fatalf("send with refused portal upload: %d %s", first.status, first.body)
 	}
 	d.assertArchivedSend()
 	id := d.keyedRequestID(key)
-	d.assertErrorReplay(d.postRequest(token, key, raw), id, "couldn't be filed")
+	d.assertErrorReplay(d.postRequest(token, key, raw), id, "couldn't be shared")
 	d.assertArchivedSend()
 }
 
@@ -473,65 +477,79 @@ func TestCoreDocSigRequestIdempotencyStuckSending(t *testing.T) {
 }
 
 func TestCoreDocSigRequestIdempotencyFinalSendRace(t *testing.T) {
-	published, allowPublish := make(chan struct{}, 1), make(chan struct{})
-	shared, allowShare := make(chan struct{}, 1), make(chan struct{})
-	var firstPatch atomic.Bool
-	d := newDocEnv(t, docOpts{edition: "pro", afterCore: func(req *http.Request, res *http.Response) error {
-		if req.Method == http.MethodPost && req.URL.Path == "/api/v1/files" &&
-			strings.HasPrefix(req.Header.Get("Idempotency-Key"), "lpds-sent-") && res.StatusCode == http.StatusCreated {
-			holdRequest(t.Context(), published, allowPublish)
+	for _, beforeCore := range []bool{false, true} {
+		name := "shared before rollback"
+		if beforeCore {
+			name = "shared publish arrives after rollback"
 		}
-		if req.Method == http.MethodPatch && strings.HasPrefix(req.URL.Path, "/api/v1/files/") &&
-			firstPatch.CompareAndSwap(false, true) && res.StatusCode == http.StatusOK {
-			holdRequest(t.Context(), shared, allowShare)
-		}
-		return nil
-	}})
-	raw := requestJSON(t, d.portalRequestBody())
-	token := d.ctxFor(coretest.Staff)
-	key := "synthetic-final-send-race-" + randHex()
-	ctx, cancel := context.WithTimeout(t.Context(), requestWait)
-	defer cancel()
-	releasePublish := sync.OnceFunc(func() { close(allowPublish) })
-	defer releasePublish()
-	releaseShare := sync.OnceFunc(func() { close(allowShare) })
-	defer releaseShare()
+		t.Run(name, func(t *testing.T) {
+			reached, allow := make(chan struct{}, 1), make(chan struct{})
+			isShare := func(req *http.Request) bool {
+				return req.Method == http.MethodPost && req.URL.Path == "/api/v1/files" &&
+					strings.HasPrefix(req.Header.Get("Idempotency-Key"), "lpds-sent-")
+			}
+			d := newDocEnv(t, docOpts{edition: "pro", afterCore: func(req *http.Request, res *http.Response) error {
+				if !beforeCore && isShare(req) && res.StatusCode == http.StatusCreated {
+					holdRequest(t.Context(), reached, allow)
+				}
+				return nil
+			}})
+			if beforeCore {
+				d.setCoreHold(func(req *http.Request) {
+					if isShare(req) {
+						holdRequest(t.Context(), reached, allow)
+					}
+				})
+			}
+			raw := requestJSON(t, d.portalRequestBody())
+			token := d.ctxFor(coretest.Staff)
+			key := "synthetic-final-send-race-" + randHex()
+			before := len(d.files(d.matter))
+			ctx, cancel := context.WithTimeout(t.Context(), requestWait)
+			defer cancel()
+			release := sync.OnceFunc(func() { close(allow) })
+			defer release()
 
-	sender := d.startRequest(ctx, token, key, raw)
-	waitRequestBarrier(t, ctx, published, "the portal copy to be published")
-	id := d.keyedRequestID(key)
-	portalFile := d.portalCopy(false)
-	if n := d.count(`SELECT count(*) FROM document_requests WHERE id = $1 AND sent_file_id IS NOT NULL`, id); n != 0 {
-		t.Fatal("the sender stored a file ID before receiving the publish response")
-	}
-	releasePublish()
-	waitRequestBarrier(t, ctx, shared, "the portal copy to be shared")
-	if linked := d.text(`SELECT sent_file_id FROM document_requests WHERE id = $1`, id); linked != portalFile {
-		t.Fatalf("shared file %s was linked as %s", portalFile, linked)
-	}
+			sender := d.startRequest(ctx, token, key, raw)
+			waitRequestBarrier(t, ctx, reached, "the shared portal publication")
+			id := d.keyedRequestID(key)
+			if n := d.count(`SELECT count(*) FROM document_requests WHERE id = $1
+				AND sent_file_id IS NULL AND send_portal_upload_id IS NOT NULL`, id); n != 1 {
+				t.Fatal("share intent was not stored before publication")
+			}
+			if !beforeCore {
+				d.portalCopy(true)
+			}
 
-	// An old request with a current lease still belongs to its sender.
-	d.execRequestSQL(`UPDATE document_requests SET created_at = now() - interval '1 hour' WHERE id = $1`, id)
-	active := d.postRequest(token, key, raw)
-	if active.status != http.StatusCreated || active.str(t, "id") != id || active.str(t, "state") != "sending" ||
-		active.str(t, "status") != "sending" || active.str(t, "label") != "Sending" {
-		t.Fatalf("retry with an active lease: %d %s", active.status, active.body)
-	}
+			d.execRequestSQL(`UPDATE document_requests SET created_at = now() - interval '1 hour' WHERE id = $1`, id)
+			active := d.postRequest(token, key, raw)
+			if active.status != http.StatusCreated || active.str(t, "id") != id || active.str(t, "state") != "sending" ||
+				active.str(t, "status") != "sending" || active.str(t, "label") != "Sending" {
+				t.Fatalf("retry with an active lease: %d %s", active.status, active.body)
+			}
 
-	// Recover the shared file and submission even while the sender is stopped.
-	d.execRequestSQL(`UPDATE document_requests SET send_lease_until = now() - interval '1 second' WHERE id = $1`, id)
-	d.assertErrorReplay(d.postRequest(token, key, raw), id, "did not finish")
-	d.portalCopy(false)
-	d.assertArchivedSend()
-	releaseShare()
-	first := waitRequest(t, ctx, sender)
-	if first.status != http.StatusConflict || first.str(t, "code") != "send_aborted" {
-		t.Fatalf("send after losing its lease: %d %s", first.status, first.body)
+			// Let recovery finish before the original sender resumes.
+			d.execRequestSQL(`UPDATE document_requests SET send_lease_until = now() - interval '1 second' WHERE id = $1`, id)
+			d.assertErrorReplay(d.postRequest(token, key, raw), id, "did not finish")
+			copyID := d.portalCopy(false)
+			if n := d.count(`SELECT count(*) FROM document_requests WHERE id = $1 AND send_cleanup_pending`, id); n != 0 {
+				t.Fatal("rollback did not finish while the sender was paused")
+			}
+			d.assertArchivedSend()
+			release()
+			first := waitRequest(t, ctx, sender)
+			if first.status != http.StatusConflict || first.str(t, "code") != "send_aborted" {
+				t.Fatalf("send after losing its lease: %d %s", first.status, first.body)
+			}
+			if file := d.portalCopy(false); file != copyID || len(d.files(d.matter))-before != 1 {
+				t.Fatalf("late publication changed the portal copy: %s, first %s", file, copyID)
+			}
+			if n := d.count(`SELECT count(*) FROM signer_deliveries WHERE request_id = $1 AND status = 'sent'`, id); n != 0 {
+				t.Fatalf("aborted send delivered %d links, want 0", n)
+			}
+			d.assertErrorReplay(d.postRequest(token, key, raw), id, "did not finish")
+		})
 	}
-	if n := d.count(`SELECT count(*) FROM signer_deliveries WHERE request_id = $1 AND status = 'sent'`, id); n != 0 {
-		t.Fatalf("aborted send delivered %d links, want 0", n)
-	}
-	d.assertErrorReplay(d.postRequest(token, key, raw), id, "did not finish")
 }
 
 func TestCoreDocSigRequestIdempotencyFinalUpdateFailure(t *testing.T) {
@@ -542,14 +560,10 @@ func TestCoreDocSigRequestIdempotencyFinalUpdateFailure(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			var d *docEnv
-			var shareDone atomic.Bool
-			d = newDocEnv(t, docOpts{edition: "pro", afterCore: func(req *http.Request, res *http.Response) error {
-				if unshareFails && req.Method == http.MethodPatch && strings.HasPrefix(req.URL.Path, "/api/v1/files/") &&
-					res.StatusCode == http.StatusOK && shareDone.CompareAndSwap(false, true) {
-					d.tr.failNext(http.MethodPatch, req.URL.Path, 1)
-				}
-				return nil
-			}})
+			d = newDocEnv(t, docOpts{edition: "pro"})
+			if unshareFails {
+				d.tr.failNextLike(http.MethodPatch, "/api/v1/files/", "", 1)
+			}
 			raw := requestJSON(t, d.portalRequestBody())
 			token, key := d.ctxFor(coretest.Staff), "synthetic-final-update-"+randHex()
 			d.execRequestSQL(`CREATE FUNCTION refuse_final_send() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -580,36 +594,79 @@ func TestCoreDocSigRequestIdempotencyFinalUpdateFailure(t *testing.T) {
 }
 
 func TestCoreDocSigRequestIdempotencyDeliveryRecovery(t *testing.T) {
-	d := newDocEnv(t, docOpts{edition: "pro"})
-	raw := requestJSON(t, d.requestBody())
+	d := newDocEnv(t, docOpts{edition: "pro", texting: true})
+	body := d.portalRequestBody()
+	body["signers"] = []map[string]any{{"contact_id": d.avery, "deliver_by": []string{"email", "text"}}}
+	body["reminders"] = map[string]int{"every_days": 1, "max": 1}
+	raw := requestJSON(t, body)
 	token, key := d.ctxFor(coretest.Staff), "synthetic-delivery-recovery-"+randHex()
-	d.execRequestSQL(`CREATE FUNCTION refuse_signer_send() RETURNS trigger LANGUAGE plpgsql AS $$
-		BEGIN RAISE EXCEPTION 'synthetic failure saving signer delivery'; END $$`)
-	d.execRequestSQL(`CREATE TRIGGER refuse_signer_send BEFORE UPDATE OF status ON signers
-		FOR EACH ROW WHEN (NEW.status = 'sent') EXECUTE FUNCTION refuse_signer_send()`)
+	d.execRequestSQL(`CREATE FUNCTION refuse_delivery_claim() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'synthetic interruption before calling mail or texting'; END $$`)
+	d.execRequestSQL(`CREATE TRIGGER refuse_delivery_claim BEFORE INSERT ON signer_deliveries
+		FOR EACH ROW WHEN (NEW.code = 'delivery_attempting') EXECUTE FUNCTION refuse_delivery_claim()`)
 	first := d.postRequest(token, key, raw)
 	if first.status != http.StatusCreated || first.str(t, "state") != "sent" {
 		t.Fatalf("send with interrupted link delivery: %d %s", first.status, first.body)
 	}
 	id := first.str(t, "id")
+	sid := d.text(`SELECT id FROM signers WHERE request_id = $1 AND status = 'sent' AND initial_delivery_pending`, id)
+	if n := d.count(`SELECT count(*) FROM reminder_schedule WHERE signer_id = $1 AND next_at IS NOT NULL`, sid); n != 1 {
+		t.Fatal("the reminder was not scheduled with the signer transition")
+	}
 	const deliveries = `SELECT count(*) FROM signer_deliveries WHERE request_id = $1 AND status = 'sent'`
 	if n := d.count(deliveries, id); n != 0 {
 		t.Fatalf("interrupted send made %d deliveries, want 0", n)
 	}
-	d.execRequestSQL(`DROP TRIGGER refuse_signer_send ON signers`)
+	d.execRequestSQL(`DROP TRIGGER refuse_delivery_claim ON signer_deliveries`)
 	d.sweep()
 	d.sweep()
-	if n := d.count(deliveries, id); n != 1 {
-		t.Fatalf("recovery made %d deliveries, want 1", n)
+	if d.sent(sid, "email", "link") != 1 || d.sent(sid, "text", "link") != 1 {
+		t.Fatal("recovery did not send one initial email and one text")
+	}
+	if n := d.count(`SELECT count(*) FROM signers WHERE id = $1 AND initial_delivery_pending`, sid); n != 0 {
+		t.Fatal("initial delivery remained pending")
 	}
 	d.assertSameRequest(first, d.postRequest(token, key, raw))
+}
+
+func TestCoreDocSigRequestIdempotencyLostDeliveryResult(t *testing.T) {
+	d := newDocEnv(t, docOpts{edition: "pro", texting: true})
+	body := d.portalRequestBody()
+	body["signers"] = []map[string]any{{"contact_id": d.avery, "deliver_by": []string{"email", "text"}}}
+	d.execRequestSQL(`CREATE FUNCTION refuse_delivery_result() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'synthetic interruption after mail accepted delivery'; END $$`)
+	d.execRequestSQL(`CREATE TRIGGER refuse_delivery_result BEFORE UPDATE ON signer_deliveries
+		FOR EACH ROW WHEN (NEW.channel = 'email' AND NEW.status = 'sent') EXECUTE FUNCTION refuse_delivery_result()`)
+	raw := requestJSON(t, body)
+	first := d.postRequest(d.ctxFor(coretest.Staff), "synthetic-lost-delivery-result-"+randHex(), raw)
+	if first.status != http.StatusCreated {
+		t.Fatalf("send: %d %s", first.status, first.body)
+	}
+	sid := d.text(`SELECT id FROM signers WHERE request_id = $1 AND initial_delivery_pending`, first.str(t, "id"))
+	if n := len(d.tr.of(http.MethodPost, "/api/v1/mail/messages")); n != 1 {
+		t.Fatalf("first send made %d mails, want 1", n)
+	}
+	d.execRequestSQL(`DROP TRIGGER refuse_delivery_result ON signer_deliveries`)
+	d.execRequestSQL(`UPDATE signer_deliveries SET at = now() - interval '1 hour' WHERE signer_id = $1 AND code = 'delivery_attempting'`, sid)
+	d.sweep()
+	d.sweep()
+	if n := len(d.tr.of(http.MethodPost, "/api/v1/mail/messages")); n != 1 {
+		t.Fatalf("recovery made %d mails, want 1 total", n)
+	}
+	if d.sent(sid, "text", "link") != 1 {
+		t.Fatal("recovery did not send the text that had not started")
+	}
+	if note := d.text(`SELECT delivery_note FROM signers WHERE id = $1`, sid); !strings.Contains(note, "email delivery outcome is unknown") {
+		t.Fatalf("delivery note: %q", note)
+	}
 }
 
 func TestCoreDocSigRequestIdempotencyLostShareResponse(t *testing.T) {
 	var lost atomic.Bool
 	d := newDocEnv(t, docOpts{edition: "pro", afterCore: func(req *http.Request, res *http.Response) error {
-		if req.Method == http.MethodPatch && strings.HasPrefix(req.URL.Path, "/api/v1/files/") &&
-			res.StatusCode == http.StatusOK && lost.CompareAndSwap(false, true) {
+		if req.Method == http.MethodPost && req.URL.Path == "/api/v1/files" &&
+			strings.HasPrefix(req.Header.Get("Idempotency-Key"), "lpds-sent-") &&
+			res.StatusCode == http.StatusCreated && lost.CompareAndSwap(false, true) {
 			return io.ErrUnexpectedEOF
 		}
 		return nil
@@ -621,15 +678,6 @@ func TestCoreDocSigRequestIdempotencyLostShareResponse(t *testing.T) {
 		t.Fatalf("lost share response: %d %s", first.status, first.body)
 	}
 	id := d.keyedRequestID(key)
-	file := d.portalCopy(false)
-	if n := d.count(`SELECT count(*) FROM document_requests WHERE id = $1 AND send_cleanup_pending`, id); n != 1 {
-		t.Fatal("the uncertain share was marked clean before the lease expired")
-	}
-
-	// A remote share can finish after an unshare if it stalled before reaching the core.
-	d.c.Admin.Must(http.StatusOK, http.MethodPatch, "/api/v1/files/"+file, map[string]bool{"shared_with_client": true})
-	d.execRequestSQL(`UPDATE document_requests SET send_lease_until = now() - interval '1 second' WHERE id = $1`, id)
-	d.sweep()
 	d.portalCopy(false)
 	d.assertArchivedSend()
 	d.assertErrorReplay(d.postRequest(token, key, raw), id, "couldn't be shared")
@@ -661,6 +709,126 @@ func TestCoreDocSigRequestIdempotencyLostCreateResponse(t *testing.T) {
 	}
 	d.assertArchivedSend()
 	d.assertErrorReplay(d.postRequest(token, key, raw), d.keyedRequestID(key), "may need checking")
+}
+
+func TestCoreDocSigRequestIdempotencyCleanupUsesOrigin(t *testing.T) {
+	otherKey := "synthetic-docuseal-" + randHex()
+	other := fake.NewDocuSealServer(otherKey)
+	defer other.Close()
+	other.Pro = true
+	otherBase := "https://" + otherDocuSealHost
+	otherDS := adapters.NewDocuSealHTTP(otherBase, otherKey, &http.Client{Transport: other.TransportFor(otherDocuSealHost)})
+	unrelated := createUnrelatedSubmission(t, otherDS)
+	d := newDeferredCleanupEnv(t, other)
+	key, raw := d.leaveFailedSubmission()
+	original := d.docuseal().Last()
+	if unrelated.ID != original.ID {
+		t.Fatalf("fixtures need the same numeric ID, got %s and %s", unrelated.ID, original.ID)
+	}
+
+	d.setting("docuseal_base_url", otherBase)
+	d.setting("docuseal_api_key", otherKey)
+	d.sweep()
+	d.assertArchivedSend()
+	if other.Last().Archived {
+		t.Fatal("the new instance's unrelated submission was archived")
+	}
+	id := d.keyedRequestID(key)
+	d.assertErrorReplay(d.postRequest(d.ctxFor(coretest.Staff), key, raw), id, "final send status")
+	if n := d.count(`SELECT count(*) FROM document_requests WHERE id = $1 AND send_cleanup_pending`, id); n != 0 {
+		t.Fatal("cleanup is still pending after the original was archived")
+	}
+}
+
+func TestCoreDocSigRequestIdempotencyCleanupVerifiesExternalID(t *testing.T) {
+	d := newDeferredCleanupEnv(t, nil)
+	key, _ := d.leaveFailedSubmission()
+	id := d.keyedRequestID(key)
+	ds := adapters.NewDocuSealHTTP(d.docuseal().BaseURL(), d.secrets["docuseal_api_key"], &http.Client{Transport: d.docuseal().Transport()})
+	unrelated := createUnrelatedSubmission(t, ds)
+	d.execRequestSQL(`UPDATE document_requests SET docuseal_submission_id = $2 WHERE id = $1`, id, unrelated.ID)
+	d.sweep()
+	for _, sub := range d.docuseal().Submissions() {
+		if sub.Archived {
+			t.Fatalf("cleanup archived submission %s despite an unverified stored ID", sub.ID)
+		}
+	}
+	d.assertCleanupException("docuseal_orphan", id)
+	if n := d.count(`SELECT count(*) FROM document_requests WHERE id = $1 AND send_cleanup_pending`, id); n != 1 {
+		t.Fatal("cleanup dropped the unverified submission")
+	}
+}
+
+func newDeferredCleanupEnv(t *testing.T, other *fake.DocuSealServer) *docEnv {
+	t.Helper()
+	var lost atomic.Bool
+	return newDocEnv(t, docOpts{edition: "pro", otherDocuSeal: other, afterDocuSeal: func(req *http.Request, _ *http.Response) error {
+		if req.Method == http.MethodGet && strings.HasPrefix(req.URL.Path, "/api/submissions/") &&
+			lost.CompareAndSwap(false, true) {
+			return io.ErrUnexpectedEOF
+		}
+		return nil
+	}})
+}
+
+func (d *docEnv) leaveFailedSubmission() (string, []byte) {
+	d.t.Helper()
+	d.execRequestSQL(`CREATE FUNCTION refuse_sent_state() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'synthetic final update failure'; END $$`)
+	d.execRequestSQL(`CREATE TRIGGER refuse_sent_state BEFORE UPDATE OF state ON document_requests
+		FOR EACH ROW WHEN (NEW.state = 'sent') EXECUTE FUNCTION refuse_sent_state()`)
+	raw := requestJSON(d.t, d.requestBody())
+	key := "synthetic-deferred-cleanup-" + randHex()
+	first := d.postRequest(d.ctxFor(coretest.Staff), key, raw)
+	if first.status != http.StatusBadGateway || d.docuseal().Last().Archived {
+		d.t.Fatalf("expected a failed send with active submission: %d %s", first.status, first.body)
+	}
+	return key, raw
+}
+
+func createUnrelatedSubmission(t *testing.T, ds adapters.DocuSeal) adapters.Submission {
+	t.Helper()
+	sub, err := ds.CreateFromPDF(t.Context(), adapters.PDFRequest{Name: "Other letter", File: []byte(taggedPDF),
+		Submitters: []adapters.SubmitterRequest{{Role: "Client", Email: "sample@example.com"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sub
+}
+
+func (d *docEnv) assertCleanupException(kind, id string) {
+	d.t.Helper()
+	res := d.api(http.MethodGet, "/api/exceptions?kind="+kind, coretest.Admin, nil)
+	rows := list(res.json(d.t))
+	if res.status != http.StatusOK || len(rows) != 1 || rows[0]["signing_id"] != id {
+		d.t.Fatalf("cleanup exception %s: %d %s", kind, res.status, res.body)
+	}
+}
+
+func TestCoreDocSigRequestIdempotencyLegacyArtifactsUnverified(t *testing.T) {
+	d := newDocEnv(t, docOpts{edition: "pro"})
+	ds := adapters.NewDocuSealHTTP(d.docuseal().BaseURL(), d.secrets["docuseal_api_key"], &http.Client{Transport: d.docuseal().Transport()})
+	sub := createUnrelatedSubmission(t, ds)
+	file := d.upload(d.c.Staff, d.matter, portalCopyFilename, "application/pdf", []byte(sigPDF))
+	d.c.Admin.Must(http.StatusOK, http.MethodPatch, "/api/v1/files/"+file, map[string]bool{"shared_with_client": true})
+
+	const id = "synthetic-legacy-send"
+	d.execRequestSQL(`INSERT INTO document_requests (id, matter_id, state, title, source, order_mode, sent_by, created_at, updated_at)
+		VALUES ($1, $2, 'sending', 'Letter', 'pdf', 'all_at_once', $3, now() - interval '1 hour', now() - interval '1 hour')`,
+		id, d.matter, d.c.Staff.ID)
+	d.execRequestSQL(`INSERT INTO signers (id, request_id, position, role_label, role_kind, contact_id, deliver_by, sign_order, status)
+		VALUES ('synthetic-legacy-signer', $1, 1, 'Client', 'client', $2, ARRAY['portal'], 1, 'waiting')`, id, d.avery)
+
+	d.sweep()
+	d.sweep()
+	if n := d.count(`SELECT count(*) FROM document_requests WHERE id = $1 AND state = 'error' AND send_cleanup_pending`, id); n != 1 {
+		t.Fatal("legacy artifacts were marked clean without recorded IDs")
+	}
+	d.assertCleanupException("docuseal_orphan", id)
+	d.assertCleanupException("portal_copy_shared", id)
+	if d.docuseal().Last().ID != sub.ID || d.docuseal().Last().Archived || d.portalCopy(true) != file {
+		t.Fatal("cleanup changed a legacy artifact it could not link to the request")
+	}
 }
 
 func TestCoreDocSigRequestIdempotencyDOCXValidationBeforeConversion(t *testing.T) {
@@ -733,6 +901,73 @@ func TestCoreDocSigRequestIdempotencyDOCXConversionRecovery(t *testing.T) {
 	}
 }
 
+func TestCoreDocSigRequestIdempotencyDOCXStaleCache(t *testing.T) {
+	for _, move := range []bool{false, true} {
+		name := "trashed"
+		if move {
+			name = "moved"
+		}
+		t.Run(name, func(t *testing.T) {
+			d := newDocEnv(t, docOpts{edition: "pro"})
+			raw := requestJSON(t, d.requestBodyDOCX())
+			token := d.ctxFor(coretest.Staff)
+			first := d.postRequest(token, "", raw)
+			if first.status != http.StatusCreated {
+				t.Fatalf("first send: %d %s", first.status, first.body)
+			}
+			old := d.text(`SELECT pdf_file_id FROM request_conversion_uploads`)
+			if move {
+				matter := d.clientMatter("Destination matter")
+				d.c.Admin.Must(http.StatusOK, http.MethodPatch, "/api/v1/files/"+old, map[string]string{"matter_id": matter})
+			} else {
+				d.c.Admin.Must(http.StatusOK, http.MethodPost, "/api/v1/files/"+old+"/trash", nil)
+			}
+			next := d.postRequest(token, "", raw)
+			if next.status != http.StatusCreated || next.str(t, "state") != "sent" {
+				t.Fatalf("send after cached file was %s: %d %s", name, next.status, next.body)
+			}
+			if calls := d.c.Converter.Calls(); len(calls) != 2 {
+				t.Fatalf("want a fresh conversion, got %d converter calls", len(calls))
+			}
+			if current := d.text(`SELECT pdf_file_id FROM request_conversion_uploads`); current == "" || current == old {
+				t.Fatalf("cache did not record the replacement PDF: %q", current)
+			}
+		})
+	}
+}
+
+func TestCoreDocSigRequestIdempotencyDOCXIgnoresLookalikes(t *testing.T) {
+	d := newDocEnv(t, docOpts{edition: "pro"})
+	raw := requestJSON(t, d.requestBodyDOCX())
+	token, key := d.ctxFor(coretest.Staff), "synthetic-docx-lookalikes-"+randHex()
+	d.tr.failNextLike(http.MethodPost, "/api/v1/files/", "/conversions", 1)
+	first := d.postRequest(token, key, raw)
+	if first.status != http.StatusBadGateway {
+		t.Fatalf("interrupted conversion: %d %s", first.status, first.body)
+	}
+	identity := d.text(`SELECT identity FROM request_conversion_uploads`)
+	recorded := d.text(`SELECT input_file_id FROM request_conversion_uploads`)
+	name := "Signing copy " + identity
+	lookalike := d.upload(d.c.Staff, d.matter, name+".pdf", "application/pdf", []byte(sigPDF))
+	otherInput := d.upload(d.c.Staff, d.matter, name+".docx",
+		"application/vnd.openxmlformats-officedocument.wordprocessingml.document", []byte("another DOCX"))
+	// Even a manually added conversion link can't turn an uploaded file
+	// into the editor's original conversion version.
+	d.c.Admin.Must(http.StatusCreated, http.MethodPost, "/api/v1/files/"+lookalike+"/links",
+		map[string]string{"to_file_id": recorded, "relationship": "conversion_of"})
+	d.execRequestSQL(`UPDATE request_conversion_uploads SET started_at = now() - interval '1 hour'`)
+	retry := d.postRequest(token, key, raw)
+	if retry.status != http.StatusCreated || !bytes.Equal(d.docuseal().Last().File, []byte(docxPDF)) {
+		t.Fatalf("retry did not use the editor's PDF: %d %s", retry.status, retry.body)
+	}
+	if info := d.c.Admin.Must(http.StatusOK, http.MethodGet, "/api/v1/files/"+otherInput, nil).JSON; info["trashed_at"] != nil {
+		t.Fatal("recovery trashed a lookalike DOCX")
+	}
+	if info := d.c.Admin.Must(http.StatusOK, http.MethodGet, "/api/v1/files/"+recorded, nil).JSON; info["trashed_at"] == nil {
+		t.Fatal("recovery left the recorded temporary DOCX active")
+	}
+}
+
 func TestCoreDocSigRequestIdempotencyDOCXPublishRetry(t *testing.T) {
 	d := newDocEnv(t, docOpts{edition: "pro", maxModuleConns: 1})
 	raw := requestJSON(t, d.requestBodyDOCX())
@@ -794,7 +1029,7 @@ func (d *docEnv) execRequestSQL(q string, args ...any) {
 func (d *docEnv) portalCopy(shared bool) string {
 	d.t.Helper()
 	for _, file := range d.files(d.matter) {
-		if file["name"] == "Letter (sent for signature).pdf" {
+		if file["name"] == portalCopyFilename {
 			if file["shared_with_client"] != shared {
 				d.t.Fatalf("portal copy has shared_with_client=%v, want %t", file["shared_with_client"], shared)
 			}

@@ -219,6 +219,7 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, db requ
 		return Request{}, invalidInput("validation_failed", "Days and counts can't be negative.", "expire_days", "reminders")
 	}
 
+	ds := s.requestDocuSealClient(st)
 	// What is sent: a mapped template, or a file.
 	var tm TemplateMap
 	var tpl adapters.Template
@@ -232,7 +233,7 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, db requ
 		if err != nil {
 			return Request{}, err
 		}
-		tpl, err = s.docuseal(st).TemplateDetail(ctx, tm.DocuSealTemplateID)
+		tpl, err = ds.TemplateDetail(ctx, tm.DocuSealTemplateID)
 		if err != nil {
 			return Request{}, fail(http.StatusBadGateway, "docuseal_failed", "DocuSeal couldn't read the template: "+docusealMessage(err))
 		}
@@ -311,6 +312,10 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, db requ
 	}
 
 	id := s.id()
+	sealedKey, err := s.sealLink("docuseal request "+id, st.DocuSealKey)
+	if err != nil {
+		return Request{}, err
+	}
 	var tplID any
 	if source == "template" {
 		tplID = tm.DocuSealTemplateID
@@ -334,9 +339,9 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, db requ
 	// The row is created in sending, so created_at records when the send began.
 	now := s.now()
 	if _, err := tx.ExecContext(ctx, `INSERT INTO document_requests (id, matter_id, state, title, file_id, file_version_id, source, docuseal_template_id,
-		order_mode, message_subject, message_body, sent_by, consumer_module, consumer_request_id, last_action_by, created_at, updated_at, send_tagged)
-		VALUES ($1, $2, 'sending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $11, $14, $14, true)`,
-		id, in.MatterID, title, nullable(src.file.ID), src.version, source, tplID, order, subject, body, a.userID, a.consumer, a.requestID, now); err != nil {
+		order_mode, message_subject, message_body, sent_by, consumer_module, consumer_request_id, last_action_by, created_at, updated_at, send_docuseal_base, send_docuseal_key_sealed)
+		VALUES ($1, $2, 'sending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $11, $14, $14, $15, $16)`,
+		id, in.MatterID, title, nullable(src.file.ID), src.version, source, tplID, order, subject, body, a.userID, a.consumer, a.requestID, now, st.DocuSealBase, sealedKey); err != nil {
 		return Request{}, err
 	}
 	signerIDs := make([]string, len(signers))
@@ -378,13 +383,12 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, db requ
 		return Request{}, err
 	}
 	if err := tx.Commit(); err != nil {
-		return Request{}, err
+		return Request{}, unknownRequestSend(in.requestKey != nil, id)
 	}
 	release()
 
 	bg, cancel := requestSendContext(ctx)
 	defer cancel()
-	ds := s.docuseal(st)
 
 	var expireAt time.Time
 	if expireDays > zero {
@@ -413,13 +417,28 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, db requ
 		subs = append(subs, sr)
 	}
 	aborted := fail(http.StatusConflict, "send_aborted", "The send was stopped before it finished.")
-	var active bool
-	if err := s.c.DB.QueryRowContext(bg, `SELECT state = 'sending' AND send_lease_until > clock_timestamp()
-		FROM document_requests WHERE id = $1`, id).Scan(&active); err != nil {
-		return Request{}, err
+	failed := func(sendErr *appError, createRefused bool) (Request, error) {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendCleanupLimit)
+		defer cancel()
+		confirmed, err := s.failRequestSend(cleanup, a.auth, id, sendErr.Message, createRefused)
+		if err != nil {
+			s.c.Logf("lawpay-docuseal: cleanup for request %s: %v", id, err)
+		}
+		if !confirmed {
+			return Request{}, unknownRequestSend(in.requestKey != nil, id)
+		}
+		return Request{}, sendErr
 	}
-	if !active {
-		return Request{}, aborted
+	sendFailed := func(cause string) (Request, error) {
+		return failed(fail(http.StatusBadGateway, "send_failed", "The document wasn't sent. "+cause), false)
+	}
+	res, err := s.c.DB.ExecContext(bg, `UPDATE document_requests SET send_create_pending = true
+		WHERE id = $1 AND state = 'sending' AND send_lease_until > clock_timestamp()`, id)
+	if err != nil {
+		return sendFailed("The signing could not be started.")
+	}
+	if n, err := res.RowsAffected(); err != nil || n != oneRow {
+		return failed(aborted, false)
 	}
 
 	var sub adapters.Submission
@@ -428,36 +447,28 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, db requ
 	} else {
 		sub, err = ds.CreateFromPDF(bg, adapters.PDFRequest{Name: title, File: src.pdf, Fields: placed, Submitters: subs, ExpireAt: expireAt, Order: dsOrder})
 	}
-	shareUncertain := false
-	failed := func(sendErr *appError, submissionID string, cleanupPending bool) (Request, error) {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendCleanupLimit)
-		defer cancel()
-		s.failRequestSend(cleanup, a.auth, ds, id, sendErr.Message, submissionID, cleanupPending, shareUncertain)
-		return Request{}, sendErr
-	}
 	if err != nil {
+		refused := adapters.DocuSealCreateRefused(err)
 		message := "DocuSeal couldn't create the signing: " + docusealMessage(err)
-		discover := !adapters.DocuSealCreateRefused(err)
-		if discover {
-			message += " The send may need checking in DocuSeal."
+		if !refused {
+			message = "The outcome in DocuSeal is unknown and may need checking."
+			if in.requestKey != nil {
+				message += " Replay the same request body and Idempotency-Key to check its status."
+			}
 		}
-		return failed(fail(http.StatusBadGateway, "docuseal_failed", message), "", discover)
+		return failed(fail(http.StatusBadGateway, "docuseal_failed", message), refused)
 	}
 	if sub.ID == "" {
-		return failed(fail(http.StatusBadGateway, "docuseal_failed",
-			"DocuSeal didn't return a submission ID. The send may need checking in DocuSeal."), "", true)
-	}
-	sendFailed := func(cause string) (Request, error) {
-		return failed(fail(http.StatusBadGateway, "send_failed", "The document wasn't sent. "+cause), sub.ID, true)
+		return failed(unknownRequestSend(in.requestKey != nil, id), false)
 	}
 
-	res, err := s.c.DB.ExecContext(bg, `UPDATE document_requests SET docuseal_submission_id = $2, audit_url = $3, updated_at = $4
-		WHERE id = $1 AND state = 'sending'`, id, sub.ID, sub.AuditURL, s.now())
+	res, err = s.c.DB.ExecContext(bg, `UPDATE document_requests SET docuseal_submission_id = $2, audit_url = $3, updated_at = $4
+		WHERE id = $1 AND state = 'sending' AND send_lease_until > clock_timestamp()`, id, sub.ID, sub.AuditURL, s.now())
 	if err != nil {
 		return sendFailed("The signing couldn't be saved.")
 	}
-	if n, _ := res.RowsAffected(); n == noRows {
-		return failed(aborted, sub.ID, true)
+	if n, err := res.RowsAffected(); err != nil || n != oneRow {
+		return failed(aborted, false)
 	}
 	for i, sg := range signers {
 		ds, ok := sub.Submitter(sg.Role)
@@ -478,53 +489,71 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, db requ
 		if err != nil {
 			return sendFailed("The signing couldn't be saved.")
 		}
-		if n, _ := res.RowsAffected(); n == noRows {
-			return failed(aborted, sub.ID, true)
+		if n, err := res.RowsAffected(); err != nil || n != oneRow {
+			return failed(aborted, false)
 		}
 	}
-	// Record the private copy before sharing, so interrupted sends can unshare it.
 	if anyPortal(signers) {
 		pdf, err := ds.CurrentPDF(bg, sub.ID)
 		if err != nil {
 			return sendFailed("The copy for the client portal couldn't be downloaded from DocuSeal.")
 		}
-		au := a.auth
-		au.Idempotency = "lpds-sent-" + id
-		portalFile, err := s.core.StoreFile(bg, au, in.MatterID, title+" (sent for signature).pdf", "application/pdf", pdf, false)
-		if err != nil || portalFile.ID == "" {
+		name := portalCopyName(title)
+		upload, err := s.core.StageFile(bg, coreapi.Service, in.MatterID, name, "application/pdf", pdf)
+		if err != nil || upload == "" {
 			return sendFailed("The copy for the client portal couldn't be filed on the matter.")
+		}
+		// Save the upload before the shared publish. Recovery can consume the
+		// same upload privately if the shared publish has not reached Core.
+		res, err = s.c.DB.ExecContext(bg, `UPDATE document_requests SET send_portal_upload_id = $2
+			WHERE id = $1 AND state = 'sending' AND send_lease_until > clock_timestamp()`, id, upload)
+		if err != nil {
+			return sendFailed("The copy for the client portal couldn't be saved on the request.")
+		}
+		if n, err := res.RowsAffected(); err != nil || n != oneRow {
+			return failed(aborted, false)
+		}
+		au := coreapi.Service
+		au.Idempotency = "lpds-sent-" + id
+		portalFile, err := s.core.PublishFileFor(bg, au, upload, in.MatterID, name, a.userID, true, false)
+		if err != nil || portalFile.ID == "" {
+			return sendFailed("The copy for the client portal couldn't be shared.")
 		}
 		res, err = s.c.DB.ExecContext(bg, `UPDATE document_requests SET sent_file_id = $2
 			WHERE id = $1 AND state = 'sending' AND send_lease_until > clock_timestamp()`, id, portalFile.ID)
 		if err != nil {
 			return sendFailed("The copy for the client portal couldn't be saved on the request.")
 		}
-		if n, _ := res.RowsAffected(); n == noRows {
-			return failed(aborted, sub.ID, true)
-		}
-		if err := s.core.ShareFile(bg, a.auth, portalFile.ID); err != nil {
-			shareUncertain = true
-			return sendFailed("The copy for the client portal couldn't be shared.")
+		if n, err := res.RowsAffected(); err != nil || n != oneRow {
+			return failed(aborted, false)
 		}
 	}
 	sent, err := s.markRequestSent(bg, id, now, expireAt, ReminderInput{EveryDays: every, Max: most})
+	if errors.Is(err, errSendOutcomeUnknown) {
+		s.c.Logf("lawpay-docuseal: final status for request %s: %v", id, err)
+		return Request{}, unknownRequestSend(in.requestKey != nil, id)
+	}
 	if err != nil {
 		return sendFailed("The final send status couldn't be saved.")
 	}
 	if !sent {
-		return failed(aborted, sub.ID, true)
+		return failed(aborted, false)
 	}
 	finish, cancelFinish := requestSendContext(ctx)
 	defer cancelFinish()
 	g, err := s.requestView(finish, id)
 	if err != nil {
-		return Request{}, err
+		return Request{}, unknownRequestSend(in.requestKey != nil, id)
 	}
 	s.event(finish, a.auth, "signature.sent", "signature_request", id, in.MatterID, title+" sent for signature", false)
 	if err := s.sendNext(finish, a.auth, st, g); err != nil {
 		s.c.Logf("lawpay-docuseal: links for request %s: %v", id, err)
 	}
-	return s.requestView(finish, id)
+	g, err = s.requestView(finish, id)
+	if err != nil {
+		return Request{}, unknownRequestSend(in.requestKey != nil, id)
+	}
+	return g, nil
 }
 
 func (s *Server) deleteArchivedRequest(ctx context.Context, id string) error {
@@ -639,7 +668,7 @@ func (s *Server) loadSigningPDF(ctx context.Context, db requestDB, a actor, src 
 	pdfFile := src.file
 	if src.file.Kind() == "docx" {
 		var err error
-		pdfFile, err = s.convertSigningDOCX(ctx, db, a, src.file, key)
+		src.version, src.pdf, err = s.convertSigningDOCX(ctx, db, a, src.file, key)
 		if err != nil {
 			var app *appError
 			if errors.As(err, &app) {
@@ -647,6 +676,7 @@ func (s *Server) loadSigningPDF(ctx context.Context, db requestDB, a actor, src 
 			}
 			return fail(http.StatusBadGateway, "conversion_failed", "The DOCX couldn't be converted to PDF: "+asAppError(err).Message)
 		}
+		return nil
 	}
 	if pdfFile.CurrentVersionID == "" {
 		var err error
@@ -990,23 +1020,32 @@ func (s *Server) sendNext(ctx context.Context, a coreapi.Auth, st Settings, g Re
 		return nil
 	}
 	for _, sg := range g.Signers {
-		if sg.Status != "waiting" || sg.Order != next {
+		eligible := sg.Status == "waiting" || (sg.Status == "sent" && sg.initialDeliveryPending)
+		if sg.Order != next || !eligible {
 			continue
 		}
-		res, err := s.c.DB.ExecContext(ctx, `UPDATE signers SET status = 'sent', sent_at = $2 WHERE id = $1 AND status = 'waiting'
-			AND EXISTS (SELECT 1 FROM document_requests WHERE id = $3 AND state = 'sent')`, sg.ID, s.now(), g.ID)
+		now := s.now()
+		// The initial work and its reminder schedule are committed together.
+		// A sweep can then pick up a sent signer even if no delivery began.
+		if _, err := s.c.DB.ExecContext(ctx, `WITH activated AS (
+			UPDATE signers SET status = 'sent', sent_at = $2, initial_delivery_pending = true
+			WHERE id = $1 AND status = 'waiting'
+				AND EXISTS (SELECT 1 FROM document_requests WHERE id = $3 AND state = 'sent')
+			RETURNING id, request_id
+		)
+		INSERT INTO reminder_schedule (signer_id, request_id, every_days, max_count, next_at)
+		SELECT id, request_id, $4, $5, $6 FROM activated WHERE $4 > 0 AND $5 > 0
+		ON CONFLICT (signer_id) DO NOTHING`, sg.ID, now, g.ID, g.reminderEvery, g.reminderMax,
+			now.AddDate(zero, zero, g.reminderEvery)); err != nil {
+			return err
+		}
+		var pending bool
+		err := s.c.DB.QueryRowContext(ctx, `SELECT initial_delivery_pending FROM signers WHERE id = $1`, sg.ID).Scan(&pending)
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n != oneRow {
-			continue
-		}
-		s.deliver(ctx, a, st, g, sg, "link")
-		if g.reminderEvery > zero && g.reminderMax > zero {
-			_, err := s.c.DB.ExecContext(ctx, `INSERT INTO reminder_schedule (signer_id, request_id, every_days, max_count, next_at)
-				VALUES ($1, $2, $3, $4, $5) ON CONFLICT (signer_id) DO NOTHING`, sg.ID, g.ID, g.reminderEvery, g.reminderMax,
-				s.now().AddDate(zero, zero, g.reminderEvery))
-			if err != nil {
+		if pending {
+			if _, err := s.deliver(ctx, a, st, g, sg, "link", sg.ID+"-link"); err != nil {
 				return err
 			}
 		}
@@ -1021,7 +1060,7 @@ func (s *Server) sendNext(ctx context.Context, a coreapi.Auth, st Settings, g Re
 // signer migration 0010 marked, or a request with no shared copy) gets the DocuSeal link
 // by email instead, as a contract request does for a text it drops; with no email on the
 // contact, the sender is told in app, once for each signer.
-func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Request, sg RequestSigner, purpose string) []string {
+func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Request, sg RequestSigner, purpose, id string) (bool, error) {
 	// A text carries the portal's signing page, so it goes only when that page can open
 	// for this signer; a request sent before texts opened in the portal may have no page.
 	textOK, textNote := true, ""
@@ -1072,19 +1111,11 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 	told := false
 	if emailInstead {
 		_ = s.c.DB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM signer_deliveries
-			WHERE signer_id = $1 AND channel = $2 AND status = 'failed')`, sg.ID, byEmail).Scan(&told)
+			WHERE signer_id = $1 AND channel = $2 AND status = 'failed' AND code <> 'delivery_attempting')`, sg.ID, byEmail).Scan(&told)
 	}
-	var notes []string
-	delivered := false
-	record := func(channel, status, code, detail string) {
-		_, _ = s.c.DB.ExecContext(ctx, `INSERT INTO signer_deliveries (id, signer_id, request_id, channel, purpose, status, code, detail, at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, s.id(), sg.ID, g.ID, channel, purpose, status, code, detail, s.now())
-		if status == "sent" {
-			delivered = true
-		} else {
-			notes = append(notes, detail)
-		}
-	}
+	delivery := requestDelivery{db: s.c.DB, ctx: ctx, id: id, request: g.ID, signer: sg.ID,
+		purpose: purpose, started: make(map[string]bool)}
+	record := delivery.record
 	// email sends the link by email and records it; lead goes before a failure's note.
 	email := func(lead string) {
 		var res []coreapi.MailResult
@@ -1093,15 +1124,22 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 			record(byEmail, "failed", "no_link", lead+"The email didn't go out: DocuSeal didn't give the signing link. Use Resend.")
 			return
 		}
+		if !delivery.start(byEmail) {
+			return
+		}
+		mailAuth := a
+		mailAuth.Idempotency = id + "-email"
 		if sg.UserID != "" {
-			res, err = s.core.MailUsers(ctx, a, g.MatterID, []string{sg.UserID}, subject, body+"\n\nSign here: "+url, "")
+			res, err = s.core.MailUsers(ctx, mailAuth, g.MatterID, []string{sg.UserID}, subject, body+"\n\nSign here: "+url, "")
 		} else if viaPortal {
-			res, err = s.core.Mail(ctx, a, g.MatterID, []string{sg.ContactID}, subject,
+			res, err = s.core.Mail(ctx, mailAuth, g.MatterID, []string{sg.ContactID}, subject,
 				body+"\n\nSign in to the client portal to review and sign it.", signLink(g.ID))
 		} else {
-			res, err = s.core.Mail(ctx, a, g.MatterID, []string{sg.ContactID}, subject, body+"\n\nSign here: "+url, "")
+			res, err = s.core.Mail(ctx, mailAuth, g.MatterID, []string{sg.ContactID}, subject, body+"\n\nSign here: "+url, "")
 		}
 		switch {
+		case err != nil && unknownDeliveryError(err):
+			record(byEmail, "failed", "delivery_outcome_unknown", unknownDelivery(byEmail))
 		case err != nil:
 			record(byEmail, "failed", asAppError(err).Code, lead+"The email didn't go out. Use Resend.")
 		case len(res) > zero && res[zero].Status == mailSkipped && strings.Contains(res[zero].Error, "no current primary email"):
@@ -1163,7 +1201,10 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 			}
 			// The module texts as itself, as its reminders do: a viewer context forwarded
 			// by a signature.request.v1 consumer can't be forwarded again.
-			err := s.core.CallContract(ctx, coreapi.Service, smsContract, "send", s.id(), in, &out)
+			if !delivery.start(byText) {
+				continue
+			}
+			err := s.core.CallContract(ctx, coreapi.Service, smsContract, "send", id+"-text", in, &out)
 			var ce *coreapi.ContractError
 			switch {
 			case err == nil:
@@ -1175,18 +1216,20 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 			case coreapi.HasCode(err, "scope_denied") || coreapi.Is(err, http.StatusForbidden):
 				record(byText, "refused", "texting_off", "The text wasn't sent because the module may not call the texting module (contracts:call)."+emailStill(sg))
 			default:
-				record(byText, "failed", "unavailable", "The text wasn't sent: the texting module didn't answer."+emailStill(sg))
+				record(byText, "failed", "delivery_outcome_unknown", unknownDelivery(byText)+emailStill(sg))
 			}
 		}
 	}
 	// A text dropped at send time stays on the note.
 	var dropped string
 	if err := s.c.DB.QueryRowContext(ctx, `SELECT detail FROM signer_deliveries WHERE signer_id = $1 AND code = $2 ORDER BY at LIMIT 1`,
-		sg.ID, codeTextDropped).Scan(&dropped); err == nil && dropped != "" {
-		notes = append([]string{dropped}, notes...)
+		sg.ID, codeTextDropped).Scan(&dropped); err != nil && !errors.Is(err, errNoRows) {
+		return false, err
 	}
-	_, _ = s.c.DB.ExecContext(ctx, `UPDATE signers SET delivery_note = $2 WHERE id = $1`, sg.ID, strings.Join(notes, " "))
-	if emailInstead && !delivered && !told && g.SentBy != "" {
+	if err := delivery.finish(dropped); err != nil {
+		return false, err
+	}
+	if emailInstead && !delivery.pending && !delivery.delivered && !told && g.SentBy != "" {
 		// Nothing reached the signer: tell the sender once, as for a declined or expired request.
 		title := sg.Role + " didn't get the signing link for " + g.Title
 		if len([]rune(title)) > maxSubjectRunes {
@@ -1196,7 +1239,7 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 			s.c.Logf("lawpay-docuseal: notice for signer %s of request %s failed: %v", sg.ID, g.ID, err)
 		}
 	}
-	return notes
+	return !delivery.pending, nil
 }
 
 // Delivery notes for a text that can't open the portal's signing page.
@@ -1349,7 +1392,8 @@ type RequestSigner struct {
 	RemindersSent int        `json:"reminders_sent"`
 	NextReminder  *time.Time `json:"next_reminder_at,omitempty"`
 
-	submitterID string
+	submitterID            string
+	initialDeliveryPending bool
 }
 
 const requestCols = `g.id, g.kind, g.title, g.matter_id, COALESCE(g.file_id, ''), COALESCE(g.fee_agreement_id, ''), g.source, g.docuseal_template_id,
@@ -1415,8 +1459,9 @@ func loadSigners(ctx context.Context, db requestDB, gs []*Request) error {
 	}
 	rows, err := db.QueryContext(ctx, `SELECT r.request_id, r.signer_id, r.position, r.role_label, r.role_kind, COALESCE(r.contact_id, ''),
 		COALESCE(r.user_id, ''), array_to_string(r.deliver_by, ','), r.sign_order, r.status, r.docuseal_submitter_id, r.sent_at, r.signed_at, r.declined_at,
-		r.delivery_note, COALESCE(m.sent_count, 0), m.next_at, m.stopped_at
+		r.delivery_note, COALESCE(m.sent_count, 0), m.next_at, m.stopped_at, COALESCE(sg.initial_delivery_pending, false)
 		FROM request_signers r LEFT JOIN reminder_schedule m ON m.signer_id = r.signer_id
+		LEFT JOIN signers sg ON sg.id = r.signer_id
 		WHERE r.request_id = ANY($1) ORDER BY r.request_id, r.position`, ids)
 	if err != nil {
 		return err
@@ -1428,7 +1473,7 @@ func loadSigners(ctx context.Context, db requestDB, gs []*Request) error {
 		var ways string
 		var sent, signed, declined, next, stopped sql.NullTime
 		if err := rows.Scan(&gid, &sg.ID, &sg.Position, &sg.Role, &sg.Kind, &sg.ContactID, &sg.UserID, &ways, &sg.Order, &sg.Status,
-			&sg.submitterID, &sent, &signed, &declined, &sg.DeliveryNote, &sg.RemindersSent, &next, &stopped); err != nil {
+			&sg.submitterID, &sent, &signed, &declined, &sg.DeliveryNote, &sg.RemindersSent, &next, &stopped, &sg.initialDeliveryPending); err != nil {
 			return err
 		}
 		sg.DeliverBy = strings.Split(ways, ",")
@@ -1607,8 +1652,10 @@ func (s *Server) VoidRequest(ctx context.Context, a actor, id, reason string) (R
 
 // stopSigners stops every unsigned signer and their reminders.
 func (s *Server) stopSigners(ctx context.Context, id, reason string) {
-	_, _ = s.c.DB.ExecContext(ctx, `UPDATE signers SET status = 'stopped' WHERE request_id = $1 AND status IN ('waiting', 'sent')`, id)
-	_, _ = s.c.DB.ExecContext(ctx, `UPDATE reminder_schedule SET stopped_at = $2, stop_reason = $3 WHERE request_id = $1 AND stopped_at IS NULL`,
+	_, _ = s.c.DB.ExecContext(ctx, `UPDATE signers SET status = 'stopped', initial_delivery_pending = false
+		WHERE request_id = $1 AND status IN ('waiting', 'sent')`, id)
+	_, _ = s.c.DB.ExecContext(ctx, `UPDATE reminder_schedule SET stopped_at = COALESCE(stopped_at, $2), stop_reason = $3, delivery_pending_at = NULL
+		WHERE request_id = $1 AND (stopped_at IS NULL OR delivery_pending_at IS NOT NULL)`,
 		id, s.now(), reason)
 }
 
@@ -1634,7 +1681,9 @@ func (s *Server) ResendSigner(ctx context.Context, a actor, id, signer string) (
 	sent := false
 	for _, sg := range g.Signers {
 		if (signer == "" || sg.ID == signer) && sg.Status == "sent" {
-			s.deliver(ctx, a.auth, st, g, sg, "resend")
+			if _, err := s.deliver(ctx, a.auth, st, g, sg, "resend", s.id()); err != nil {
+				return Request{}, err
+			}
 			sent = true
 		}
 	}

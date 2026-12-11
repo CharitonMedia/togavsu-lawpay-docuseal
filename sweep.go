@@ -34,16 +34,17 @@ func (s *Server) Run(ctx context.Context) {
 // are due (MOD-SIG-06), files executed documents still waiting to be filed, and pushes
 // signature.request.v1 events the core hasn't taken.
 func (s *Server) Sweep(ctx context.Context) (Settings, error) {
+	sendErr := s.sweepRequestSends(ctx)
 	st, err := s.settings(ctx)
+	errs := []error{sendErr, s.sweepInitialDeliveries(ctx, st)}
 	if err != nil {
-		return st, err
+		return st, errors.Join(append(errs, err)...)
 	}
-	errs := []error{s.sweepRequestSends(ctx, st)}
 	if st.DocuSealReady() {
 		errs = append(errs, s.sweepPDFs(ctx, st))
 	}
 	if st.DocumentsReady() {
-		errs = append(errs, s.sweepWaitingSigners(ctx, st), s.sweepReminders(ctx, st), s.sweepDocuments(ctx, st), s.sweepOutbox(ctx, st.RetryLimit))
+		errs = append(errs, s.sweepReminders(ctx, st), s.sweepDocuments(ctx, st), s.sweepOutbox(ctx, st.RetryLimit))
 	}
 	return st, errors.Join(errs...)
 }

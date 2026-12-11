@@ -2,6 +2,7 @@ package lawpaydocuseal
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
 	"net/url"
@@ -47,7 +48,8 @@ func (s *Server) applyDocument(ctx context.Context, st Settings, ev DocuSealEven
 		if signer == nil || g.State != "sent" {
 			return "ignored", g.ID, nil
 		}
-		res, err := s.c.DB.ExecContext(ctx, `UPDATE signers SET status = 'signed', signed_at = $2 WHERE id = $1 AND status IN ('waiting', 'sent')`,
+		res, err := s.c.DB.ExecContext(ctx, `UPDATE signers SET status = 'signed', signed_at = $2, initial_delivery_pending = false
+			WHERE id = $1 AND status IN ('waiting', 'sent')`,
 			signer.ID, at)
 		if err != nil {
 			return "", "", err
@@ -89,7 +91,7 @@ func (s *Server) applyDocument(ctx context.Context, st Settings, ev DocuSealEven
 		if n, _ := res.RowsAffected(); n != oneRow {
 			return "ignored", g.ID, nil
 		}
-		_, _ = s.c.DB.ExecContext(ctx, `UPDATE signers SET status = 'declined', declined_at = $2 WHERE id = $1`, signer.ID, at)
+		_, _ = s.c.DB.ExecContext(ctx, `UPDATE signers SET status = 'declined', declined_at = $2, initial_delivery_pending = false WHERE id = $1`, signer.ID, at)
 		s.stopSigners(ctx, g.ID, "declined")
 		s.ended(ctx, g, "signature.declined", signer.Role+" declined to sign "+g.Title, signer.Role+" declined to sign.")
 		return "applied", g.ID, nil
@@ -165,7 +167,8 @@ func requestLink(id string) string {
 }
 
 func (s *Server) stopReminder(ctx context.Context, signer, reason string) {
-	_, _ = s.c.DB.ExecContext(ctx, `UPDATE reminder_schedule SET stopped_at = $2, stop_reason = $3 WHERE signer_id = $1 AND stopped_at IS NULL`,
+	_, _ = s.c.DB.ExecContext(ctx, `UPDATE reminder_schedule SET stopped_at = COALESCE(stopped_at, $2), stop_reason = $3, delivery_pending_at = NULL
+		WHERE signer_id = $1 AND (stopped_at IS NULL OR delivery_pending_at IS NOT NULL)`,
 		signer, s.now(), reason)
 }
 
@@ -371,19 +374,20 @@ func (s *Server) sweepDocuments(ctx context.Context, st Settings) error {
 // its DocuSeal expiry has passed (MOD-SIG-06).
 func (s *Server) sweepReminders(ctx context.Context, st Settings) error {
 	now := s.now()
-	rows, err := s.c.DB.QueryContext(ctx, `SELECT m.signer_id, m.request_id, m.next_at FROM reminder_schedule m
-		WHERE m.stopped_at IS NULL AND m.next_at <= $1 ORDER BY m.next_at`, now)
+	rows, err := s.c.DB.QueryContext(ctx, `SELECT m.signer_id, m.request_id, m.next_at, m.delivery_pending_at FROM reminder_schedule m
+		WHERE m.delivery_pending_at IS NOT NULL OR (m.stopped_at IS NULL AND m.next_at <= $1) ORDER BY m.next_at`, now)
 	if err != nil {
 		return err
 	}
 	type due struct {
 		signer, signing string
 		at              time.Time
+		pending         sql.NullTime
 	}
 	var all []due
 	for rows.Next() {
 		var d due
-		if err := rows.Scan(&d.signer, &d.signing, &d.at); err != nil {
+		if err := rows.Scan(&d.signer, &d.signing, &d.at, &d.pending); err != nil {
 			rows.Close()
 			return err
 		}
@@ -417,18 +421,34 @@ func (s *Server) sweepReminders(ctx context.Context, st Settings) error {
 			s.stopReminder(ctx, d.signer, "expired")
 			continue
 		}
-		res, err := s.c.DB.ExecContext(ctx, `UPDATE reminder_schedule SET sent_count = sent_count + 1,
-			next_at = next_at + every_days * interval '1 day',
-			stopped_at = CASE WHEN sent_count + 1 >= max_count THEN $3::timestamptz END,
-			stop_reason = CASE WHEN sent_count + 1 >= max_count THEN 'max' ELSE '' END
-			WHERE signer_id = $1 AND next_at = $2 AND stopped_at IS NULL`, d.signer, d.at, now)
+		if sg.initialDeliveryPending {
+			continue
+		}
+		if !d.pending.Valid {
+			err := s.c.DB.QueryRowContext(ctx, `UPDATE reminder_schedule SET sent_count = sent_count + 1,
+				delivery_pending_at = next_at, next_at = next_at + every_days * interval '1 day',
+				stopped_at = CASE WHEN sent_count + 1 >= max_count THEN $3::timestamptz END,
+				stop_reason = CASE WHEN sent_count + 1 >= max_count THEN 'max' ELSE '' END
+				WHERE signer_id = $1 AND next_at = $2 AND stopped_at IS NULL AND delivery_pending_at IS NULL
+				RETURNING delivery_pending_at`, d.signer, d.at, now).Scan(&d.pending)
+			if errors.Is(err, errNoRows) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+		}
+		deliveryID := d.signer + "-reminder-" + d.pending.Time.UTC().Format(time.RFC3339Nano)
+		done, err := s.deliver(ctx, coreapi.Service, st, g, *sg, "reminder", deliveryID)
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n != oneRow {
-			continue
+		if done {
+			if _, err := s.c.DB.ExecContext(ctx, `UPDATE reminder_schedule SET delivery_pending_at = NULL
+				WHERE signer_id = $1 AND delivery_pending_at = $2`, d.signer, d.pending.Time); err != nil {
+				return err
+			}
 		}
-		s.deliver(ctx, coreapi.Service, st, g, *sg, "reminder")
 	}
 	return nil
 }

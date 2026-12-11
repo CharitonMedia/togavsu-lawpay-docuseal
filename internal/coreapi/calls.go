@@ -363,18 +363,21 @@ func (c *Client) StageFile(ctx context.Context, a Auth, matter, name, mediaType 
 
 // PublishFile publishes a staged upload. Core replays the same file for a published upload.
 func (c *Client) PublishFile(ctx context.Context, a Auth, upload, matter, name string, shared, attorneyOnly bool) (File, error) {
+	return c.PublishFileFor(ctx, a, upload, matter, name, "", shared, attorneyOnly)
+}
+
+// PublishFileFor can credit the staff user who requested a service publication.
+func (c *Client) PublishFileFor(ctx context.Context, a Auth, upload, matter, name, author string, shared, attorneyOnly bool) (File, error) {
 	var f File
 	publish := map[string]any{"upload_id": upload, "matter_id": matter, "name": name, "shared_with_client": shared}
 	if attorneyOnly {
 		publish["attorney_only"] = true
 	}
+	if author != "" {
+		publish["on_behalf_of_user_id"] = author
+	}
 	err := c.Do(ctx, http.MethodPost, "/api/v1/files", a, publish, &f)
 	return f, err
-}
-
-// ShareFile gives the client access to a matter file.
-func (c *Client) ShareFile(ctx context.Context, a Auth, id string) error {
-	return c.Do(ctx, http.MethodPatch, Path("/api/v1/files", id), a, map[string]bool{"shared_with_client": true}, nil)
 }
 
 // UnshareFile removes a matter file from client access.

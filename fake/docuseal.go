@@ -82,7 +82,7 @@ func (f *DocuSeal) CreateSubmission(ctx context.Context, r adapters.SubmissionRe
 		}
 		sid := f.id()
 		s.Submitters = append(s.Submitters, adapters.Submitter{ID: sid, Role: sub.Role, Status: "awaiting",
-			SigningURL: "https://docuseal.invalid/s/" + sid})
+			SigningURL: "https://docuseal.invalid/s/" + sid, ExternalID: sub.ExternalID})
 	}
 	f.subs[s.ID] = s
 	return *s, nil

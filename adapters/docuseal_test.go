@@ -156,6 +156,20 @@ func TestDocuSealAPIKeyOnRedirect(t *testing.T) {
 	}
 }
 
+func TestPinnedDocuSealArchiveRejectsOtherOrigin(t *testing.T) {
+	calls := 0
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		res := testResponse(r, http.StatusTemporaryRedirect, "")
+		res.Header.Set("Location", "https://other.example.com/api/submissions/123")
+		return res, nil
+	})}
+	d := NewDocuSealHTTP("https://sign.example.com", t.Name(), client).PinAPIOrigin()
+	if err := d.Archive(t.Context(), "123"); err == nil || calls != 1 {
+		t.Fatalf("archive followed an instance redirect: calls=%d, err=%v", calls, err)
+	}
+}
+
 func TestDocuSealPreservesRedirectRefusal(t *testing.T) {
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		resp := testResponse(r, http.StatusFound, "")

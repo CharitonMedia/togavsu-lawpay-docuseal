@@ -76,8 +76,10 @@ func (s *Server) openLink(signer, sealed string) (string, error) {
 // signingLink is the signer's DocuSeal signing link: the sealed copy, or else DocuSeal's
 // own answer for the submitter, sealed again for next time.
 func (s *Server) signingLink(ctx context.Context, st Settings, g Request, sg RequestSigner) (string, error) {
-	var sealed string
-	if err := s.c.DB.QueryRowContext(ctx, `SELECT signing_link_sealed FROM signers WHERE id = $1`, sg.ID).Scan(&sealed); err != nil {
+	var sealed, base, key string
+	if err := s.c.DB.QueryRowContext(ctx, `SELECT sg.signing_link_sealed, COALESCE(g.send_docuseal_base, ''),
+		COALESCE(g.send_docuseal_key_sealed, '') FROM signers sg JOIN document_requests g ON g.id = sg.request_id
+		WHERE sg.id = $1`, sg.ID).Scan(&sealed, &base, &key); err != nil {
 		return "", err
 	}
 	if link, err := s.openLink(sg.ID, sealed); err == nil && link != "" {
@@ -86,9 +88,23 @@ func (s *Server) signingLink(ctx context.Context, st Settings, g Request, sg Req
 	if g.submissionID == "" || sg.submitterID == "" {
 		return "", errNoLink
 	}
-	sub, err := s.docuseal(st).Submission(ctx, g.submissionID)
+	if base == "" && !st.DocumentsReady() {
+		return "", errNoLink
+	}
+	ds := s.docuseal(st)
+	if base != "" {
+		origin, err := s.requestDocuSeal(g.ID, base, key)
+		if err != nil {
+			return "", err
+		}
+		ds = origin
+	}
+	sub, err := ds.Submission(ctx, g.submissionID)
 	if err != nil {
 		return "", err
+	}
+	if base != "" && (sub.ID != g.submissionID || !sub.HasExternalID(g.ID)) {
+		return "", errNoLink
 	}
 	for _, x := range sub.Submitters {
 		if x.ID == sg.submitterID && x.SigningURL != "" {

@@ -6,6 +6,8 @@ import (
 	"database/sql/driver"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -50,10 +52,33 @@ func TestMarkRequestSentLostSQLResponse(t *testing.T) {
 	}
 }
 
+func TestMarkRequestSentLostWriteAndVerification(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	conn := &lostSendResult{committed: true, readErr: io.ErrUnexpectedEOF, disconnect: cancel}
+	db := sql.OpenDB(conn)
+	t.Cleanup(func() { _ = db.Close() })
+	s := New(Config{DB: db})
+
+	const id = "synthetic-request"
+	sent, err := s.markRequestSent(ctx, id, s.now(), time.Time{}, ReminderInput{})
+	if sent || !errors.Is(err, errSendOutcomeUnknown) {
+		t.Fatalf("committed write with lost verification: sent=%t, err=%v", sent, err)
+	}
+	resp := httptest.NewRecorder()
+	s.writeErr(resp, unknownRequestSend(true, id))
+	if resp.Code != http.StatusBadGateway || !strings.Contains(resp.Body.String(), "send_outcome_unknown") ||
+		!strings.Contains(resp.Body.String(), "same request body and Idempotency-Key") ||
+		!strings.Contains(resp.Body.String(), id) {
+		t.Fatalf("unknown outcome response: %d %s", resp.Code, resp.Body)
+	}
+}
+
 // lostSendResult simulates a connection loss after the final state write. The
 // next query can read the stored state on a new connection.
 type lostSendResult struct {
 	committed  bool
+	readErr    error
 	disconnect context.CancelFunc
 }
 
@@ -77,6 +102,9 @@ func (c *lostSendResult) QueryContext(ctx context.Context, query string, _ []dri
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if c.readErr != nil {
+		return nil, c.readErr
 	}
 	return &sentResultRow{sent: c.committed}, nil
 }

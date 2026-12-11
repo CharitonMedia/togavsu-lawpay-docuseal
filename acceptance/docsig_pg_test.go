@@ -42,6 +42,7 @@ type docOpts struct {
 	maxModuleConns int
 	afterCore      func(*http.Request, *http.Response) error
 	afterDocuSeal  func(*http.Request, *http.Response) error
+	otherDocuSeal  *fake.DocuSealServer
 }
 
 // textCall is one sms.send.v1 call the texting fixture took.
@@ -131,6 +132,9 @@ func (r routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			}
 			return res, err
 		}
+	}
+	if req.URL.Hostname() == otherDocuSealHost && r.d.opts.otherDocuSeal != nil {
+		return r.d.opts.otherDocuSeal.TransportFor(otherDocuSealHost).RoundTrip(req)
 	}
 	if req.Body != nil {
 		req.Body.Close()

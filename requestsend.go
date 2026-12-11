@@ -3,6 +3,7 @@ package lawpaydocuseal
 import (
 	"context"
 	"errors"
+	"net/http"
 	"time"
 
 	"github.com/CharitonMedia/togavsu-lawpay-docuseal/adapters"
@@ -21,7 +22,8 @@ func (s *Server) markRequestSent(ctx context.Context, id string, sentAt, expireA
 		exp = expireAt
 	}
 	res, err := s.c.DB.ExecContext(ctx, `UPDATE document_requests SET state = 'sent', sent_at = $2, expires_at = $3,
-		reminder_every = $4, reminder_max = $5, updated_at = $6, send_lease_until = NULL
+		reminder_every = $4, reminder_max = $5, updated_at = $6, send_lease_until = NULL,
+		send_create_pending = false, send_portal_upload_id = NULL
 		WHERE id = $1 AND state = 'sending' AND send_lease_until > clock_timestamp()`,
 		id, sentAt, exp, reminders.EveryDays, reminders.Max, s.now())
 	if err == nil {
@@ -38,10 +40,13 @@ func (s *Server) markRequestSent(ctx context.Context, id string, sentAt, expireA
 	defer cancel()
 	var sent bool
 	readErr := s.c.DB.QueryRowContext(verify, `SELECT sent_at IS NOT NULL FROM document_requests WHERE id = $1`, id).Scan(&sent)
-	if readErr == nil && sent {
+	if readErr != nil {
+		return false, errors.Join(errSendOutcomeUnknown, err, readErr)
+	}
+	if sent {
 		return true, nil
 	}
-	return false, errors.Join(err, readErr)
+	return false, err
 }
 
 // Legacy senders must be drained before upgrading. Their last update provides
@@ -56,35 +61,58 @@ func (s *Server) expireRequestSend(ctx context.Context, id string) error {
 	return err
 }
 
-// Claim cleanup in the database before touching either external system. A send
-// with a committed final update cannot be claimed, even if its response was lost.
-func (s *Server) failRequestSend(ctx context.Context, auth coreapi.Auth, ds adapters.DocuSeal, id, reason, submission string, cleanup, shareUncertain bool) {
-	_, err := s.c.DB.ExecContext(ctx, `UPDATE document_requests SET state = 'error',
-		last_error = CASE WHEN state = 'sending' THEN $2 ELSE last_error END, updated_at = $3,
-		send_cleanup_pending = send_cleanup_pending OR $4, send_share_uncertain = send_share_uncertain OR $6,
-		docuseal_submission_id = COALESCE(NULLIF($5, ''), docuseal_submission_id)
-		WHERE id = $1 AND (state = 'sending' OR (state = 'error' AND $5 <> ''))`,
-		id, reason, s.now(), cleanup, submission, shareUncertain)
-	if err == nil && cleanup {
-		err = s.cleanupRequestSend(ctx, auth, ds, id)
+var errSendOutcomeUnknown = errors.New("the send outcome could not be verified")
+
+func unknownRequestSend(keyed bool, id string) *appError {
+	message := "The send outcome is unknown. Check the original request before sending again."
+	if keyed {
+		message = "The send outcome is unknown. Replay the same request body and Idempotency-Key to check its status."
 	}
+	err := fail(http.StatusBadGateway, "send_outcome_unknown", message)
+	err.Extra = map[string]any{"request_id": id}
+	return err
+}
+
+// Claim the failure before reporting it or touching either external system.
+// A request with a committed final update cannot be claimed.
+func (s *Server) failRequestSend(ctx context.Context, auth coreapi.Auth, id, reason string, createRefused bool) (bool, error) {
+	var pending bool
+	err := s.c.DB.QueryRowContext(ctx, `UPDATE document_requests SET state = 'error',
+		last_error = CASE WHEN state = 'sending' THEN $2 ELSE last_error END,
+		updated_at = $3,
+		send_create_pending = send_create_pending AND NOT $4,
+		send_docuseal_key_sealed = CASE WHEN $4 THEN NULL ELSE send_docuseal_key_sealed END,
+		send_cleanup_pending = send_cleanup_pending OR (send_create_pending AND NOT $4) OR send_portal_upload_id IS NOT NULL
+		WHERE id = $1 AND state IN ('sending', 'error') AND sent_at IS NULL
+		RETURNING send_cleanup_pending`, id, reason, s.now(), createRefused).Scan(&pending)
 	if err != nil {
-		s.c.Logf("lawpay-docuseal: cleanup for request %s: %v", id, err)
+		return false, err
 	}
+	if pending {
+		if err := s.cleanupRequestSend(ctx, auth, id); err != nil {
+			return true, err
+		}
+	}
+	return true, nil
 }
 
 type failedSend struct {
-	matter, file, submission                    string
-	tagged, leaseExpired, keyed, shareUncertain bool
+	matter, title, file, upload, submission, base, sealed                 string
+	createPending, archiveStarted, leaseExpired, keyed, mayHavePortalCopy bool
 }
 
-func (s *Server) cleanupRequestSend(ctx context.Context, auth coreapi.Auth, ds adapters.DocuSeal, id string) error {
+func (s *Server) cleanupRequestSend(ctx context.Context, auth coreapi.Auth, id string) error {
 	var f failedSend
-	err := s.c.DB.QueryRowContext(ctx, `SELECT matter_id, COALESCE(sent_file_id, ''), COALESCE(docuseal_submission_id, ''),
-		send_tagged, send_lease_until IS NULL OR send_lease_until <= clock_timestamp(), send_share_uncertain,
-		EXISTS (SELECT 1 FROM api_request_keys WHERE request_id = $1)
+	err := s.c.DB.QueryRowContext(ctx, `SELECT matter_id, title, COALESCE(sent_file_id, ''),
+		COALESCE(send_portal_upload_id, ''), COALESCE(send_archive_id, docuseal_submission_id, ''),
+		COALESCE(send_docuseal_base, ''), COALESCE(send_docuseal_key_sealed, ''), send_create_pending,
+		send_archive_id IS NOT NULL, send_lease_until IS NULL OR send_lease_until <= clock_timestamp(),
+		EXISTS (SELECT 1 FROM api_request_keys WHERE request_id = $1),
+		EXISTS (SELECT 1 FROM signers WHERE request_id = $1 AND contact_id IS NOT NULL
+			AND deliver_by && ARRAY['portal', 'text']::text[])
 		FROM document_requests WHERE id = $1 AND state = 'error' AND send_cleanup_pending`, id).
-		Scan(&f.matter, &f.file, &f.submission, &f.tagged, &f.leaseExpired, &f.shareUncertain, &f.keyed)
+		Scan(&f.matter, &f.title, &f.file, &f.upload, &f.submission, &f.base, &f.sealed,
+			&f.createPending, &f.archiveStarted, &f.leaseExpired, &f.keyed, &f.mayHavePortalCopy)
 	if errors.Is(err, errNoRows) {
 		return nil
 	}
@@ -92,49 +120,155 @@ func (s *Server) cleanupRequestSend(ctx context.Context, auth coreapi.Auth, ds a
 		return err
 	}
 
-	var unshareErr, archiveErr error
-	if f.file != "" {
-		call, cancel := context.WithTimeout(ctx, sendCleanupCallLimit)
-		unshareErr = s.core.UnshareFile(call, auth, f.file)
-		cancel()
-	}
-	call, cancel := context.WithTimeout(ctx, sendCleanupCallLimit)
-	if f.submission == "" && f.tagged {
-		f.submission, archiveErr = ds.FindSubmission(call, id)
-	}
-	if archiveErr == nil && f.submission != "" {
-		archiveErr = ds.Archive(call, f.submission)
-		if adapters.DocuSealNotFound(archiveErr) {
+	portalErr := s.revokeFailedPortalCopy(ctx, auth, id, f)
+	archiveErr := s.archiveFailedSubmission(ctx, id, f)
+	if portalErr != nil || archiveErr != nil {
+		if errors.Is(portalErr, errPortalCopyUnverified) {
+			portalErr = nil
+		}
+		if errors.Is(archiveErr, errSubmissionUnverified) {
 			archiveErr = nil
 		}
+		return errors.Join(portalErr, archiveErr)
 	}
-	cancel()
 
-	if unshareErr != nil {
-		s.openException(ctx, exception{Kind: "portal_copy_shared", MatterID: f.matter, SigningID: id, TransactionID: f.file,
-			Detail: "The portal copy for a failed send could not be unshared. Check file " + f.file + " on the matter and remove client access."})
-	}
-	// A timed-out create or share can finish remotely. Check again after
-	// the lease expires if either operation's result is still uncertain.
-	waitingForCreate := f.tagged && f.submission == "" && !f.leaseExpired
-	waitingForShare := f.shareUncertain && !f.leaseExpired
-	if archiveErr != nil && !waitingForCreate {
-		detail := "The submission for a failed send could not be verified. Check DocuSeal for request " + id + "."
-		if f.submission != "" {
-			detail = "The submission for a failed send could not be archived. Archive it in DocuSeal."
-		}
-		s.openException(ctx, exception{Kind: "docuseal_orphan", MatterID: f.matter, SigningID: id, TransactionID: f.submission, Detail: detail})
-	}
-	if archiveErr != nil || unshareErr != nil || waitingForCreate || waitingForShare {
-		return errors.Join(archiveErr, unshareErr)
-	}
-	if !f.keyed && f.submission != "" {
+	if !f.keyed && (f.createPending || f.submission != "") {
 		return s.deleteArchivedRequest(ctx, id)
 	}
 	_, err = s.c.DB.ExecContext(ctx, `UPDATE document_requests SET send_cleanup_pending = false,
-		docuseal_submission_id = NULL, sent_file_id = NULL, audit_url = ''
-		WHERE id = $1 AND state = 'error'`, id)
+		docuseal_submission_id = NULL, sent_file_id = NULL, audit_url = '', send_archive_id = NULL,
+		send_docuseal_key_sealed = NULL WHERE id = $1 AND state = 'error'`, id)
 	return err
+}
+
+func portalCopyName(title string) string {
+	return title + " (sent for signature).pdf"
+}
+
+var errPortalCopyUnverified = errors.New("the portal copy could not be verified")
+
+func (s *Server) revokeFailedPortalCopy(ctx context.Context, auth coreapi.Auth, id string, f failedSend) error {
+	call, cancel := context.WithTimeout(ctx, sendCleanupCallLimit)
+	defer cancel()
+	var err error
+	switch {
+	case f.upload != "" && f.file == "":
+		// Core consumes an upload once. If rollback publishes first, any
+		// delayed shared publish replays the private file. If the sender
+		// published first, this returns that same file so we can unshare it.
+		auth = coreapi.Service
+		var file coreapi.File
+		file, err = s.core.PublishFile(call, auth, f.upload, f.matter, portalCopyName(f.title), false, false)
+		if err == nil {
+			f.file = file.ID
+			if f.file == "" {
+				err = errors.New("Core did not return the portal copy ID")
+			} else {
+				_, err = s.c.DB.ExecContext(call, `UPDATE document_requests SET sent_file_id = $2
+					WHERE id = $1 AND state = 'error' AND send_portal_upload_id = $3`, id, f.file, f.upload)
+			}
+		}
+	case f.file == "" && f.base == "" && f.mayHavePortalCopy:
+		err = errPortalCopyUnverified
+	}
+	if err == nil && f.file != "" {
+		if f.upload != "" {
+			auth = coreapi.Service
+		}
+		err = s.core.UnshareFile(call, auth, f.file)
+	}
+	if err != nil {
+		detail := "A portal copy for a failed send could not be verified. Check the matter for a shared copy of request " + id + " and remove client access."
+		if f.file != "" {
+			detail = "The portal copy for a failed send could not be unshared. Check file " + f.file + " on the matter and remove client access."
+		}
+		s.openException(ctx, exception{Kind: "portal_copy_shared", MatterID: f.matter, SigningID: id, TransactionID: f.file, Detail: detail})
+		return err
+	}
+	if f.upload != "" {
+		_, err = s.c.DB.ExecContext(ctx, `UPDATE document_requests SET send_portal_upload_id = NULL, sent_file_id = NULL
+			WHERE id = $1 AND state = 'error' AND send_portal_upload_id = $2`, id, f.upload)
+	}
+	return err
+}
+
+func (s *Server) requestDocuSealClient(st Settings) adapters.DocuSeal {
+	ds := s.docuseal(st)
+	if live, ok := ds.(*adapters.DocuSealHTTP); ok {
+		return live.PinAPIOrigin()
+	}
+	return ds
+}
+
+func (s *Server) requestDocuSeal(id, base, sealed string) (adapters.DocuSeal, error) {
+	if base == "" {
+		return nil, errSubmissionUnverified
+	}
+	key, err := s.openLink("docuseal request "+id, sealed)
+	if err != nil {
+		return nil, err
+	}
+	return s.requestDocuSealClient(Settings{DocuSealBase: base, DocuSealKey: key}), nil
+}
+
+var errSubmissionUnverified = errors.New("the DocuSeal submission could not be verified")
+
+func (s *Server) archiveFailedSubmission(ctx context.Context, id string, f failedSend) error {
+	if f.base != "" && !f.createPending {
+		return nil
+	}
+	call, cancel := context.WithTimeout(ctx, sendCleanupCallLimit)
+	defer cancel()
+	ds, err := s.requestDocuSeal(id, f.base, f.sealed)
+	if err == nil {
+		f.submission, err = s.verifyFailedSubmission(call, ds, id, f.submission, f.archiveStarted)
+		if err == nil && f.submission != "" {
+			err = ds.Archive(call, f.submission)
+			if adapters.DocuSealNotFound(err) {
+				err = nil
+			}
+		}
+	}
+	if err != nil && (f.leaseExpired || f.submission != "" || f.base == "") {
+		s.openException(ctx, exception{Kind: "docuseal_orphan", MatterID: f.matter, SigningID: id, TransactionID: f.submission,
+			Detail: "Check the DocuSeal instance used for request " + id + " and archive its submission if it exists."})
+	}
+	if err == nil {
+		_, err = s.c.DB.ExecContext(ctx, `UPDATE document_requests SET send_create_pending = false
+			WHERE id = $1 AND state = 'error'`, id)
+	}
+	return err
+}
+
+// Save a discovered ID before archiving so the next attempt can verify it even
+// if an archived submission no longer appears in the external ID search.
+func (s *Server) verifyFailedSubmission(ctx context.Context, ds adapters.DocuSeal, id, known string, archiveStarted bool) (string, error) {
+	if known == "" {
+		found, err := ds.FindSubmission(ctx, id)
+		if err != nil {
+			return "", err
+		}
+		if found == "" {
+			return "", errSubmissionUnverified
+		}
+		known = found
+	}
+	sub, err := ds.Submission(ctx, known)
+	if adapters.DocuSealNotFound(err) {
+		if archiveStarted {
+			return "", nil
+		}
+		return known, errSubmissionUnverified
+	}
+	if err != nil {
+		return known, err
+	}
+	if sub.ID != known || !sub.HasExternalID(id) {
+		return known, errSubmissionUnverified
+	}
+	_, err = s.c.DB.ExecContext(ctx, `UPDATE document_requests SET send_archive_id = $2
+		WHERE id = $1 AND state = 'error' AND send_cleanup_pending`, id, known)
+	return known, err
 }
 
 func (s *Server) recoverRequestReplay(ctx context.Context, a actor, g Request) (Request, error) {
@@ -153,10 +287,7 @@ func (s *Server) recoverRequestReplay(ctx context.Context, a actor, g Request) (
 	if pending {
 		cleanup, cancel := context.WithTimeout(ctx, sendCleanupLimit)
 		defer cancel()
-		st, err := s.settings(cleanup)
-		if err == nil && st.DocumentsReady() {
-			err = s.cleanupRequestSend(cleanup, a.auth, s.docuseal(st), g.ID)
-		}
+		err := s.cleanupRequestSend(cleanup, a.auth, g.ID)
 		if err != nil {
 			s.c.Logf("lawpay-docuseal: cleanup for request %s: %v", g.ID, err)
 		}
@@ -164,9 +295,9 @@ func (s *Server) recoverRequestReplay(ctx context.Context, a actor, g Request) (
 	return s.requestView(ctx, g.ID)
 }
 
-func (s *Server) sweepRequestSends(ctx context.Context, st Settings) error {
+func (s *Server) sweepRequestSends(ctx context.Context) error {
 	rows, err := s.c.DB.QueryContext(ctx, `SELECT id FROM document_requests WHERE
-		(`+staleSend+`) OR ($2 AND state = 'error' AND send_cleanup_pending)`, legacySendGrace.Microseconds(), st.DocumentsReady())
+		(`+staleSend+`) OR (state = 'error' AND send_cleanup_pending)`, legacySendGrace.Microseconds())
 	if err != nil {
 		return err
 	}
@@ -187,8 +318,8 @@ func (s *Server) sweepRequestSends(ctx context.Context, st Settings) error {
 	for _, id := range ids {
 		cleanup, cancel := context.WithTimeout(ctx, sendCleanupLimit)
 		err := s.expireRequestSend(cleanup, id)
-		if err == nil && st.DocumentsReady() {
-			err = s.cleanupRequestSend(cleanup, coreapi.Service, s.docuseal(st), id)
+		if err == nil {
+			err = s.cleanupRequestSend(cleanup, coreapi.Service, id)
 		}
 		cancel()
 		if err != nil {
@@ -198,9 +329,9 @@ func (s *Server) sweepRequestSends(ctx context.Context, st Settings) error {
 	return errors.Join(errs...)
 }
 
-func (s *Server) sweepWaitingSigners(ctx context.Context, st Settings) error {
+func (s *Server) sweepInitialDeliveries(ctx context.Context, st Settings) error {
 	rows, err := s.c.DB.QueryContext(ctx, `SELECT id FROM document_requests g WHERE state = 'sent' AND EXISTS (
-		SELECT 1 FROM signers sg WHERE sg.request_id = g.id AND sg.status = 'waiting' AND sg.sign_order = (
+		SELECT 1 FROM signers sg WHERE sg.request_id = g.id AND (sg.status = 'waiting' OR (sg.status = 'sent' AND sg.initial_delivery_pending)) AND sg.sign_order = (
 			SELECT min(sign_order) FROM signers WHERE request_id = g.id AND status IN ('waiting', 'sent')))`)
 	if err != nil {
 		return err

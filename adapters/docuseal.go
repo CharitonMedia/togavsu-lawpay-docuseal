@@ -121,7 +121,17 @@ type Submission struct {
 
 // Submitter is one signer on a submission. SigningURL is DocuSeal's signing page for them.
 type Submitter struct {
-	ID, Role, Status, SigningURL string
+	ID, Role, Status, SigningURL, ExternalID string
+}
+
+// HasExternalID reports whether one of the submitters carries the request ID.
+func (s Submission) HasExternalID(id string) bool {
+	for _, sub := range s.Submitters {
+		if sub.ExternalID == id {
+			return true
+		}
+	}
+	return false
 }
 
 // Completed reports whether DocuSeal shows the submission completed: its own status, or
@@ -178,6 +188,7 @@ func DocuSealCreateRefused(err error) bool {
 type DocuSealHTTP struct {
 	Base, APIKey string
 	HTTP         *http.Client
+	pinAPIOrigin bool
 	// Logf logs download refusals without document URLs or credentials.
 	Logf func(format string, args ...any)
 }
@@ -188,6 +199,14 @@ func NewDocuSealHTTP(base, key string, c *http.Client) *DocuSealHTTP {
 		c = http.DefaultClient
 	}
 	return &DocuSealHTTP{Base: strings.TrimRight(base, "/"), APIKey: key, HTTP: c}
+}
+
+// PinAPIOrigin keeps API calls on the instance that created the request.
+// Document downloads still use the configured download rules.
+func (d *DocuSealHTTP) PinAPIOrigin() *DocuSealHTTP {
+	pinned := *d
+	pinned.pinAPIOrigin = true
+	return &pinned
 }
 
 func (d *DocuSealHTTP) raw(ctx context.Context, method, target string, body any) ([]byte, error) {
@@ -274,6 +293,9 @@ func (d *DocuSealHTTP) request(ctx context.Context, method, target string, body 
 			if err := d.checkDownloadURL(r.URL); err != nil {
 				return err
 			}
+		} else if d.pinAPIOrigin && (r.URL.Scheme != via[zero].URL.Scheme ||
+			!strings.EqualFold(r.URL.Host, via[zero].URL.Host)) {
+			return errors.New("docuseal: API redirect left the originating instance")
 		}
 		setAuth(r)
 		if d.HTTP.CheckRedirect != nil {
@@ -311,6 +333,7 @@ type dsSubmitter struct {
 	ID           json.Number `json:"id"`
 	SubmissionID json.Number `json:"submission_id"`
 	Role         string      `json:"role"`
+	ExternalID   string      `json:"external_id"`
 	Status       string      `json:"status"`
 	EmbedSrc     string      `json:"embed_src"`
 	Slug         string      `json:"slug"`
@@ -334,7 +357,7 @@ func (s dsSubmission) submission() Submission {
 		out.ExpireAt = t
 	}
 	for _, sub := range s.Submitters {
-		out.Submitters = append(out.Submitters, Submitter{ID: sub.ID.String(), Role: sub.Role, Status: sub.Status, SigningURL: sub.EmbedSrc})
+		out.Submitters = append(out.Submitters, Submitter{ID: sub.ID.String(), Role: sub.Role, Status: sub.Status, SigningURL: sub.EmbedSrc, ExternalID: sub.ExternalID})
 	}
 	return out
 }

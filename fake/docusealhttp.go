@@ -96,11 +96,16 @@ func (f *DocuSealServer) BaseURL() string { return "https://" + Host }
 // Transport reaches the fake for Host only and refuses every other host, so a test
 // built on it can't reach the network.
 func (f *DocuSealServer) Transport() http.RoundTripper {
+	return f.TransportFor(Host)
+}
+
+// TransportFor binds an alternate fixture hostname to this server.
+func (f *DocuSealServer) TransportFor(hostname string) http.RoundTripper {
 	base := f.srv.Client().Transport.(*http.Transport).Clone()
 	addr := f.srv.Listener.Addr().String()
 	base.DialContext = func(ctx context.Context, network, target string) (net.Conn, error) {
 		host, _, err := net.SplitHostPort(target)
-		if err != nil || host != Host {
+		if err != nil || host != hostname {
 			return nil, errors.New("fake docuseal: refused a connection to " + target)
 		}
 		var d net.Dialer

@@ -739,7 +739,7 @@
       "name": "Idempotency-Key",
       "in": "header",
       "required": false,
-      "description": "A retry by the same user with the same key, request body, and effective matter returns the original request in its current state, without sending it again. To try again after a failed send, use a new key.",
+      "description": "A retry by the same user with the same key, request body, and effective matter returns the original request in its current state, without sending it again. If the outcome is unknown, replay the same key and body. Use a new key only to start another send after confirming that the original failed.",
       "schema": {
        "type": "string"
       }
@@ -788,6 +788,16 @@
      },
      "422": {
       "description": "The Idempotency-Key was already used with a different request body or matter (idempotency_key_reused), or the request failed validation (validation_failed).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "502": {
+      "description": "The send failed or its outcome could not be verified. Error code send_outcome_unknown includes the original request ID. Replay the same Idempotency-Key and request body to check its status.",
       "content": {
        "application/json": {
         "schema": {
@@ -951,6 +961,10 @@
      },
      "message": {
       "type": "string"
+     },
+     "request_id": {
+      "type": "string",
+      "description": "The original request ID when the send outcome is unknown."
      },
      "fields": {
       "type": "array",

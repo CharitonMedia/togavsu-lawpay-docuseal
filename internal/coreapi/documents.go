@@ -19,6 +19,7 @@ type FileInfo struct {
 	Name             string  `json:"name"`
 	Extension        string  `json:"extension"`
 	Status           *string `json:"status"`
+	TrashedAt        *string `json:"trashed_at"`
 	SharedWithClient bool    `json:"shared_with_client"`
 	AttorneyOnly     bool    `json:"attorney_only"`
 	CurrentVersionID string  `json:"current_version_id"`
@@ -55,29 +56,33 @@ func (c *Client) MatterFiles(ctx context.Context, a Auth, matter string) ([]File
 	return p.Data, err
 }
 
-// FindMatterFile returns a live file with this exact name.
-func (c *Client) FindMatterFile(ctx context.Context, a Auth, matter, name string) (FileInfo, error) {
-	q := url.Values{"matter_id": {matter}, "q": {name}}
-	for {
-		var out struct {
-			Data []FileInfo `json:"data"`
-			Page struct {
-				Next string `json:"next_cursor"`
-			} `json:"page"`
+// FileLink is a relationship reported by Core for a file.
+type FileLink struct {
+	From         string `json:"from_file_id"`
+	To           string `json:"to_file_id"`
+	Relationship string `json:"relationship"`
+}
+
+func (c *Client) FileLinks(ctx context.Context, a Auth, id string) ([]FileLink, error) {
+	var out page[FileLink]
+	err := c.Do(ctx, http.MethodGet, Path("/api/v1/files", id, "links"), a, nil, &out)
+	return out.Data, err
+}
+
+// OriginalVersion returns the first version if it was created by the given operation.
+func (c *Client) OriginalVersion(ctx context.Context, a Auth, id, how string) (string, error) {
+	var out page[struct {
+		ID     string `json:"id"`
+		How    string `json:"how"`
+		Number int    `json:"number"`
+	}]
+	err := c.Do(ctx, http.MethodGet, Path("/api/v1/files", id, "versions"), a, nil, &out)
+	for _, version := range out.Data {
+		if version.Number == one && version.How == how {
+			return version.ID, err
 		}
-		if err := c.Do(ctx, http.MethodGet, "/api/v1/files?"+q.Encode(), a, nil, &out); err != nil {
-			return FileInfo{}, err
-		}
-		for _, file := range out.Data {
-			if file.Name == name {
-				return file, nil
-			}
-		}
-		if out.Page.Next == "" {
-			return FileInfo{}, nil
-		}
-		q.Set("cursor", out.Page.Next)
 	}
+	return "", err
 }
 
 // TrashFile removes a temporary file from the matter's active files.
