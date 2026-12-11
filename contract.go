@@ -116,13 +116,12 @@ func (s *Server) contractHook(w http.ResponseWriter, r *http.Request) {
 	if n == noRows {
 		var stored []byte
 		var at time.Time
-		var linked, state string
+		var linked string
 		err := s.c.DB.QueryRowContext(ctx, `SELECT CASE WHEN response #>> '{result,status}' = 'sending'
 			THEN jsonb_set(response, '{result,status}', '"sent"') ELSE response END,
-			c.created_at, COALESCE(c.document_request_id, ''), COALESCE(g.state, '') FROM contract_requests c
-			LEFT JOIN document_requests g ON g.id = c.document_request_id
+			c.created_at, COALESCE(c.document_request_id, '') FROM contract_requests c
 			WHERE c.consumer = $1 AND c.operation = $2 AND c.request_id = $3`, sender, op, env.RequestID).
-			Scan(&stored, &at, &linked, &state)
+			Scan(&stored, &at, &linked)
 		switch {
 		case err != nil:
 			writeJSON(w, http.StatusOK, contractAnswer{Error: &contractError{Code: "unavailable", Message: "Try again."}})
@@ -132,8 +131,17 @@ func (s *Server) contractHook(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusOK, contractAnswer{Error: contractErr(err)})
 				return
 			}
+			g, err := s.requestView(ctx, linked)
+			if err != nil {
+				writeJSON(w, http.StatusOK, contractAnswer{Error: contractErr(err)})
+				return
+			}
+			if g.State == "error" {
+				writeJSON(w, http.StatusOK, contractAnswer{Error: &contractError{Code: "unavailable", Message: g.LastError}})
+				return
+			}
 			if strings.TrimSpace(string(stored)) == "null" {
-				if state == "sending" {
+				if g.State == "sending" {
 					writeJSON(w, http.StatusOK, contractAnswer{Error: &contractError{Code: "unavailable", Message: "This request is still being handled. Try again shortly."}})
 					return
 				}
@@ -371,8 +379,8 @@ func contractCreated(id string) map[string]any {
 	return map[string]any{"signature_request_id": id, "status": "sent"}
 }
 
-// contractRequest reads a request the consumer created.
-func (s *Server) contractRequest(ctx context.Context, a actor, id string) (Request, error) {
+// contractOwnedRequest checks ownership without reconciling a pending dispatch.
+func (s *Server) contractOwnedRequest(ctx context.Context, a actor, id string) (Request, error) {
 	g, found, err := s.requestByID(ctx, id)
 	if err != nil {
 		return g, err
@@ -380,10 +388,15 @@ func (s *Server) contractRequest(ctx context.Context, a actor, id string) (Reque
 	if !found || g.consumer != a.consumer {
 		return g, errNotFound
 	}
-	if a.auth.Context != "" {
+	return g, nil
+}
+
+func (s *Server) contractRequest(ctx context.Context, a actor, id string) (Request, error) {
+	g, err := s.contractOwnedRequest(ctx, a, id)
+	if err == nil && a.auth.Context != "" {
 		return s.GetRequest(ctx, a, id)
 	}
-	return g, nil
+	return g, err
 }
 
 // contractStatusOf is the contract's status: expired and errored requests read voided,
@@ -412,7 +425,7 @@ func (s *Server) contractStatus(ctx context.Context, a actor, id string) (any, e
 }
 
 func (s *Server) contractVoid(ctx context.Context, a actor, in contractCreate) (any, error) {
-	g, err := s.contractRequest(ctx, a, in.SignatureRequestID)
+	g, err := s.contractOwnedRequest(ctx, a, in.SignatureRequestID)
 	if err != nil {
 		return nil, err
 	}
@@ -420,6 +433,9 @@ func (s *Server) contractVoid(ctx context.Context, a actor, in contractCreate) (
 		a.roles = []string{"staff"}
 	}
 	if _, err := s.VoidRequest(ctx, a, g.ID, in.Reason); err != nil {
+		if err == errVoidBusy {
+			return nil, fail(http.StatusServiceUnavailable, "request_busy", errVoidBusy.Message)
+		}
 		return nil, err
 	}
 	return map[string]any{"status": "voided"}, nil

@@ -489,6 +489,9 @@ func TestCoreDocSigRequestIdempotencySentAcknowledgment(t *testing.T) {
 			if subs := d.docuseal().Submissions(); len(subs) != 1 || subs[0].Archived != (mode == "voided") || sentWrites.Load() != 1 {
 				t.Fatalf("submissions after lost sent acknowledgment: %+v, sent writes %d", subs, sentWrites.Load())
 			}
+			if mode == "voided" && d.mailsWith(d.avery, "Sign here:") != 0 {
+				t.Fatal("the send invited a signer after the request was voided")
+			}
 		})
 	}
 }

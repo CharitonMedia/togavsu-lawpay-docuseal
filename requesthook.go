@@ -283,8 +283,14 @@ func (s *Server) stopReminder(ctx context.Context, signer, reason string) {
 
 // complete moves a request everyone signed to processing and files its documents.
 func (s *Server) complete(ctx context.Context, st Settings, id string, at time.Time) error {
+	return s.completeRequestFromState(ctx, st, id, at, "sent", "")
+}
+
+func (s *Server) completeRequestFromState(ctx context.Context, st Settings, id string, at time.Time, state, submission string) error {
 	res, err := s.c.DB.ExecContext(ctx, `UPDATE document_requests SET state = 'processing_post_execution', executed_at = $2, last_action_by = 'webhook',
-		updated_at = $3 WHERE id = $1 AND state = 'sent'`, id, at, s.now())
+		updated_at = $3, prior_state = NULL, voided_at = NULL, void_reason = '', void_submission_id = NULL,
+		docuseal_submission_id = COALESCE(NULLIF($5, ''), docuseal_submission_id)
+		WHERE id = $1 AND state = $4`, id, at, s.now(), state, submission)
 	if err != nil {
 		return err
 	}
@@ -309,7 +315,7 @@ func (s *Server) complete(ctx context.Context, st Settings, id string, at time.T
 // the same signer's event twice.
 func (s *Server) reconcileSigners(ctx context.Context, id string, at time.Time) error {
 	rows, err := s.c.DB.QueryContext(ctx, `UPDATE signers SET status = 'signed', signed_at = COALESCE(signed_at, $2)
-		WHERE request_id = $1 AND status IN ('waiting', 'sent') RETURNING id`, id, at)
+		WHERE request_id = $1 AND status IN ('waiting', 'sent', 'stopped') RETURNING id`, id, at)
 	if err != nil {
 		return err
 	}

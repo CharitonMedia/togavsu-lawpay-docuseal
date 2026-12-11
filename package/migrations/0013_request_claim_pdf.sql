@@ -27,7 +27,14 @@ ALTER TABLE document_requests ADD COLUMN audit_upload_id TEXT;
 -- A NULL marker belongs to the earlier schema. Started rows from that
 -- schema may already have made their POST.
 ALTER TABLE document_request_dispatches ADD COLUMN create_attempted BOOLEAN;
-ALTER TABLE document_request_dispatches ADD COLUMN create_payload JSONB;
+-- Source references and signing options only. Read the source and recipients
+-- from Core under a fresh viewer context when a create needs to resume.
+ALTER TABLE document_request_dispatches ADD COLUMN create_options JSONB;
+
+ALTER TABLE document_requests ADD COLUMN sent_event_pending BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE document_requests ADD COLUMN docuseal_base_url TEXT;
+ALTER TABLE document_requests ADD COLUMN void_submission_id TEXT;
+CREATE INDEX document_requests_voiding ON document_requests (id) WHERE state = 'voiding';
 
 CREATE INDEX document_requests_contract_key ON document_requests (consumer_module, consumer_request_id)
   WHERE consumer_module <> '';

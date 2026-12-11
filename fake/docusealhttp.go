@@ -117,7 +117,7 @@ func (f *DocuSealServer) AddTemplate(name string, roles []string, fields []adapt
 	defer f.mu.Unlock()
 	f.seq++
 	id := int64(tenThousand + f.seq)
-	f.templates[id] = &adapters.Template{ID: id, Name: name, Roles: roles, Fields: fields}
+	f.templates[id] = &adapters.Template{ID: id, Name: name, Roles: roles, Fields: fields, UpdatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
 	return id
 }
 
@@ -252,7 +252,7 @@ func templateJSON(t *adapters.Template) map[string]any {
 	for _, fl := range t.Fields {
 		fields = append(fields, map[string]any{"name": fl.Name, "type": fl.Type, "submitter_uuid": uuid[fl.Role], "required": true})
 	}
-	return map[string]any{"id": t.ID, "name": t.Name, "submitters": subs, "fields": fields, "documents": []any{}}
+	return map[string]any{"id": t.ID, "name": t.Name, "updated_at": t.UpdatedAt, "submitters": subs, "fields": fields, "documents": []any{}}
 }
 
 func (f *DocuSealServer) listTemplates(w http.ResponseWriter, r *http.Request) {

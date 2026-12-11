@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -22,15 +23,24 @@ type requestDispatch struct {
 	expires                               sql.NullTime
 	every, most                           int
 	started, attempted                    bool
-	payload                               dispatchPayload
+	options                               dispatchOptions
 	lock                                  *sql.Conn
 }
 
-// The prepared document and recipients survive a process restart before the POST.
+// Only the source references and signing options survive a process restart.
+type dispatchOptions struct {
+	PDFFileID            string                 `json:"pdf_file_id,omitempty"`
+	PDFVersionID         string                 `json:"pdf_version_id,omitempty"`
+	PDFName              string                 `json:"pdf_name,omitempty"`
+	Fields               []adapters.PlacedField `json:"fields,omitempty"`
+	TemplateMapID        string                 `json:"template_map_id,omitempty"`
+	TemplateUpdatedAt    string                 `json:"template_updated_at,omitempty"`
+	TemplateMapUpdatedAt time.Time              `json:"template_map_updated_at,omitzero"`
+}
+
 type dispatchPayload struct {
-	Template          *adapters.SubmissionRequest
-	TemplateUpdatedAt string
-	PDF               *adapters.PDFRequest
+	template *adapters.SubmissionRequest
+	pdf      *adapters.PDFRequest
 }
 
 type sentRequestOutcome struct {
@@ -46,12 +56,12 @@ type sentRequestSigner struct {
 func (d *requestDispatch) externalID() string { return ID + ":" + d.id }
 
 func (d *requestDispatch) insert(ctx context.Context, tx *sql.Tx) error {
-	raw, err := json.Marshal(d.payload)
+	raw, err := json.Marshal(d.options)
 	if err != nil {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO document_request_dispatches
-		(request_id, docuseal_base_url, sent_at, expires_at, reminder_every, reminder_max, create_payload, create_attempted)
+		(request_id, docuseal_base_url, sent_at, expires_at, reminder_every, reminder_max, create_options, create_attempted)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, false)`, d.id, d.base, d.sentAt, d.expires, d.every, d.most, raw)
 	return err
 }
@@ -79,22 +89,156 @@ func (d *requestDispatch) start(ctx context.Context, db *sql.DB) (bool, error) {
 	return allowed, readErr
 }
 
-// DocuSeal's external ID lets us find a create whose response was lost. An
-// empty lookup alone cannot establish that an attempted POST will never land.
 func (d *requestDispatch) markCreateAttempted(ctx context.Context) error {
-	var id string
-	return d.lock.QueryRowContext(ctx, `UPDATE document_request_dispatches
-		SET create_attempted = true, create_payload = NULL
-		WHERE request_id = $1 AND started AND NOT create_attempted AND create_payload IS NOT NULL
-		AND EXISTS (SELECT 1 FROM document_requests WHERE id = $1 AND `+dispatchCanSettle+`)
-		RETURNING request_id`, d.id).Scan(&id)
+	const eligible = `request_id = $1 AND started AND create_options IS NOT NULL
+		AND EXISTS (SELECT 1 FROM document_requests WHERE id = $1 AND ` + dispatchCanSettle + `)
+		AND NOT EXISTS (SELECT 1 FROM document_request_failures WHERE request_id = $1)`
+	res, err := d.lock.ExecContext(ctx, `UPDATE document_request_dispatches
+		SET create_attempted = true WHERE `+eligible, d.id)
+	if err == nil {
+		if n, countErr := res.RowsAffected(); countErr == nil && n == oneRow {
+			return nil
+		}
+		err = errNoRows
+	}
+	// Only the session holding the advisory lock can confirm an ambiguous
+	// update and continue. A disconnected session leaves recovery to a follower.
+	var attempted bool
+	if readErr := d.lock.QueryRowContext(ctx, `SELECT create_attempted FROM document_request_dispatches
+		WHERE `+eligible, d.id).Scan(&attempted); readErr == nil && attempted {
+		return nil
+	}
+	return err
 }
 
-func (d *requestDispatch) create(ctx context.Context, ds adapters.DocuSeal) (adapters.Submission, error) {
-	if d.payload.Template != nil {
-		return ds.CreateSubmission(ctx, *d.payload.Template)
+func (d *requestDispatch) prepare(order string, signers []resolvedSigner, tm TemplateMap, tpl adapters.Template,
+	values map[string]string, pdf []byte) dispatchPayload {
+	dsOrder := "random"
+	if order == orderInOrder && distinctOrders(signers) {
+		dsOrder = "preserved"
 	}
-	return ds.CreateFromPDF(ctx, *d.payload.PDF)
+	sorted := append([]resolvedSigner(nil), signers...)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Order < sorted[j].Order })
+	subs := make([]adapters.SubmitterRequest, 0, len(sorted))
+	for _, sg := range sorted {
+		sr := adapters.SubmitterRequest{Role: sg.Role, Name: sg.name, Email: sg.email, Phone: sg.phone}
+		for _, fm := range tm.FieldMap {
+			if v := values[fm.Token]; v != "" && fieldRole(tpl, fm.Field, sorted) == sg.Role {
+				sr.Fields = append(sr.Fields, adapters.Field{Name: fm.Field, Value: v})
+			}
+		}
+		subs = append(subs, sr)
+	}
+	subs[zero].ExternalID = d.externalID()
+	if d.options.TemplateMapID != "" {
+		return dispatchPayload{template: &adapters.SubmissionRequest{TemplateID: tm.DocuSealTemplateID,
+			ExpireAt: d.expires.Time, Submitters: subs, Order: dsOrder}}
+	}
+	return dispatchPayload{pdf: &adapters.PDFRequest{Name: d.options.PDFName, File: pdf, Fields: d.options.Fields,
+		Submitters: subs, ExpireAt: d.expires.Time, Order: dsOrder}}
+}
+
+func (p dispatchPayload) create(ctx context.Context, ds adapters.DocuSeal) (adapters.Submission, error) {
+	if p.template != nil {
+		return ds.CreateSubmission(ctx, *p.template)
+	}
+	return ds.CreateFromPDF(ctx, *p.pdf)
+}
+
+func (s *Server) checkDispatchSource(ctx context.Context, auth coreapi.Auth, g Request, opts dispatchOptions) error {
+	_, err := s.openSigningMatter(ctx, auth, g.MatterID)
+	if err != nil || g.FileID == "" {
+		return err
+	}
+	checkFile := func(id string) error {
+		f, err := s.core.GetFileInfo(ctx, auth, id)
+		if err != nil {
+			return notFoundAs(err)
+		}
+		if f.Matter() != g.MatterID || f.TrashedAt != nil {
+			return invalidInput("file_not_signable", "The saved file is no longer available on this matter.", "file_id")
+		}
+		return nil
+	}
+	if err := checkFile(g.FileID); err != nil {
+		return err
+	}
+	if opts.PDFFileID != g.FileID {
+		return checkFile(opts.PDFFileID)
+	}
+	return nil
+}
+
+func (s *Server) prepareDispatchRetry(ctx context.Context, auth coreapi.Auth, ds adapters.DocuSeal, d *requestDispatch,
+	g Request) (dispatchPayload, error) {
+	m, err := s.openSigningMatter(ctx, auth, g.MatterID)
+	if err != nil {
+		return dispatchPayload{}, err
+	}
+	a := actor{auth: auth}
+	input := make([]SignerInput, len(g.Signers))
+	for i, sg := range g.Signers {
+		input[i] = SignerInput{Role: sg.Role, ContactID: sg.ContactID, UserID: sg.UserID,
+			DeliverBy: sg.DeliverBy, PhoneE164: sg.textTo, Order: sg.Order}
+	}
+	signers, err := s.resolveSigners(ctx, a, m, input, g.Order)
+	if err != nil {
+		return dispatchPayload{}, err
+	}
+	var tm TemplateMap
+	var tpl adapters.Template
+	var values map[string]string
+	var pdf []byte
+	if g.Source == "template" {
+		tm, err = s.templateMapFor(ctx, d.options.TemplateMapID, zero)
+		if err != nil {
+			return dispatchPayload{}, err
+		}
+		versionChanged := invalidInput("template_changed", "The saved DocuSeal template version could not be confirmed. You can void this request and send it again.")
+		if g.DocuSealTemplateID == nil || tm.DocuSealTemplateID != *g.DocuSealTemplateID ||
+			!tm.UpdatedAt.Equal(d.options.TemplateMapUpdatedAt) || d.options.TemplateUpdatedAt == "" {
+			return dispatchPayload{}, versionChanged
+		}
+		tpl, err = ds.TemplateDetail(ctx, tm.DocuSealTemplateID)
+		if err != nil {
+			return dispatchPayload{}, err
+		}
+		if tpl.UpdatedAt != d.options.TemplateUpdatedAt {
+			return dispatchPayload{}, versionChanged
+		}
+		if err := matchTemplate(tm, tpl, signers); err != nil {
+			return dispatchPayload{}, err
+		}
+		if len(tm.FieldMap) != zero {
+			values, err = s.tokenValues(ctx, a, m, signers, d.sentAt)
+			if err != nil {
+				return dispatchPayload{}, err
+			}
+		}
+	} else {
+		if d.options.PDFFileID == "" || d.options.PDFVersionID == "" {
+			return dispatchPayload{}, invalidInput("file_not_signable", "The saved PDF version is unavailable.", "file_id")
+		}
+		f := coreapi.FileInfo{ID: d.options.PDFFileID, CurrentVersionID: d.options.PDFVersionID}
+		pdf, _, err = s.readSignablePDF(ctx, a, f)
+		if err != nil {
+			return dispatchPayload{}, err
+		}
+	}
+	return d.prepare(g.Order, signers, tm, tpl, values, pdf), nil
+}
+
+func dispatchPreparationFailure(err error) string {
+	switch asAppError(err).Code {
+	case "matter_closed":
+		return "This matter is closed, so nothing on it can be sent for signature."
+	case "not_found", "forbidden":
+		return "The saved file or matter was not found for the sender."
+	case "template_changed":
+		return "The saved DocuSeal template version could not be confirmed. You can void this request and send it again."
+	default:
+		return "The saved document or signer information is unavailable. Check the request and try again."
+	}
 }
 
 func (s *Server) markDispatchPending(ctx context.Context, id string) error {
@@ -160,7 +304,7 @@ func (s *Server) finishDispatch(ctx context.Context, auth coreapi.Auth, st Setti
 	}
 	if d.submissionID == "" {
 		save := func(ctx context.Context) error {
-			_, err := s.c.DB.ExecContext(ctx, `UPDATE document_request_dispatches SET submission_id = $2, create_payload = NULL
+			_, err := s.c.DB.ExecContext(ctx, `UPDATE document_request_dispatches SET submission_id = $2, create_options = NULL
 				WHERE request_id = $1`, d.id, sub.ID)
 			return err
 		}
@@ -435,11 +579,6 @@ func (s *Server) applySentOutcome(ctx context.Context, auth coreapi.Auth, st Set
 				if auth.Context == "" {
 					return errDispatchNeedsSender
 				}
-				eventAuth := auth
-				eventAuth.Idempotency = "lpds-signature-sent-" + g.ID
-				if err := s.core.Event(ctx, eventAuth, "signature.sent", "signature_request", g.ID, g.MatterID, g.Title+" sent for signature", false); err != nil {
-					return err
-				}
 				if err := s.sendNext(ctx, auth, st, g); err != nil {
 					return err
 				}
@@ -449,6 +588,27 @@ func (s *Server) applySentOutcome(ctx context.Context, auth coreapi.Auth, st Set
 	}
 	s.deleteDispatch(ctx, d.id, invitationsSettled)
 	return nil
+}
+
+func (s *Server) flushRequestSentEvent(ctx context.Context, auth coreapi.Auth, sender, id string) error {
+	if auth.Context == "" || sender == "" {
+		return nil
+	}
+	var matter, title string
+	err := s.c.DB.QueryRowContext(ctx, `SELECT matter_id, title FROM document_requests
+		WHERE id = $1 AND sent_by = $2 AND sent_event_pending`, id, sender).Scan(&matter, &title)
+	if errors.Is(err, errNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	auth.Idempotency = "lpds-signature-sent-" + id
+	if err := s.core.Event(ctx, auth, "signature.sent", "signature_request", id, matter, title+" sent for signature", false); err != nil {
+		return err
+	}
+	_, err = s.c.DB.ExecContext(ctx, `UPDATE document_requests SET sent_event_pending = false WHERE id = $1`, id)
+	return err
 }
 
 func (s *Server) markRequestSent(ctx context.Context, id string, sentAt time.Time, expiresAt sql.NullTime, every, most int) (string, error) {
@@ -472,7 +632,7 @@ func (s *Server) markRequestSent(ctx context.Context, id string, sentAt time.Tim
 				return nil
 			}
 		}
-		res, err := s.c.DB.ExecContext(ctx, `UPDATE document_requests SET state = 'sent', sent_at = $3, expires_at = $4,
+		res, err := s.c.DB.ExecContext(ctx, `UPDATE document_requests SET state = 'sent', sent_at = $3, expires_at = $4, sent_event_pending = true,
 			reminder_every = $5, reminder_max = $6, updated_at = $2, last_error = '', dispatch_unconfirmed = false, dispatch_pending = false
 			WHERE id = $1 AND `+dispatchCanSettle+`
 			AND NOT EXISTS (SELECT 1 FROM document_request_failures WHERE request_id = $1)`,
@@ -524,9 +684,8 @@ func (s *Server) storeDispatchLinks(ctx context.Context, id string, out sentRequ
 	return tx.Commit()
 }
 
-// A rejected void can restore sent while another worker is deciding whether
-// to clear the dispatch. Only a worker that settled the invitations can
-// remove it from an open request.
+// Keep dispatches with invitations outstanding or an unconfirmed create that
+// could still appear in DocuSeal after a void.
 func (s *Server) deleteDispatch(ctx context.Context, id string, invitationsSettled bool) {
 	if _, err := s.c.DB.ExecContext(ctx, `DELETE FROM document_request_dispatches d USING document_requests r
 		WHERE d.request_id = $1 AND r.id = d.request_id AND r.state <> 'voiding'
@@ -537,10 +696,18 @@ func (s *Server) deleteDispatch(ctx context.Context, id string, invitationsSettl
 }
 
 func (s *Server) reconcileRequestDispatch(ctx context.Context, id string, fresh actor) error {
+	err := s.reconcileDispatch(ctx, id, fresh)
+	if fresh.canEdit() {
+		err = errors.Join(err, s.flushRequestSentEvent(ctx, fresh.auth, fresh.userID, id))
+	}
+	return err
+}
+
+func (s *Server) reconcileDispatch(ctx context.Context, id string, fresh actor) error {
 	d := requestDispatch{id: id}
-	// Legacy requests and failed requests whose dispatch is finished need no lock.
 	var exists bool
-	if err := s.c.DB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM document_request_dispatches WHERE request_id = $1)`, id).Scan(&exists); err != nil || !exists {
+	if err := s.c.DB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM document_request_dispatches WHERE request_id = $1
+		UNION ALL SELECT 1 FROM document_requests WHERE id = $1 AND state = 'voiding')`, id).Scan(&exists); err != nil || !exists {
 		return err
 	}
 	lock, err := s.tryLockDispatch(ctx, id)
@@ -550,15 +717,22 @@ func (s *Server) reconcileRequestDispatch(ctx context.Context, id string, fresh 
 	d.lock = lock
 	defer d.close()
 
+	g, found, err := s.requestByID(ctx, id)
+	if err != nil || !found {
+		return err
+	}
+	if g.State == "voiding" {
+		return s.recoverRequestVoid(ctx, &d, g)
+	}
 	var state, failure string
 	var pending, clearSubmission bool
-	var raw, payload []byte
-	err = s.c.DB.QueryRowContext(ctx, `SELECT d.started, COALESCE(d.create_attempted, d.started), d.create_payload, d.docuseal_base_url, d.sent_at, d.expires_at,
+	var raw, options []byte
+	err = s.c.DB.QueryRowContext(ctx, `SELECT d.started, COALESCE(d.create_attempted, d.started), d.create_options, d.docuseal_base_url, d.sent_at, d.expires_at,
 		d.reminder_every, d.reminder_max, d.lookup_reason, d.archive_reason, d.sent_outcome, r.state, r.dispatch_pending OR r.dispatch_unconfirmed,
 		COALESCE(f.reason, ''), COALESCE(f.clear_submission, false), d.submission_id, d.portal_upload_id
 		FROM document_request_dispatches d JOIN document_requests r ON r.id = d.request_id
 		LEFT JOIN document_request_failures f ON f.request_id = d.request_id WHERE d.request_id = $1`, id).
-		Scan(&d.started, &d.attempted, &payload, &d.base, &d.sentAt, &d.expires, &d.every, &d.most, &d.lookupReason, &d.archiveReason,
+		Scan(&d.started, &d.attempted, &options, &d.base, &d.sentAt, &d.expires, &d.every, &d.most, &d.lookupReason, &d.archiveReason,
 			&raw, &state, &pending, &failure, &clearSubmission, &d.submissionID, &d.uploadID)
 	if errors.Is(err, errNoRows) {
 		return nil
@@ -566,13 +740,7 @@ func (s *Server) reconcileRequestDispatch(ctx context.Context, id string, fresh 
 	if err != nil {
 		return err
 	}
-	g, found, err := s.requestByID(ctx, id)
-	if err != nil || !found {
-		return err
-	}
 	switch {
-	case state == "voiding":
-		return nil
 	case state == "voided" && d.attempted && g.submissionID == "":
 		// A void can race with the arrival of an uncertain POST. Keep only
 		// the lookup until DocuSeal shows a submission we can archive.
@@ -631,6 +799,13 @@ func (s *Server) reconcileRequestDispatch(ctx context.Context, id string, fresh 
 	}
 	if state == "voided" {
 		if sub.ID != "" {
+			if sub.Completed() {
+				if err := s.completeRequestFromState(ctx, st, id, s.now(), "voided", sub.ID); err != nil {
+					return err
+				}
+				s.deleteDispatch(ctx, id, false)
+				return nil
+			}
 			if !sub.Archived {
 				if err := ds.Archive(ctx, sub.ID); err != nil && !adapters.DocuSealNotFound(err) {
 					return err
@@ -644,27 +819,33 @@ func (s *Server) reconcileRequestDispatch(ctx context.Context, id string, fresh 
 		return nil
 	}
 	if sub.ID == "" {
-		reason := firstNonEmpty(d.lookupReason, "No submission was found in DocuSeal.")
-		if err := s.reportMissingSubmission(ctx, d, reason); err != nil {
-			return err
+		if !g.dispatchUnconfirmed {
+			reason := firstNonEmpty(d.lookupReason, "No submission was found in DocuSeal.")
+			if err := s.reportMissingSubmission(ctx, d, reason); err != nil {
+				return err
+			}
 		}
-		if d.attempted || len(payload) == zero || auth.Context == "" {
+		if len(options) == zero || auth.Context == "" {
 			return nil
 		}
-		if err := json.Unmarshal(payload, &d.payload); err != nil {
+		if err := json.Unmarshal(options, &d.options); err != nil {
 			return err
 		}
-		if d.payload.Template != nil {
-			template, err := ds.TemplateDetail(ctx, d.payload.Template.TemplateID)
+		payload, err := s.prepareDispatchRetry(ctx, auth, ds, &d, g)
+		if err != nil {
+			return s.reportMissingSubmission(ctx, d, dispatchPreparationFailure(err))
+		}
+		if d.attempted {
+			// An earlier POST may have become visible while Core read the source.
+			sub, err = ds.FindSubmission(ctx, d.externalID())
 			if err != nil {
 				return err
 			}
-			if d.payload.TemplateUpdatedAt == "" || template.UpdatedAt != d.payload.TemplateUpdatedAt {
-				return s.reportMissingSubmission(ctx, d, "The saved DocuSeal template version could not be confirmed. You can void this request and send it again.")
-			}
 		}
-		_, err := s.createDispatch(ctx, auth, st, &d, g, true, false)
-		return err
+		if sub.ID == "" {
+			_, err = s.createDispatch(ctx, auth, st, &d, g, payload, true, false)
+			return err
+		}
 	}
 	if sub.Archived {
 		s.finishDispatchFailure(ctx, &d, firstNonEmpty(d.archiveReason, "The DocuSeal submission was archived before the send finished."), false)
@@ -706,7 +887,8 @@ func (s *Server) runRequestRecovery(ctx context.Context) {
 }
 
 func (s *Server) recoverRequestDispatches(ctx context.Context) {
-	rows, err := s.c.DB.QueryContext(ctx, `SELECT request_id FROM document_request_dispatches ORDER BY request_id`)
+	rows, err := s.c.DB.QueryContext(ctx, `SELECT request_id FROM document_request_dispatches
+		UNION SELECT id FROM document_requests WHERE state = 'voiding' ORDER BY request_id`)
 	if err != nil {
 		return
 	}
