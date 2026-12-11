@@ -162,8 +162,36 @@ func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Reques
 	return s.sendRequest(ctx, a, in, nil, nil)
 }
 
+type requestTx struct {
+	*sql.Tx
+	conn *sql.Conn
+}
+
+func (s *Server) beginRequestTx(ctx context.Context, opts *sql.TxOptions) (*requestTx, error) {
+	conn, err := s.c.DB.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := conn.BeginTx(ctx, opts)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return &requestTx{Tx: tx, conn: conn}, nil
+}
+
+func (tx *requestTx) close() {
+	if tx.conn == nil {
+		return
+	}
+	_ = tx.Rollback()
+	// Close waits for database/sql to finish rolling back on cancellation.
+	_ = tx.conn.Close()
+	tx.conn = nil
+}
+
 // For a keyed send, tx holds the key lock until the new request and key are committed.
-func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *sql.Tx, key *apiRequestKey) (Request, error) {
+func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *requestTx, key *apiRequestKey) (Request, error) {
 	var db rowQuerier = s.c.DB
 	if tx != nil {
 		db = tx
@@ -312,28 +340,40 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *sql
 	if source == "template" {
 		tplID = tm.DocuSealTemplateID
 	}
-	if tx == nil {
-		tx, err = s.c.DB.BeginTx(ctx, nil)
-		if err != nil {
-			return Request{}, err
+	var convertedID string
+	var commitErr error
+	defer func() {
+		if tx != nil {
+			tx.close()
 		}
-		defer func() { _ = tx.Rollback() }()
-	}
-	committed := false
-	if file.Kind() == "docx" {
-		converted, err := s.core.Convert(ctx, a.auth, file.ID)
-		defer func() {
-			if committed || converted.ID == "" {
+		if convertedID == "" {
+			return
+		}
+		cleanup := context.WithoutCancel(ctx)
+		if commitErr != nil {
+			lookupErr := s.checkRequestKeyAfterCommitError(cleanup, key)
+			if !s.canTrashConvertedPDF(convertedID, commitErr, lookupErr) {
 				return
 			}
-			if err := s.core.TrashFile(context.WithoutCancel(ctx), a.auth, converted.ID); err != nil {
-				s.c.Logf("lawpay-docuseal: removing converted PDF %s: %v", converted.ID, err)
-			}
-		}()
+		}
+		if err := s.core.TrashFile(cleanup, a.auth, convertedID); err != nil {
+			s.c.Logf("lawpay-docuseal: removing converted PDF %s: %v", convertedID, err)
+		}
+	}()
+
+	if file.Kind() == "docx" {
+		converted, err := s.core.Convert(ctx, a.auth, file.ID)
+		convertedID = converted.ID
 		if err != nil {
 			return Request{}, fail(http.StatusBadGateway, "conversion_failed", "The DOCX couldn't be converted to PDF: "+asAppError(err).Message)
 		}
 		pdf, version, err = s.readSignablePDF(ctx, a, converted)
+		if err != nil {
+			return Request{}, err
+		}
+	}
+	if tx == nil {
+		tx, err = s.beginRequestTx(ctx, nil)
 		if err != nil {
 			return Request{}, err
 		}
@@ -367,10 +407,12 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *sql
 			return Request{}, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return Request{}, err
+	commitErr = tx.Commit()
+	if commitErr != nil {
+		return Request{}, commitErr
 	}
-	committed = true
+	convertedID = ""
+	tx.close()
 
 	bg := context.WithoutCancel(ctx)
 	ds := s.docuseal(st)
@@ -605,6 +647,18 @@ func (s *Server) readSignablePDF(ctx context.Context, a actor, f coreapi.FileInf
 		return nil, "", invalidInput("file_not_signable", "The file isn't a readable PDF.", "file_id")
 	}
 	return pdf, f.CurrentVersionID, nil
+}
+
+func (s *Server) canTrashConvertedPDF(fileID string, commitErr, lookupErr error) bool {
+	if errors.Is(lookupErr, errNoRows) {
+		return true
+	}
+	if lookupErr != nil {
+		s.c.Logf("lawpay-docuseal: keeping converted PDF %s after commit error (%v): could not verify the retry key: %v", fileID, commitErr, lookupErr)
+	} else {
+		s.c.Logf("lawpay-docuseal: keeping converted PDF %s after commit error (%v): the retry key exists", fileID, commitErr)
+	}
+	return false
 }
 
 // resolveSigners checks every signer against the core: a contact on the matter with an

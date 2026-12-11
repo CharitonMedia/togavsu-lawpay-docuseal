@@ -39,6 +39,8 @@ type docOpts struct {
 	declineEditor bool
 	texting       bool
 	consumer      bool
+	maxOpenConns  int
+	afterCoreCall func(*http.Request, *http.Response) error
 }
 
 // textCall is one sms.send.v1 call the texting fixture took.
@@ -93,7 +95,14 @@ func (r routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		hold(req)
 	}
 	if strings.HasPrefix(req.URL.String(), r.d.tr.base) {
-		return r.d.tr.RoundTrip(req)
+		response, err := r.d.tr.RoundTrip(req)
+		if err == nil && r.d.opts.afterCoreCall != nil {
+			if err := r.d.opts.afterCoreCall(req, response); err != nil {
+				_ = response.Body.Close()
+				return nil, err
+			}
+		}
+		return response, err
 	}
 	if req.URL.Hostname() == fake.Host {
 		if ds := r.d.docuseal(); ds != nil {
@@ -145,6 +154,9 @@ func newDocEnv(t *testing.T, o docOpts) *docEnv {
 		tr: &coreTransport{base: c.URL}, tokens: map[string]string{}, matter: c.Open, client: c.ClientContact}
 	d := &docEnv{coreEnv: e, opts: o, optedOut: map[string]bool{}}
 	c.Serve(modID, func(m coretest.Module) http.Handler {
+		if o.maxOpenConns > 0 {
+			m.DB.SetMaxOpenConns(o.maxOpenConns)
+		}
 		srv := lawpaydocuseal.New(lawpaydocuseal.Config{Core: m.CoreURL, Token: m.Token, WebhookSecret: m.WebhookSecret, DB: m.DB,
 			HTTP: &http.Client{Transport: routeTransport{d}}, Clock: e.clock, SkewSeconds: 300, Logf: e.logs.Logf})
 		e.mu.Lock()

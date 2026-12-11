@@ -112,37 +112,79 @@ func (s *Server) requestRoutes(m *http.ServeMux) {
 }
 
 func (s *Server) sendKeyedRequest(ctx context.Context, a actor, in SendInput, key apiRequestKey) (Request, error) {
+	id, fingerprint, err := key.lookup(ctx, s.c.DB)
+	if err == nil {
+		return s.replayRequest(ctx, a, key, id, fingerprint)
+	}
+	if !errors.Is(err, errNoRows) {
+		return Request{}, err
+	}
+
 	// The lookup must see the previous holder's commit after it acquires the lock.
-	tx, err := s.c.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	tx, err := s.beginRequestTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return Request{}, err
 	}
-	defer func() { _ = tx.Rollback() }()
-	lockHash := sha256.Sum256([]byte("api_request_keys\x00" + key.userID + "\x00" + key.digest))
-	lockID := int64(binary.BigEndian.Uint64(lockHash[:]))
-	var locked bool
-	if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock($1)`, lockID).Scan(&locked); err != nil {
+	defer tx.close()
+	locked, err := key.tryLock(ctx, tx.Tx)
+	if err != nil {
 		return Request{}, err
 	}
-	if !locked {
+	// Check even when the lock is busy. A commit may have landed after the first lookup.
+	id, fingerprint, err = key.lookup(ctx, tx)
+	if errors.Is(err, errNoRows) {
+		if locked {
+			return s.sendRequest(ctx, a, in, tx, &key)
+		}
 		return Request{}, &appError{Status: http.StatusConflict, Code: "request_in_progress", RetryAfter: "1",
 			Message: "A request with this key is still being prepared. Retry with the same key and body."}
 	}
-	var fingerprint, id string
-	err = tx.QueryRowContext(ctx, `SELECT fingerprint, request_id FROM api_request_keys
-		WHERE user_id = $1 AND key_sha256 = $2`, key.userID, key.digest).Scan(&fingerprint, &id)
-	if errors.Is(err, errNoRows) {
-		return s.sendRequest(ctx, a, in, tx, &key)
-	}
 	if err != nil {
 		return Request{}, err
 	}
+	tx.close()
+	return s.replayRequest(ctx, a, key, id, fingerprint)
+}
+
+func (key apiRequestKey) tryLock(ctx context.Context, tx *sql.Tx) (bool, error) {
+	lockHash := sha256.Sum256([]byte("api_request_keys\x00" + key.userID + "\x00" + key.digest))
+	lockID := int64(binary.BigEndian.Uint64(lockHash[:]))
+	var locked bool
+	err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock($1)`, lockID).Scan(&locked)
+	return locked, err
+}
+
+func (key apiRequestKey) lookup(ctx context.Context, db rowQuerier) (id, fingerprint string, err error) {
+	err = db.QueryRowContext(ctx, `SELECT request_id, fingerprint FROM api_request_keys
+		WHERE user_id = $1 AND key_sha256 = $2`, key.userID, key.digest).Scan(&id, &fingerprint)
+	return id, fingerprint, err
+}
+
+func (s *Server) replayRequest(ctx context.Context, a actor, key apiRequestKey, id, fingerprint string) (Request, error) {
 	if fingerprint != key.fingerprint {
 		return Request{}, fail(http.StatusUnprocessableEntity, "idempotency_key_reused",
 			"This Idempotency-Key was already used with a different request body or matter. Use a new key.")
 	}
-	if err := tx.Commit(); err != nil {
-		return Request{}, err
-	}
 	return s.GetRequest(ctx, a, id)
+}
+
+func (s *Server) checkRequestKeyAfterCommitError(ctx context.Context, key *apiRequestKey) error {
+	if key == nil {
+		return errors.New("request has no retry key")
+	}
+	tx, err := s.c.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// A missing row only settles the outcome once the original transaction has released the key.
+	locked, err := key.tryLock(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if !locked {
+		return errors.New("retry key is still locked")
+	}
+	_, _, err = key.lookup(ctx, tx)
+	return err
 }

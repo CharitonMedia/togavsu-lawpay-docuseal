@@ -6,10 +6,12 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -249,6 +251,56 @@ func TestCoreDocSigRequestIdempotencyConcurrent(t *testing.T) {
 	})
 }
 
+func TestCoreDocSigRequestIdempotencyConcurrentReplays(t *testing.T) {
+	d := newDocEnv(t, docOpts{edition: "pro"})
+	ctx := requestTestContext(t)
+	raw := requestJSON(t, d.requestBody())
+	token := d.ctxFor(coretest.Staff)
+	key := "synthetic-committed-" + randHex()
+	first := d.postRequest(token, key, raw)
+	if first.status != http.StatusCreated {
+		t.Fatalf("first send: %d %s", first.status, first.body)
+	}
+	id := first.str(t, "id")
+
+	// Hold this key's lock to verify that committed replays bypass it.
+	digest := sha256.Sum256([]byte(key))
+	lockHash := sha256.Sum256([]byte("api_request_keys\x00" + d.c.Staff.ID + "\x00" + hex.EncodeToString(digest[:])))
+	tx, err := d.mdb.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, int64(binary.BigEndian.Uint64(lockHash[:]))); err != nil {
+		t.Fatal(err)
+	}
+
+	start := make(chan struct{})
+	type result struct {
+		replay resp
+		err    error
+	}
+	replays := make(chan result, 2)
+	for range 2 {
+		go func() {
+			<-start
+			replay, err := d.postRequestContext(ctx, token, key, raw)
+			replays <- result{replay, err}
+		}()
+	}
+	close(start)
+	for range 2 {
+		select {
+		case out := <-replays:
+			if out.err != nil || out.replay.status != http.StatusCreated || out.replay.str(t, "id") != id || out.replay.str(t, "state") != "sent" {
+				t.Errorf("replay: %d %s (%v), want 201 and sent for %s", out.replay.status, out.replay.body, out.err, id)
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+}
+
 func TestCoreDocSigRequestIdempotencyConcurrentDOCX(t *testing.T) {
 	d := newDocEnv(t, docOpts{edition: "pro"})
 	body := d.docxRequestBody()
@@ -332,6 +384,90 @@ func TestCoreDocSigRequestIdempotencyDOCXCleanup(t *testing.T) {
 				t.Fatalf("after retry, found %d active matter files, want the DOCX and one PDF", n)
 			}
 		})
+	}
+}
+
+func TestCoreDocSigRequestIdempotencyDOCXCancellation(t *testing.T) {
+	ctx := requestTestContext(t)
+	converting := make(chan struct{})
+	var first sync.Once
+	d := newDocEnv(t, docOpts{edition: "pro", maxOpenConns: 1, afterCoreCall: func(r *http.Request, res *http.Response) error {
+		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/conversions") {
+			return nil
+		}
+		hold := false
+		first.Do(func() { hold = true })
+		if !hold {
+			return nil
+		}
+		// The core made the PDF. Hold its buffered response until the caller cancels.
+		body, err := io.ReadAll(res.Body)
+		if err != nil {
+			return err
+		}
+		_ = res.Body.Close()
+		res.Body = io.NopCloser(bytes.NewReader(body))
+		close(converting)
+		select {
+		case <-r.Context().Done():
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}})
+	raw := requestJSON(t, d.docxRequestBody())
+	token := d.ctxFor(coretest.Staff)
+	key := "synthetic-cancel-" + randHex()
+	cleaning, holdCleanup, releaseCleanup := requestGate(ctx)
+	defer releaseCleanup()
+	d.setHold(func(r *http.Request) {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/trash") {
+			holdCleanup()
+		}
+	})
+	defer d.setHold(nil)
+
+	callCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	req := httptest.NewRequestWithContext(callCtx, http.MethodPost, "/api/requests", bytes.NewReader(raw))
+	req.Header.Set(coretest.ContextHeader, token)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", key)
+	recorded := httptest.NewRecorder()
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		d.server().Handler().ServeHTTP(recorded, req)
+	}()
+	select {
+	case <-converting:
+	case <-finished:
+		t.Fatalf("first call returned before conversion: %d %s", recorded.Code, recorded.Body)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	cancel()
+	select {
+	case <-cleaning:
+	case <-finished:
+		t.Fatalf("first call returned before trying to remove the converted PDF: %d %s", recorded.Code, recorded.Body)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+
+	// The retry needs the same lock and the only database connection while cleanup waits.
+	retry, err := d.postRequestContext(ctx, token, key, raw)
+	if err != nil || retry.status != http.StatusCreated || retry.str(t, "state") != "sent" {
+		t.Fatalf("retry after cancellation: %d %s (%v), want 201 and sent", retry.status, retry.body, err)
+	}
+	releaseCleanup()
+	select {
+	case <-finished:
+	case <-ctx.Done():
+		t.Fatalf("waiting for the cancelled call to finish: %v", ctx.Err())
+	}
+	if files := d.files(d.matter); len(files) != 2 {
+		t.Fatalf("after cancellation and retry, active matter files = %+v, want the DOCX and one PDF", files)
 	}
 }
 

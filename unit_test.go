@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,6 +30,31 @@ func TestDedupeKey(t *testing.T) {
 	a, b := DedupeKey([]byte(`{"a":1}`)), DedupeKey([]byte(`{"a": 1}`))
 	if a == b || a != DedupeKey([]byte(`{"a":1}`)) || len(a) != 64 {
 		t.Fatalf("keys %s %s", a, b)
+	}
+}
+
+func TestCanTrashConvertedPDF(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		lookupErr error
+		wantTrash bool
+		wantLog   string
+	}{
+		{name: "key absent", lookupErr: errNoRows, wantTrash: true},
+		{name: "key exists", wantLog: "the retry key exists"},
+		{name: "lookup failed", lookupErr: errors.New("database unavailable"), wantLog: "could not verify the retry key: database unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs logBuf
+			s := New(Config{Logf: logs.Logf})
+			commitErr := errors.New("commit acknowledgement lost")
+			if got := s.canTrashConvertedPDF("converted-file", commitErr, tc.lookupErr); got != tc.wantTrash {
+				t.Errorf("trash converted PDF = %t, want %t", got, tc.wantTrash)
+			}
+			if got := logs.String(); tc.wantLog != "" && (!strings.Contains(got, "keeping converted PDF converted-file") || !strings.Contains(got, tc.wantLog)) {
+				t.Errorf("log = %q, want the kept PDF and reason %q", got, tc.wantLog)
+			}
+		})
 	}
 }
 
