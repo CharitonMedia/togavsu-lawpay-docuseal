@@ -14,10 +14,11 @@ import (
 
 // DocuSeal is an in-memory DocuSeal. The zero value is not usable; call NewDocuSeal.
 type DocuSeal struct {
-	mu   sync.Mutex
-	seq  int
-	subs map[string]*adapters.Submission
-	next []string // scripted outcomes: create_fail, archive_fail, pdf_fail, read_fail
+	mu       sync.Mutex
+	seq      int
+	subs     map[string]*adapters.Submission
+	external map[string]string
+	next     []string // scripted outcomes: create_fail, archive_fail, pdf_fail, read_fail
 	// Gate, when set, is waited on inside CreateSubmission (tests use it to hold a send).
 	Gate chan struct{}
 	// OnArchive, when set, runs at the start of Archive, outside the fake's lock (tests use
@@ -30,7 +31,9 @@ type DocuSeal struct {
 }
 
 // NewDocuSeal returns an empty fake.
-func NewDocuSeal() *DocuSeal { return &DocuSeal{subs: map[string]*adapters.Submission{}} }
+func NewDocuSeal() *DocuSeal {
+	return &DocuSeal{subs: map[string]*adapters.Submission{}, external: map[string]string{}}
+}
 
 // Script queues outcomes for the next calls, in order.
 func (f *DocuSeal) Script(outcomes ...string) {
@@ -57,9 +60,13 @@ func notFound() error {
 }
 
 // CreateSubmission stores a submission with its submitters, pending.
-func (f *DocuSeal) CreateSubmission(_ context.Context, r adapters.SubmissionRequest) (adapters.Submission, error) {
+func (f *DocuSeal) CreateSubmission(ctx context.Context, r adapters.SubmissionRequest) (adapters.Submission, error) {
 	if f.Gate != nil {
-		<-f.Gate
+		select {
+		case <-f.Gate:
+		case <-ctx.Done():
+			return adapters.Submission{}, ctx.Err()
+		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -70,12 +77,22 @@ func (f *DocuSeal) CreateSubmission(_ context.Context, r adapters.SubmissionRequ
 	}
 	s := &adapters.Submission{ID: f.id(), Status: "pending", ExpireAt: r.ExpireAt}
 	for _, sub := range r.Submitters {
+		if sub.ExternalID != "" {
+			f.external[sub.ExternalID] = s.ID
+		}
 		sid := f.id()
 		s.Submitters = append(s.Submitters, adapters.Submitter{ID: sid, Role: sub.Role, Status: "awaiting",
 			SigningURL: "https://docuseal.invalid/s/" + sid})
 	}
 	f.subs[s.ID] = s
 	return *s, nil
+}
+
+// FindSubmission looks up the submission tagged with the external ID.
+func (f *DocuSeal) FindSubmission(_ context.Context, externalID string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.external[externalID], nil
 }
 
 // Submission reads one submission.

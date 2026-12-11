@@ -40,7 +40,8 @@ type docOpts struct {
 	texting        bool
 	consumer       bool
 	maxModuleConns int
-	afterCore      func(*http.Request, *http.Response)
+	afterCore      func(*http.Request, *http.Response) error
+	afterDocuSeal  func(*http.Request, *http.Response) error
 }
 
 // textCall is one sms.send.v1 call the texting fixture took.
@@ -109,7 +110,10 @@ func (r routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		res, err := r.d.tr.RoundTrip(req)
 		if err == nil && r.d.opts.afterCore != nil {
-			r.d.opts.afterCore(req, res)
+			if err := r.d.opts.afterCore(req, res); err != nil {
+				res.Body.Close()
+				return nil, err
+			}
 		}
 		return res, err
 	}
@@ -118,7 +122,14 @@ func (r routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			if hold := r.d.holdFor(); hold != nil {
 				hold(req)
 			}
-			return ds.Transport().RoundTrip(req)
+			res, err := ds.Transport().RoundTrip(req)
+			if err == nil && r.d.opts.afterDocuSeal != nil {
+				if err := r.d.opts.afterDocuSeal(req, res); err != nil {
+					res.Body.Close()
+					return nil, err
+				}
+			}
+			return res, err
 		}
 	}
 	if req.Body != nil {

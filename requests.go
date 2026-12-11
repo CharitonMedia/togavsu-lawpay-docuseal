@@ -161,22 +161,25 @@ type resolvedSigner struct {
 
 // fileSource is the PDF to send and where it came from.
 type fileSource struct {
-	original, version string
-	name              string
-	pdf               []byte
+	file    coreapi.FileInfo
+	version string
+	pdf     []byte
 }
 
 // SendRequest sends a document or template for signature.
 func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Request, error) {
-	return s.sendRequest(ctx, a, in, nil)
+	prepare, cancel := context.WithTimeout(ctx, sendTimeoutLimit)
+	defer cancel()
+	return s.sendRequest(prepare, a, in, s.c.DB, func() {})
 }
 
-// A keyed file send supplies the transaction that holds its key lock.
-func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *sql.Tx) (Request, error) {
-	var db requestDB = s.c.DB
-	if tx != nil {
-		db = tx
-	}
+// A keyed file send supplies the connection that holds its key lock.
+type requestSendDB interface {
+	requestDB
+	BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
+}
+
+func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, db requestSendDB, release func()) (Request, error) {
 	st, err := s.settings(ctx)
 	if err != nil {
 		return Request{}, err
@@ -237,7 +240,7 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *sql
 		if !st.Pro() {
 			return Request{}, errNeedsPro
 		}
-		src, err = s.signableFile(ctx, a, in.MatterID, in.FileID)
+		src, err = s.signableFileInfo(ctx, a, in.MatterID, in.FileID)
 		if err != nil {
 			return Request{}, err
 		}
@@ -254,7 +257,7 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *sql
 	if source == "pdf" {
 		fields := in.Fields
 		if len(fields) == zero && in.UseLayout {
-			l, found, err := readLayout(ctx, db, src.original)
+			l, found, err := readLayout(ctx, db, src.file.ID)
 			if err != nil {
 				return Request{}, err
 			}
@@ -281,7 +284,7 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *sql
 	if title == "" {
 		title = tm.Name
 		if source != "template" {
-			title = strings.TrimSuffix(src.name, ".pdf")
+			title = strings.TrimSuffix(src.file.Name, ".pdf")
 			title = strings.TrimSuffix(title, ".docx")
 		}
 	}
@@ -312,24 +315,28 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *sql
 	if source == "template" {
 		tplID = tm.DocuSealTemplateID
 	}
-	if tx == nil {
-		tx, err = s.c.DB.BeginTx(ctx, nil)
-		if err != nil {
+	if source != "template" {
+		if err := s.loadSigningPDF(ctx, db, a, &src, in.requestKey); err != nil {
 			return Request{}, err
 		}
-		defer func() { _ = tx.Rollback() }()
-		if in.requestKey != nil {
-			if err := lockRequestKey(ctx, tx, *in.requestKey); err != nil {
-				return Request{}, err
-			}
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return Request{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if in.requestKey != nil && source == "template" {
+		if err := lockRequestKey(ctx, tx, *in.requestKey); err != nil {
+			return Request{}, err
 		}
 	}
+
 	// The row is created in sending, so created_at records when the send began.
 	now := s.now()
 	if _, err := tx.ExecContext(ctx, `INSERT INTO document_requests (id, matter_id, state, title, file_id, file_version_id, source, docuseal_template_id,
-		order_mode, message_subject, message_body, sent_by, consumer_module, consumer_request_id, last_action_by, created_at, updated_at)
-		VALUES ($1, $2, 'sending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $11, $14, $14)`,
-		id, in.MatterID, title, nullable(src.original), src.version, source, tplID, order, subject, body, a.userID, a.consumer, a.requestID, now); err != nil {
+		order_mode, message_subject, message_body, sent_by, consumer_module, consumer_request_id, last_action_by, created_at, updated_at, send_tagged)
+		VALUES ($1, $2, 'sending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $11, $14, $14, true)`,
+		id, in.MatterID, title, nullable(src.file.ID), src.version, source, tplID, order, subject, body, a.userID, a.consumer, a.requestID, now); err != nil {
 		return Request{}, err
 	}
 	signerIDs := make([]string, len(signers))
@@ -363,31 +370,22 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *sql
 		if n == noRows {
 			return Request{}, errKeyTaken
 		}
-		// Start the lease as the last write before committing the key.
-		if _, err := tx.ExecContext(ctx, `UPDATE document_requests
-			SET send_lease_until = clock_timestamp() + $2::bigint * interval '1 microsecond' WHERE id = $1`,
-			id, sendTimeoutLimit.Microseconds()); err != nil {
-			return Request{}, err
-		}
+	}
+	// Cover the detached send deadline and the time needed to start cleanup.
+	if _, err := tx.ExecContext(ctx, `UPDATE document_requests
+		SET send_lease_until = clock_timestamp() + $2::bigint * interval '1 microsecond'
+		WHERE id = $1`, id, sendLeaseLimit.Microseconds()); err != nil {
+		return Request{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return Request{}, err
 	}
+	release()
 
-	bg := context.WithoutCancel(ctx)
-	aborted := fail(http.StatusConflict, "send_aborted", "The send lost its lease and was stopped.")
-	if in.requestKey != nil {
-		renewed, err := s.renewRequestSend(bg, id)
-		if err != nil {
-			return Request{}, err
-		}
-		if !renewed {
-			return Request{}, aborted
-		}
-		stop := s.keepRequestSendLease(bg, id)
-		defer stop()
-	}
+	bg, cancel := requestSendContext(ctx)
+	defer cancel()
 	ds := s.docuseal(st)
+
 	var expireAt time.Time
 	if expireDays > zero {
 		expireAt = now.AddDate(zero, zero, expireDays)
@@ -402,8 +400,11 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *sql
 	sorted := append([]resolvedSigner(nil), signers...)
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Order < sorted[j].Order })
 	var subs []adapters.SubmitterRequest
-	for _, sg := range sorted {
+	for i, sg := range sorted {
 		sr := adapters.SubmitterRequest{Role: sg.Role, Name: sg.name, Email: sg.email, Phone: sg.phone}
+		if i == zero {
+			sr.ExternalID = id
+		}
 		for _, fm := range tm.FieldMap {
 			if v, ok := values[fm.Token]; ok && v != "" && fieldRole(tpl, fm.Field, sorted) == sg.Role {
 				sr.Fields = append(sr.Fields, adapters.Field{Name: fm.Field, Value: v})
@@ -411,60 +412,52 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *sql
 		}
 		subs = append(subs, sr)
 	}
+	aborted := fail(http.StatusConflict, "send_aborted", "The send was stopped before it finished.")
+	var active bool
+	if err := s.c.DB.QueryRowContext(bg, `SELECT state = 'sending' AND send_lease_until > clock_timestamp()
+		FROM document_requests WHERE id = $1`, id).Scan(&active); err != nil {
+		return Request{}, err
+	}
+	if !active {
+		return Request{}, aborted
+	}
+
 	var sub adapters.Submission
 	if source == "template" {
 		sub, err = ds.CreateSubmission(bg, adapters.SubmissionRequest{TemplateID: tm.DocuSealTemplateID, ExpireAt: expireAt, Submitters: subs, Order: dsOrder})
 	} else {
 		sub, err = ds.CreateFromPDF(bg, adapters.PDFRequest{Name: title, File: src.pdf, Fields: placed, Submitters: subs, ExpireAt: expireAt, Order: dsOrder})
 	}
-	if err != nil {
-		_, _ = s.c.DB.ExecContext(bg, `UPDATE document_requests SET state = 'error', last_error = $2, updated_at = $3
-			WHERE id = $1 AND state = 'sending'`, id, "DocuSeal refused the request: "+docusealMessage(err), s.now())
-		return Request{}, fail(http.StatusBadGateway, "docuseal_failed", "DocuSeal couldn't create the signing: "+docusealMessage(err))
-	}
-	var portalFile coreapi.File
-	undo := func(sendErr *appError) (Request, error) {
-		archiveErr := ds.Archive(bg, sub.ID)
-		var unshareErr error
-		if portalFile.ID != "" {
-			unshareErr = s.core.UnshareFile(bg, a.auth, portalFile.ID)
-		}
-		reason := sendErr.Message
-		if archiveErr != nil {
-			reason += " The DocuSeal submission " + sub.ID + " could not be archived."
-			s.openException(bg, exception{Kind: "docuseal_orphan", MatterID: in.MatterID, SigningID: id, TransactionID: sub.ID,
-				Detail: "A DocuSeal submission was left behind after a failed send. Archive it in DocuSeal."})
-		}
-		if unshareErr != nil {
-			reason += " The portal copy could not be unshared."
-			s.openException(bg, exception{Kind: "signing_error", MatterID: in.MatterID, SigningID: id, TransactionID: portalFile.ID,
-				Detail: "The copy filed for a failed send is still shared. Unshare file " + portalFile.ID + " on the matter."})
-		}
-		if in.requestKey == nil && archiveErr == nil && unshareErr == nil {
-			// An unkeyed send can be cleaned up once the signing is archived.
-			if err := s.deleteArchivedRequest(bg, id); err != nil {
-				s.c.Logf("lawpay-docuseal: deleting archived request %s: %v", id, err)
-			}
-		} else {
-			// Keep the key linked and preserve the replay's reason if cleanup succeeded.
-			if _, err := s.c.DB.ExecContext(bg, `UPDATE document_requests SET state = 'error', docuseal_submission_id = NULL,
-				audit_url = '', last_error = CASE WHEN state = 'sending' OR $4 THEN $2 ELSE last_error END, updated_at = $3
-				WHERE id = $1 AND state IN ('sending', 'error')`, id, reason, s.now(), archiveErr != nil || unshareErr != nil); err != nil {
-				return Request{}, err
-			}
-		}
+	shareUncertain := false
+	failed := func(sendErr *appError, submissionID string, cleanupPending bool) (Request, error) {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendCleanupLimit)
+		defer cancel()
+		s.failRequestSend(cleanup, a.auth, ds, id, sendErr.Message, submissionID, cleanupPending, shareUncertain)
 		return Request{}, sendErr
 	}
-	sendFailed := func(cause string) (Request, error) {
-		return undo(fail(http.StatusBadGateway, "send_failed", "The document wasn't sent. "+cause))
+	if err != nil {
+		message := "DocuSeal couldn't create the signing: " + docusealMessage(err)
+		discover := !adapters.DocuSealCreateRefused(err)
+		if discover {
+			message += " The send may need checking in DocuSeal."
+		}
+		return failed(fail(http.StatusBadGateway, "docuseal_failed", message), "", discover)
 	}
+	if sub.ID == "" {
+		return failed(fail(http.StatusBadGateway, "docuseal_failed",
+			"DocuSeal didn't return a submission ID. The send may need checking in DocuSeal."), "", true)
+	}
+	sendFailed := func(cause string) (Request, error) {
+		return failed(fail(http.StatusBadGateway, "send_failed", "The document wasn't sent. "+cause), sub.ID, true)
+	}
+
 	res, err := s.c.DB.ExecContext(bg, `UPDATE document_requests SET docuseal_submission_id = $2, audit_url = $3, updated_at = $4
 		WHERE id = $1 AND state = 'sending'`, id, sub.ID, sub.AuditURL, s.now())
 	if err != nil {
 		return sendFailed("The signing couldn't be saved.")
 	}
 	if n, _ := res.RowsAffected(); n == noRows {
-		return undo(aborted)
+		return failed(aborted, sub.ID, true)
 	}
 	for i, sg := range signers {
 		ds, ok := sub.Submitter(sg.Role)
@@ -486,87 +479,52 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *sql
 			return sendFailed("The signing couldn't be saved.")
 		}
 		if n, _ := res.RowsAffected(); n == noRows {
-			return undo(aborted)
+			return failed(aborted, sub.ID, true)
 		}
 	}
-	// The portal's Sign tab shows the document from a shared unsigned copy, as the fee
-	// agreement does; nothing else is filed until the signed copy exists.
+	// Record the private copy before sharing, so interrupted sends can unshare it.
 	if anyPortal(signers) {
 		pdf, err := ds.CurrentPDF(bg, sub.ID)
-		if err == nil {
-			au := a.auth
-			au.Idempotency = "lpds-sent-" + id
-			portalFile, err = s.core.StoreFile(bg, au, in.MatterID, title+" (sent for signature).pdf", "application/pdf", pdf, true)
-		}
 		if err != nil {
+			return sendFailed("The copy for the client portal couldn't be downloaded from DocuSeal.")
+		}
+		au := a.auth
+		au.Idempotency = "lpds-sent-" + id
+		portalFile, err := s.core.StoreFile(bg, au, in.MatterID, title+" (sent for signature).pdf", "application/pdf", pdf, false)
+		if err != nil || portalFile.ID == "" {
 			return sendFailed("The copy for the client portal couldn't be filed on the matter.")
 		}
+		res, err = s.c.DB.ExecContext(bg, `UPDATE document_requests SET sent_file_id = $2
+			WHERE id = $1 AND state = 'sending' AND send_lease_until > clock_timestamp()`, id, portalFile.ID)
+		if err != nil {
+			return sendFailed("The copy for the client portal couldn't be saved on the request.")
+		}
+		if n, _ := res.RowsAffected(); n == noRows {
+			return failed(aborted, sub.ID, true)
+		}
+		if err := s.core.ShareFile(bg, a.auth, portalFile.ID); err != nil {
+			shareUncertain = true
+			return sendFailed("The copy for the client portal couldn't be shared.")
+		}
 	}
-	var exp any
-	if !expireAt.IsZero() {
-		exp = expireAt
+	sent, err := s.markRequestSent(bg, id, now, expireAt, ReminderInput{EveryDays: every, Max: most})
+	if err != nil {
+		return sendFailed("The final send status couldn't be saved.")
 	}
-	// Link the portal copy and mark sent together, while the sender still has its lease.
-	res, err = s.c.DB.ExecContext(bg, `UPDATE document_requests SET state = 'sent', sent_at = $2, expires_at = $3,
-		reminder_every = $4, reminder_max = $5, updated_at = $6, sent_file_id = $7, send_lease_until = NULL
-		WHERE id = $1 AND state = 'sending' AND (send_lease_until IS NULL OR send_lease_until > clock_timestamp())`,
-		id, now, exp, every, most, s.now(), nullable(portalFile.ID))
+	if !sent {
+		return failed(aborted, sub.ID, true)
+	}
+	finish, cancelFinish := requestSendContext(ctx)
+	defer cancelFinish()
+	g, err := s.requestView(finish, id)
 	if err != nil {
 		return Request{}, err
 	}
-	if n, _ := res.RowsAffected(); n == noRows {
-		return undo(aborted)
-	}
-	g, _, err := s.requestByID(bg, id)
-	if err != nil {
-		return Request{}, err
-	}
-	s.event(bg, a.auth, "signature.sent", "signature_request", id, in.MatterID, title+" sent for signature", false)
-	if err := s.sendNext(bg, a.auth, st, g); err != nil {
+	s.event(finish, a.auth, "signature.sent", "signature_request", id, in.MatterID, title+" sent for signature", false)
+	if err := s.sendNext(finish, a.auth, st, g); err != nil {
 		s.c.Logf("lawpay-docuseal: links for request %s: %v", id, err)
 	}
-	return s.requestView(bg, id)
-}
-
-// An expired lease cannot be renewed even if a retry hasn't claimed the error state.
-func (s *Server) renewRequestSend(ctx context.Context, id string) (bool, error) {
-	res, err := s.c.DB.ExecContext(ctx, `UPDATE document_requests
-		SET send_lease_until = clock_timestamp() + $2::bigint * interval '1 microsecond'
-		WHERE id = $1 AND state = 'sending' AND send_lease_until > clock_timestamp()`, id, sendTimeoutLimit.Microseconds())
-	if err != nil {
-		return false, err
-	}
-	n, err := res.RowsAffected()
-	return n == oneRow, err
-}
-
-func (s *Server) keepRequestSendLease(ctx context.Context, id string) func() {
-	ctx, cancel := context.WithCancel(ctx)
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(sendLeaseRenewal)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				renewed, err := s.renewRequestSend(ctx, id)
-				if err != nil {
-					if ctx.Err() == nil {
-						s.c.Logf("lawpay-docuseal: renewing send lease for %s: %v", id, err)
-					}
-				} else if !renewed {
-					return
-				}
-			}
-		}
-	}()
-	return func() {
-		cancel()
-		<-done
-	}
+	return s.requestView(finish, id)
 }
 
 func (s *Server) deleteArchivedRequest(ctx context.Context, id string) error {
@@ -652,9 +610,8 @@ func has(list []string, v string) bool {
 	return false
 }
 
-// signableFile reads a PDF on the matter, or converts a DOCX to its PDF when editor:run
-// is granted (PRD 11.3).
-func (s *Server) signableFile(ctx context.Context, a actor, matter, id string) (fileSource, error) {
+// signableFileInfo validates the source without creating a converted file.
+func (s *Server) signableFileInfo(ctx context.Context, a actor, matter, id string) (fileSource, error) {
 	f, err := s.core.GetFileInfo(ctx, a.auth, id)
 	if err != nil {
 		return fileSource{}, notFoundAs(err)
@@ -662,8 +619,6 @@ func (s *Server) signableFile(ctx context.Context, a actor, matter, id string) (
 	if f.Matter() != matter {
 		return fileSource{}, invalidInput("file_not_signable", "That file isn't on this matter.", "file_id")
 	}
-	src := fileSource{original: f.ID, name: f.Name}
-	pdfFile := f
 	switch f.Kind() {
 	case "pdf":
 	case "docx":
@@ -674,28 +629,43 @@ func (s *Server) signableFile(ctx context.Context, a actor, matter, id string) (
 		if !ok {
 			return fileSource{}, errNoEditor
 		}
-		pdfFile, err = s.core.Convert(ctx, a.auth, f.ID)
-		if err != nil {
-			return fileSource{}, fail(http.StatusBadGateway, "conversion_failed", "The DOCX couldn't be converted to PDF: "+asAppError(err).Message)
-		}
 	default:
 		return fileSource{}, invalidInput("file_not_signable", "Only a PDF or DOCX can be sent for signature.", "file_id")
 	}
-	if pdfFile.CurrentVersionID == "" {
-		pdfFile, err = s.core.GetFileInfo(ctx, a.auth, pdfFile.ID)
+	return fileSource{file: f}, nil
+}
+
+func (s *Server) loadSigningPDF(ctx context.Context, db requestDB, a actor, src *fileSource, key *apiRequestKey) error {
+	pdfFile := src.file
+	if src.file.Kind() == "docx" {
+		var err error
+		pdfFile, err = s.convertSigningDOCX(ctx, db, a, src.file, key)
 		if err != nil {
-			return fileSource{}, err
+			var app *appError
+			if errors.As(err, &app) {
+				return app
+			}
+			return fail(http.StatusBadGateway, "conversion_failed", "The DOCX couldn't be converted to PDF: "+asAppError(err).Message)
 		}
 	}
+	if pdfFile.CurrentVersionID == "" {
+		var err error
+		pdfFile, err = s.core.GetFileInfo(ctx, a.auth, pdfFile.ID)
+		if err != nil {
+			return err
+		}
+	}
+
 	src.version = pdfFile.CurrentVersionID
-	src.pdf, err = s.core.DownloadVersion(ctx, a.auth, pdfFile.ID, pdfFile.CurrentVersionID)
+	pdf, err := s.core.DownloadVersion(ctx, a.auth, pdfFile.ID, pdfFile.CurrentVersionID)
 	if err != nil {
-		return fileSource{}, asAppError(err)
+		return asAppError(err)
 	}
-	if !strings.HasPrefix(string(src.pdf), "%PDF-") {
-		return fileSource{}, invalidInput("file_not_signable", "The file isn't a readable PDF.", "file_id")
+	if !strings.HasPrefix(string(pdf), "%PDF-") {
+		return invalidInput("file_not_signable", "The file isn't a readable PDF.", "file_id")
 	}
-	return src, nil
+	src.pdf = pdf
+	return nil
 }
 
 // resolveSigners checks every signer against the core: a contact on the matter with an
@@ -1023,7 +993,8 @@ func (s *Server) sendNext(ctx context.Context, a coreapi.Auth, st Settings, g Re
 		if sg.Status != "waiting" || sg.Order != next {
 			continue
 		}
-		res, err := s.c.DB.ExecContext(ctx, `UPDATE signers SET status = 'sent', sent_at = $2 WHERE id = $1 AND status = 'waiting'`, sg.ID, s.now())
+		res, err := s.c.DB.ExecContext(ctx, `UPDATE signers SET status = 'sent', sent_at = $2 WHERE id = $1 AND status = 'waiting'
+			AND EXISTS (SELECT 1 FROM document_requests WHERE id = $3 AND state = 'sent')`, sg.ID, s.now(), g.ID)
 		if err != nil {
 			return err
 		}

@@ -55,6 +55,36 @@ func (c *Client) MatterFiles(ctx context.Context, a Auth, matter string) ([]File
 	return p.Data, err
 }
 
+// FindMatterFile returns a live file with this exact name.
+func (c *Client) FindMatterFile(ctx context.Context, a Auth, matter, name string) (FileInfo, error) {
+	q := url.Values{"matter_id": {matter}, "q": {name}}
+	for {
+		var out struct {
+			Data []FileInfo `json:"data"`
+			Page struct {
+				Next string `json:"next_cursor"`
+			} `json:"page"`
+		}
+		if err := c.Do(ctx, http.MethodGet, "/api/v1/files?"+q.Encode(), a, nil, &out); err != nil {
+			return FileInfo{}, err
+		}
+		for _, file := range out.Data {
+			if file.Name == name {
+				return file, nil
+			}
+		}
+		if out.Page.Next == "" {
+			return FileInfo{}, nil
+		}
+		q.Set("cursor", out.Page.Next)
+	}
+}
+
+// TrashFile removes a temporary file from the matter's active files.
+func (c *Client) TrashFile(ctx context.Context, a Auth, id string) error {
+	return c.Do(ctx, http.MethodPost, Path("/api/v1/files", id, "trash"), a, nil, nil)
+}
+
 // DownloadVersion reads one file version's bytes (downloadFileVersion).
 func (c *Client) DownloadVersion(ctx context.Context, a Auth, file, version string) ([]byte, error) {
 	return c.download(ctx, a, Path("/api/v1/files", file, "versions", version, "download"))
@@ -144,7 +174,16 @@ func (c *Client) Convert(ctx context.Context, a Auth, file string) (FileInfo, er
 
 // LinkFiles links from to to as an attachment (createFileLink).
 func (c *Client) LinkFiles(ctx context.Context, a Auth, from, to string) error {
-	return c.Do(ctx, http.MethodPost, Path("/api/v1/files", from, "links"), a, map[string]string{"to_file_id": to, "relationship": "attachment"}, nil)
+	return c.linkFiles(ctx, a, from, to, "attachment")
+}
+
+// LinkConversion records the original version's file as the source of a signing PDF.
+func (c *Client) LinkConversion(ctx context.Context, a Auth, from, to string) error {
+	return c.linkFiles(ctx, a, from, to, "conversion_of")
+}
+
+func (c *Client) linkFiles(ctx context.Context, a Auth, from, to, relationship string) error {
+	return c.Do(ctx, http.MethodPost, Path("/api/v1/files", from, "links"), a, map[string]string{"to_file_id": to, "relationship": relationship}, nil)
 }
 
 // EditorRun reports whether the module may run the core's editor (editor:run granted):

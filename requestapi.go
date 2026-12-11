@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"errors"
 	"hash/fnv"
 	"io"
 	"net/http"
+	"sync"
 )
 
 // requestRoutes are the JSON endpoints for signing any document (PRD 11.9): DocuSeal
@@ -125,26 +127,51 @@ func lockRequestKey(ctx context.Context, tx *sql.Tx, key apiRequestKey) error {
 	return err
 }
 
+// lockSendConnection reserves a connection for work that commits in stages.
+// Session locks must be released before returning the connection to the pool.
+func (s *Server) lockSendConnection(ctx context.Context, lock int64) (*sql.Conn, func(), error) {
+	conn, err := s.c.DB.Conn(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	discard := func() { _ = conn.Raw(func(any) error { return driver.ErrBadConn }) }
+	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, lock); err != nil {
+		discard()
+		_ = conn.Close()
+		return nil, nil, err
+	}
+	release := sync.OnceFunc(func() {
+		unlock, cancel := context.WithTimeout(context.WithoutCancel(ctx), sendCleanupCallLimit)
+		defer cancel()
+		var released bool
+		if err := conn.QueryRowContext(unlock, `SELECT pg_advisory_unlock($1)`, lock).Scan(&released); err != nil || !released {
+			discard()
+		}
+		_ = conn.Close()
+	})
+	return conn, release, nil
+}
+
 func (s *Server) sendKeyedRequest(ctx context.Context, a actor, in SendInput) (Request, error) {
 	key := *in.requestKey
 	if in.FileID != "" {
-		// Keep the lock from the replay lookup through conversion and key insertion.
-		tx, err := s.c.DB.BeginTx(ctx, nil)
+		// Keep the lock through conversion and key insertion, including when the caller disconnects.
+		prepare, cancel := requestSendContext(ctx)
+		defer cancel()
+		conn, release, err := s.lockSendConnection(prepare, advisoryLockKey(key.userID, key.digest))
 		if err != nil {
 			return Request{}, err
 		}
-		defer func() { _ = tx.Rollback() }()
-		if err := lockRequestKey(ctx, tx, key); err != nil {
-			return Request{}, err
-		}
-		g, found, err := s.replayRequest(ctx, tx, a, key)
+		defer release()
+		g, found, err := s.lookupRequestKey(prepare, conn, a, key)
 		if err != nil {
 			return Request{}, err
 		}
 		if found {
-			return g, tx.Commit()
+			release()
+			return s.recoverRequestReplay(ctx, a, g)
 		}
-		return s.sendRequest(ctx, a, in, tx)
+		return s.sendRequest(prepare, a, in, conn, release)
 	}
 
 	// Templates have no conversion side effect. They can prepare in parallel and
@@ -165,6 +192,15 @@ func (s *Server) sendKeyedRequest(ctx context.Context, a actor, in SendInput) (R
 }
 
 func (s *Server) replayRequest(ctx context.Context, db requestDB, a actor, key apiRequestKey) (Request, bool, error) {
+	g, found, err := s.lookupRequestKey(ctx, db, a, key)
+	if !found || err != nil {
+		return g, found, err
+	}
+	g, err = s.recoverRequestReplay(ctx, a, g)
+	return g, true, err
+}
+
+func (s *Server) lookupRequestKey(ctx context.Context, db requestDB, a actor, key apiRequestKey) (Request, bool, error) {
 	var fingerprint, id string
 	err := db.QueryRowContext(ctx, `SELECT fingerprint, request_id FROM api_request_keys
 		WHERE user_id = $1 AND key_sha256 = $2`, key.userID, key.digest).Scan(&fingerprint, &id)
@@ -179,22 +215,6 @@ func (s *Server) replayRequest(ctx context.Context, db requestDB, a actor, key a
 			"This Idempotency-Key was already used with a different request body or matter. Use a new key.")
 	}
 	g, err := s.getRequest(ctx, db, a, id)
-	if err != nil || g.State != "sending" {
-		return g, true, err
-	}
-	// A retry may recover a send only after its renewable lease has expired.
-	// NULL has no ownership information, as with requests from before the lease.
-	const reason = "The send did not finish and may need checking in DocuSeal."
-	_, err = db.ExecContext(ctx, `UPDATE document_requests SET state = 'error', last_error = $2, updated_at = $3
-		WHERE id = $1 AND state = 'sending' AND send_lease_until <= clock_timestamp()`, id, reason, s.now())
-	if err != nil {
-		return Request{}, true, err
-	}
-	// Use the current row even when a sender won the update race.
-	g, found, err := requestByID(ctx, db, id)
-	if err == nil && !found {
-		err = errNotFound
-	}
 	return g, true, err
 }
 

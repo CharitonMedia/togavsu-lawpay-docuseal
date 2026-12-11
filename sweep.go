@@ -38,12 +38,12 @@ func (s *Server) Sweep(ctx context.Context) (Settings, error) {
 	if err != nil {
 		return st, err
 	}
-	var errs []error
+	errs := []error{s.sweepRequestSends(ctx, st)}
 	if st.DocuSealReady() {
 		errs = append(errs, s.sweepPDFs(ctx, st))
 	}
 	if st.DocumentsReady() {
-		errs = append(errs, s.sweepReminders(ctx, st), s.sweepDocuments(ctx, st), s.sweepOutbox(ctx, st.RetryLimit))
+		errs = append(errs, s.sweepWaitingSigners(ctx, st), s.sweepReminders(ctx, st), s.sweepDocuments(ctx, st), s.sweepOutbox(ctx, st.RetryLimit))
 	}
 	return st, errors.Join(errs...)
 }

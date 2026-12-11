@@ -342,7 +342,7 @@ func tokenEqual(got, want string) bool {
 
 // ---- exceptions and notifications ----
 
-// exception is a fee agreement signing problem that needs a person.
+// exception is a signing problem that needs a person.
 type exception struct {
 	Kind, MatterID, SigningID, TransactionID, Detail string
 }
@@ -358,9 +358,14 @@ func nullable(v string) any {
 // matter's responsible attorney) once. A second open of the same one does nothing.
 func (s *Server) openException(ctx context.Context, e exception) (string, bool) {
 	id := s.id()
-	res, err := s.c.DB.ExecContext(ctx, `INSERT INTO exceptions (id, kind, matter_id, signing_id, transaction_id, detail, status, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, 'open', $7) ON CONFLICT DO NOTHING`,
-		id, e.Kind, nullable(e.MatterID), nullable(e.SigningID), e.TransactionID, e.Detail, s.now())
+	kind := e.Kind
+	portalCopy := kind == "portal_copy_shared"
+	if portalCopy {
+		kind = "signing_error"
+	}
+	res, err := s.c.DB.ExecContext(ctx, `INSERT INTO exceptions (id, kind, matter_id, signing_id, transaction_id, detail, status, created_at, portal_copy_issue)
+		VALUES ($1, $2, $3, $4, $5, $6, 'open', $7, $8) ON CONFLICT DO NOTHING`,
+		id, kind, nullable(e.MatterID), nullable(e.SigningID), e.TransactionID, e.Detail, s.now(), portalCopy)
 	if err != nil {
 		s.c.Logf("lawpay-docuseal: exception %s not stored: %v", e.Kind, err)
 		return "", false
@@ -394,6 +399,8 @@ func exceptionTitle(kind string) string {
 		return "The signed fee agreement couldn't be stored"
 	case "docuseal_orphan":
 		return "A DocuSeal submission was left behind"
+	case "portal_copy_shared":
+		return "A shared portal copy needs attention"
 	case "signing_error":
 		return "A fee agreement signing needs attention"
 	}

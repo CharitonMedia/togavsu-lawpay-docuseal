@@ -331,29 +331,50 @@ type File struct {
 // putFileChunk, completeFileUpload, publishFile. a is the viewer (the unsigned copy at Send)
 // or a file publication grant (the signed copy from the webhook).
 func (c *Client) StoreFile(ctx context.Context, a Auth, matter, name, mediaType string, data []byte, shared bool) (File, error) {
+	stageAuth := a
+	stageAuth.Idempotency = ""
+	up, err := c.StageFile(ctx, stageAuth, matter, name, mediaType, data)
+	if err != nil {
+		return File{}, err
+	}
+	return c.PublishFile(ctx, a, up, matter, name, shared, false)
+}
+
+// StageFile uploads and verifies bytes without creating a matter file.
+func (c *Client) StageFile(ctx context.Context, a Auth, matter, name, mediaType string, data []byte) (string, error) {
 	sum := sha256.Sum256(data)
 	var up struct {
 		ID string `json:"id"`
 	}
-	key := a.Idempotency
-	a.Idempotency = ""
 	if err := c.Do(ctx, http.MethodPost, "/api/v1/file-uploads", a, map[string]any{"file_name": name, "matter_id": matter,
 		"media_type": mediaType, "size_bytes": len(data), "sha256": hex.EncodeToString(sum[:])}, &up); err != nil {
-		return File{}, err
+		return "", err
 	}
 	rng := fmt.Sprintf("bytes 0-%d/%d", len(data)-1, len(data))
 	if err := c.DoRaw(ctx, http.MethodPut, Path("/api/v1/file-uploads", up.ID), a, bytes.NewReader(data), "application/octet-stream",
 		map[string]string{"Content-Range": rng}, nil); err != nil {
-		return File{}, err
+		return "", err
 	}
 	if err := c.Do(ctx, http.MethodPost, Path("/api/v1/file-uploads", up.ID, "complete"), a, nil, nil); err != nil {
-		return File{}, err
+		return "", err
 	}
-	a.Idempotency = key
+	return up.ID, nil
+}
+
+// PublishFile publishes a staged upload. Core replays the same file for a published upload.
+func (c *Client) PublishFile(ctx context.Context, a Auth, upload, matter, name string, shared, attorneyOnly bool) (File, error) {
 	var f File
-	err := c.Do(ctx, http.MethodPost, "/api/v1/files", a, map[string]any{"upload_id": up.ID, "matter_id": matter, "name": name,
-		"shared_with_client": shared}, &f)
+	publish := map[string]any{"upload_id": upload, "matter_id": matter, "name": name, "shared_with_client": shared}
+	if attorneyOnly {
+		publish["attorney_only"] = true
+	}
+	err := c.Do(ctx, http.MethodPost, "/api/v1/files", a, publish, &f)
 	return f, err
+}
+
+// ShareFile gives the client access to a matter file.
+func (c *Client) ShareFile(ctx context.Context, a Auth, id string) error {
+	return c.Do(ctx, http.MethodPatch, Path("/api/v1/files", id), a, map[string]bool{"shared_with_client": true}, nil)
 }
 
 // UnshareFile removes a matter file from client access.

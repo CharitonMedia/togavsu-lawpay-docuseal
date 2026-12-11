@@ -40,7 +40,7 @@
       "name": "kind",
       "in": "query",
       "required": false,
-      "description": "Signing exception kind: signed_pdf_failed, docuseal_orphan or signing_error",
+      "description": "Signing exception kind (signed_pdf_failed, docuseal_orphan, signing_error or portal_copy_shared)",
       "schema": {
        "type": "string"
       }
@@ -767,7 +767,7 @@
        }
       },
       "409": {
-       "description": "DocuSeal isn't set up (not_configured), the existing request could not be found after a key conflict (request_in_progress), or the sender lost its lease and the send stopped (send_aborted). For request_in_progress, retry the same call.",
+       "description": "DocuSeal isn't set up (not_configured), a request or DOCX conversion is still being checked (request_in_progress or conversion_in_progress), or the send was stopped (send_aborted). For request_in_progress or conversion_in_progress, retry the same call.",
        "content": {
         "application/json": {
          "schema": {

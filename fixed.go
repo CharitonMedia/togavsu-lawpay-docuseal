@@ -74,11 +74,14 @@ const (
 // so only a call that never finished (the module stopped mid-call) is taken over.
 const contractClaimStale = ten * minute
 
-// A keyed sender keeps its lease fresh until it finishes. A retry can recover
-// a send after the lease expires.
+// Send work and cleanup use separate deadlines. The lease includes time to
+// begin cleanup before a retry or sweep takes over.
 const (
-	sendTimeoutLimit = five * minute
-	sendLeaseRenewal = minute
+	sendTimeoutLimit     = five * minute
+	sendCleanupLimit     = minute
+	sendCleanupCallLimit = sendCleanupLimit / three
+	sendLeaseLimit       = sendTimeoutLimit + sendCleanupLimit
+	legacySendGrace      = contractClaimStale
 )
 
 // The placement screen draws pages at 96 dots per inch, a screen's own scale, and keeps
