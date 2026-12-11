@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -248,6 +249,60 @@ func TestCoreDocSigRequestIdempotencyArchivedSend(t *testing.T) {
 	}
 }
 
+func TestCoreDocSigRequestIdempotencyArchivedTerminalUpdate(t *testing.T) {
+	for _, mode := range []string{"transient", "persistent"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := requestTestContext(t)
+			var terminal, fallback atomic.Int32
+			d := newDocEnv(t, docOpts{edition: "pro", wrapDB: func(db *sql.DB) *sql.DB {
+				return withRequestDBFault(t, ctx, db, requestDBFault{beforeStatement: func(query string) error {
+					if strings.HasPrefix(query, "UPDATE document_requests SET state = 'error'") {
+						if attempt := terminal.Add(1); mode == "persistent" || attempt == 1 {
+							return errors.New("synthetic terminal update failure")
+						}
+					}
+					if strings.HasPrefix(query, "UPDATE api_request_claims SET failure_reason") && fallback.Add(1) == 1 {
+						return errors.New("synthetic claim update failure")
+					}
+					return nil
+				}})
+			}})
+			body := d.requestBody()
+			body["signers"] = []map[string]any{{"contact_id": d.avery, "deliver_by": []string{"portal"}}}
+			raw := requestJSON(t, body)
+			token, key := d.ctxFor(coretest.Staff), "synthetic-terminal-update-"+randHex()
+			const reason = "The copy for the client portal couldn't be filed on the matter."
+
+			d.tr.failNext(http.MethodPost, "/api/v1/files", 1)
+			first := d.postRequest(token, key, raw)
+			if first.status != http.StatusBadGateway || first.str(t, "code") != "send_failed" {
+				t.Fatalf("failed send: %d %s", first.status, first.body)
+			}
+			if subs := d.docuseal().Submissions(); len(subs) != 1 || !subs[0].Archived {
+				t.Fatalf("expected one archived submission, got %+v", subs)
+			}
+			id := d.text(`SELECT id FROM document_requests`)
+			state := d.text(`SELECT state FROM document_requests WHERE id = $1`, id)
+			savedReason := d.text(`SELECT failure_reason FROM api_request_claims WHERE request_id = $1`, id)
+			if mode == "transient" {
+				if terminal.Load() != 2 || fallback.Load() != 0 || state != "error" || savedReason != "" {
+					t.Fatalf("terminal attempts %d, fallback attempts %d, state %q, claim reason %q", terminal.Load(), fallback.Load(), state, savedReason)
+				}
+			} else if terminal.Load() != 3 || fallback.Load() != 2 || state != "sending" || savedReason != reason {
+				t.Fatalf("terminal attempts %d, fallback attempts %d, state %q, claim reason %q", terminal.Load(), fallback.Load(), state, savedReason)
+			}
+			replay := d.postRequest(token, key, raw)
+			if replay.status != http.StatusCreated || replay.str(t, "id") != id || replay.str(t, "state") != "error" ||
+				replay.str(t, "status") != "error" || replay.str(t, "last_error") != reason {
+				t.Fatalf("replay: %d %s, want 201 and error for %s", replay.status, replay.body, id)
+			}
+			if got := len(d.docuseal().CallsTo(http.MethodPost, "/api/submissions/pdf")); got != 1 {
+				t.Fatalf("failed send and replay made %d create calls, want 1", got)
+			}
+		})
+	}
+}
+
 func TestCoreDocSigRequestIdempotencyConcurrent(t *testing.T) {
 	d := newDocEnv(t, docOpts{edition: "pro"})
 	body := d.requestBody()
@@ -374,8 +429,8 @@ func TestCoreDocSigRequestIdempotencyConcurrentDOCX(t *testing.T) {
 	d.mu.Lock()
 	stats := d.moduleDB.Stats()
 	d.mu.Unlock()
-	if stats.InUse != 0 {
-		t.Fatalf("held conversion has %d module database connections in use, want 0", stats.InUse)
+	if stats.InUse != 1 {
+		t.Fatalf("held conversion has %d module database connections in use, want only the process lock", stats.InUse)
 	}
 	busy := d.postRequest(token, key, raw)
 	if busy.status != http.StatusConflict || busy.header.Get("Retry-After") != "1" || busy.str(t, "code") != "request_in_progress" {
@@ -437,28 +492,48 @@ func TestCoreDocSigRequestIdempotencyStaleClaim(t *testing.T) {
 	raw := requestJSON(t, body)
 	oldPDF := d.upload(d.c.Staff, d.matter, "Old conversion.pdf", "application/pdf", []byte(sigPDF))
 	key := "synthetic-stale-claim-" + randHex()
-	digest := sha256.Sum256([]byte(key))
-	fingerprint := sha256.Sum256(append([]byte(d.matter+"\x00"), raw...))
-	if _, err := d.mdb.ExecContext(ctx, `INSERT INTO api_request_claims
-		(user_id, key_sha256, fingerprint, state, claim_owner, claim_id, converted_document_id, created_at, updated_at)
-		VALUES ($1, $2, $3, 'preparing', $4, $5, $6, now(), now())`,
-		d.c.Staff.ID, hex.EncodeToString(digest[:]), hex.EncodeToString(fingerprint[:]), "previous-process", "previous-attempt", oldPDF); err != nil {
+	owner := "other-process-" + randHex()
+	d.insertPreparingClaim(ctx, key, raw, owner, oldPDF)
+	conn, err := d.mdb.Conn(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
-	var trashed, trashedBeforeConversion atomic.Bool
+	defer func() {
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+		_ = conn.Close()
+	}()
+	lockHash := sha256.Sum256([]byte("lawpay-docuseal request owner\x00" + owner))
+	lockID := int64(binary.BigEndian.Uint64(lockHash[:]))
+	var locked bool
+	if err := conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, lockID).Scan(&locked); err != nil || !locked {
+		t.Fatalf("acquiring other process lock: locked %t, error %v", locked, err)
+	}
+	token := d.ctxFor(coretest.Staff)
+	busy := d.postRequest(token, key, raw)
+	if busy.status != http.StatusConflict || busy.header.Get("Retry-After") != "1" || busy.str(t, "code") != "request_in_progress" {
+		t.Fatalf("live owner: %d %s, Retry-After %q", busy.status, busy.body, busy.header.Get("Retry-After"))
+	}
+	if n := len(d.c.Converter.Calls()); n != 0 || len(d.tr.of(http.MethodPost, "/api/v1/files/"+oldPDF+"/trash")) != 0 {
+		t.Fatal("the live owner's claim was used for cleanup or conversion")
+	}
+	var unlocked bool
+	if err := conn.QueryRowContext(ctx, `SELECT pg_advisory_unlock($1)`, lockID).Scan(&unlocked); err != nil || !unlocked {
+		t.Fatalf("releasing other process lock: unlocked %t, error %v", unlocked, err)
+	}
+	var trashedBeforeConversion atomic.Bool
 	d.setHold(func(r *http.Request) {
-		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/files/"+oldPDF+"/trash" {
-			trashed.Store(true)
-		}
 		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/conversions") {
-			trashedBeforeConversion.Store(trashed.Load())
+			trashedBeforeConversion.Store(len(d.tr.of(http.MethodPost, "/api/v1/files/"+oldPDF+"/trash")) == 1)
 		}
 	})
 	defer d.setHold(nil)
-	token := d.ctxFor(coretest.Staff)
 	first := d.postRequest(token, key, raw)
 	if first.status != http.StatusCreated || first.str(t, "state") != "sent" {
 		t.Fatalf("takeover: %d %s", first.status, first.body)
+	}
+	var probeReleased bool
+	if err := conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, lockID).Scan(&probeReleased); err != nil || !probeReleased {
+		t.Fatalf("the takeover kept the other process's lock: acquired %t, error %v", probeReleased, err)
 	}
 	if !trashedBeforeConversion.Load() {
 		t.Fatal("takeover did not remove the old PDF before starting conversion")
@@ -481,6 +556,105 @@ func TestCoreDocSigRequestIdempotencyStaleClaim(t *testing.T) {
 	}
 	if len(files) != 2 || active[oldPDF] || !active[newPDF] || !active[body["file_id"].(string)] {
 		t.Fatalf("active matter files = %+v, want the DOCX and new PDF %s", files, newPDF)
+	}
+}
+
+func (d *docEnv) insertPreparingClaim(ctx context.Context, key string, raw []byte, owner, pdf string) {
+	d.t.Helper()
+	digest := sha256.Sum256([]byte(key))
+	fingerprint := sha256.Sum256(append([]byte(d.matter+"\x00"), raw...))
+	if _, err := d.mdb.ExecContext(ctx, `INSERT INTO api_request_claims
+		(user_id, key_sha256, fingerprint, state, claim_owner, claim_id, converted_document_id, created_at, updated_at)
+		VALUES ($1, $2, $3, 'preparing', $4, $5, $6, now(), now())`,
+		d.c.Staff.ID, hex.EncodeToString(digest[:]), hex.EncodeToString(fingerprint[:]), owner, randHex(), pdf); err != nil {
+		d.t.Fatal(err)
+	}
+}
+
+func TestCoreDocSigRequestIdempotencyTakeoverCleanupRetry(t *testing.T) {
+	d := newDocEnv(t, docOpts{edition: "pro"})
+	ctx := requestTestContext(t)
+	body := d.docxRequestBody()
+	raw := requestJSON(t, body)
+	oldPDF := d.upload(d.c.Staff, d.matter, "Old conversion.pdf", "application/pdf", []byte(sigPDF))
+	key := "synthetic-cleanup-retry-" + randHex()
+	d.insertPreparingClaim(ctx, key, raw, "previous-process-"+randHex(), oldPDF)
+	trashPath := "/api/v1/files/" + oldPDF + "/trash"
+	d.tr.failNext(http.MethodPost, trashPath, 1)
+
+	token := d.ctxFor(coretest.Staff)
+	first := d.postRequest(token, key, raw)
+	if first.status != http.StatusServiceUnavailable || first.str(t, "code") != "unavailable" {
+		t.Fatalf("first takeover: %d %s, want the synthetic trash error", first.status, first.body)
+	}
+	if got := d.text(`SELECT converted_document_id FROM api_request_claims WHERE state = 'preparing'`); got != oldPDF {
+		t.Fatalf("recorded PDF after failed cleanup = %q, want %q", got, oldPDF)
+	}
+	if calls := len(d.c.Converter.Calls()); calls != 0 {
+		t.Fatalf("failed cleanup made %d conversions, want 0", calls)
+	}
+	retry := d.postRequest(token, key, raw)
+	if retry.status != http.StatusCreated || retry.str(t, "state") != "sent" {
+		t.Fatalf("retry after failed cleanup: %d %s", retry.status, retry.body)
+	}
+	if got := len(d.tr.of(http.MethodPost, trashPath)); got != 2 {
+		t.Fatalf("takeover made %d trash calls, want 2", got)
+	}
+	for _, file := range d.files(d.matter) {
+		if file["id"] == oldPDF {
+			t.Fatalf("old converted PDF %s is still active", oldPDF)
+		}
+	}
+}
+
+func TestCoreDocSigRequestIdempotencyLostClaimCleansDOCX(t *testing.T) {
+	ctx := requestTestContext(t)
+	converted, holdConversion, releaseConversion := requestGate(ctx)
+	defer releaseConversion()
+	d := newDocEnv(t, docOpts{edition: "pro", afterCoreCall: func(r *http.Request, _ *http.Response) error {
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/conversions") {
+			holdConversion()
+		}
+		return nil
+	}})
+	body := d.docxRequestBody()
+	raw := requestJSON(t, body)
+	token, key := d.ctxFor(coretest.Staff), "synthetic-lost-claim-"+randHex()
+	type result struct {
+		r   resp
+		err error
+	}
+	finished := make(chan result, 1)
+	go func() {
+		r, err := d.postRequestContext(ctx, token, key, raw)
+		finished <- result{r, err}
+	}()
+	select {
+	case <-converted:
+	case done := <-finished:
+		t.Fatalf("request returned before conversion: %d %s (%v)", done.r.status, done.r.body, done.err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	replacement := randHex()
+	if _, err := d.mdb.ExecContext(ctx, `UPDATE api_request_claims SET claim_owner = $1, claim_id = $2`,
+		"replacement-process-"+randHex(), replacement); err != nil {
+		t.Fatal(err)
+	}
+	releaseConversion()
+	select {
+	case done := <-finished:
+		if done.err != nil || done.r.status != http.StatusServiceUnavailable || done.r.str(t, "code") != "request_claim_uncertain" {
+			t.Fatalf("request after losing claim: %d %s (%v)", done.r.status, done.r.body, done.err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if files := d.files(d.matter); len(files) != 1 || files[0]["id"] != body["file_id"] {
+		t.Fatalf("after losing claim, active matter files = %+v, want only the original DOCX", files)
+	}
+	if got := d.text(`SELECT claim_id FROM api_request_claims`); got != replacement {
+		t.Fatalf("replacement claim = %q, want %q", got, replacement)
 	}
 }
 
@@ -533,6 +707,49 @@ func TestCoreDocSigRequestIdempotencyDOCXCleanup(t *testing.T) {
 			}
 			if n := len(d.files(d.matter)); n != 2 {
 				t.Fatalf("after retry, found %d active matter files, want the DOCX and one PDF", n)
+			}
+		})
+	}
+}
+
+func TestCoreDocSigRequestIdempotencyCleanupDatabaseError(t *testing.T) {
+	for _, mode := range []string{"read", "delete"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := requestTestContext(t)
+			var fail atomic.Bool
+			var faults atomic.Int32
+			fail.Store(true)
+			d := newDocEnv(t, docOpts{edition: "pro", wrapDB: func(db *sql.DB) *sql.DB {
+				return withRequestDBFault(t, ctx, db, requestDBFault{beforeStatement: func(query string) error {
+					cleanupRead := mode == "read" && strings.Contains(query, "api_request_claims") && strings.HasSuffix(query, "FOR UPDATE")
+					cleanupDelete := mode == "delete" && strings.HasPrefix(query, "DELETE FROM api_request_claims")
+					if fail.Load() && (cleanupRead || cleanupDelete) {
+						faults.Add(1)
+						return errors.New("synthetic cleanup database failure")
+					}
+					return nil
+				}})
+			}})
+			body := d.docxRequestBody()
+			raw := requestJSON(t, body)
+			token, key := d.ctxFor(coretest.Staff), "synthetic-cleanup-db-"+randHex()
+			d.tr.failNextLike(http.MethodGet, "/api/v1/files/", "/download", 1)
+			first := d.postRequest(token, key, raw)
+			if first.status != http.StatusServiceUnavailable || faults.Load() == 0 {
+				t.Fatalf("first send: %d %s, cleanup database faults %d", first.status, first.body, faults.Load())
+			}
+			oldPDF := d.text(`SELECT converted_document_id FROM api_request_claims WHERE state = 'preparing'`)
+			if oldPDF == "" {
+				t.Fatal("failed cleanup lost the recorded PDF")
+			}
+			fail.Store(false)
+			retry := d.postRequest(token, key, raw)
+			if retry.status != http.StatusCreated || retry.str(t, "state") != "sent" {
+				t.Fatalf("retry after cleanup database error: %d %s", retry.status, retry.body)
+			}
+			files := d.files(d.matter)
+			if len(files) != 2 || files[0]["id"] == oldPDF || files[1]["id"] == oldPDF {
+				t.Fatalf("active matter files = %+v, want the DOCX and new PDF", files)
 			}
 		})
 	}
@@ -599,8 +816,70 @@ func TestCoreDocSigRequestIdempotencyFinalCommitError(t *testing.T) {
 	}
 }
 
+func TestCoreDocSigRequestIdempotencyUnkeyedDOCXCommitError(t *testing.T) {
+	for _, mode := range []string{"confirmed rollback", "unknown rolled back", "unknown applied"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := requestTestContext(t)
+			var armed, faulted atomic.Bool
+			d := newDocEnv(t, docOpts{edition: "pro", maxOpenConns: 1,
+				afterCoreCall: func(r *http.Request, _ *http.Response) error {
+					if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/download") {
+						armed.Store(true)
+					}
+					return nil
+				},
+				wrapDB: func(db *sql.DB) *sql.DB {
+					return withCommitFault(t, ctx, db, func(tx driver.Tx) error {
+						if !armed.Load() || !faulted.CompareAndSwap(false, true) {
+							return tx.Commit()
+						}
+						finish := tx.Rollback
+						if mode == "unknown applied" {
+							finish = tx.Commit
+						}
+						if err := finish(); err != nil {
+							return err
+						}
+						if mode == "confirmed rollback" {
+							return pgx.ErrTxCommitRollback
+						}
+						return errors.New("synthetic commit acknowledgement lost")
+					})
+				},
+			})
+			body := d.docxRequestBody()
+			first := d.postRequest(d.ctxFor(coretest.Staff), "", requestJSON(t, body))
+			if !faulted.Load() || first.status != http.StatusBadGateway {
+				t.Fatalf("unkeyed commit error: %d %s, faulted %t", first.status, first.body, faulted.Load())
+			}
+			files := d.files(d.matter)
+			requests := d.count(`SELECT count(*) FROM document_requests`)
+			if mode == "unknown applied" {
+				if len(files) != 2 || requests != 1 {
+					t.Fatalf("applied commit left files %+v and %d requests, want the DOCX, converted PDF and request", files, requests)
+				}
+			} else if len(files) != 1 || files[0]["id"] != body["file_id"] || requests != 0 {
+				t.Fatalf("rolled back commit left files %+v and %d requests, want only the DOCX", files, requests)
+			}
+			if n := len(d.docuseal().Submissions()); n != 0 {
+				t.Fatalf("unkeyed commit error made %d submissions, want 0", n)
+			}
+		})
+	}
+}
+
 // withCommitFault opens another pool with the module login and wraps only driver commits.
 func withCommitFault(t *testing.T, ctx context.Context, db *sql.DB, commit func(driver.Tx) error) *sql.DB {
+	t.Helper()
+	return withRequestDBFault(t, ctx, db, requestDBFault{commit: commit})
+}
+
+type requestDBFault struct {
+	commit          func(driver.Tx) error
+	beforeStatement func(string) error
+}
+
+func withRequestDBFault(t *testing.T, ctx context.Context, db *sql.DB, fault requestDBFault) *sql.DB {
 	t.Helper()
 	conn, err := db.Conn(ctx)
 	if err != nil {
@@ -614,35 +893,53 @@ func withCommitFault(t *testing.T, ctx context.Context, db *sql.DB, commit func(
 	}); err != nil {
 		t.Fatal(err)
 	}
-	wrapped := sql.OpenDB(commitFaultConnector{Connector: stdlib.GetConnector(*config), commit: commit})
+	wrapped := sql.OpenDB(requestFaultConnector{Connector: stdlib.GetConnector(*config), fault: fault})
 	t.Cleanup(func() { _ = wrapped.Close() })
 	return wrapped
 }
 
-type commitFaultConnector struct {
+type requestFaultConnector struct {
 	driver.Connector
-	commit func(driver.Tx) error
+	fault requestDBFault
 }
 
-func (c commitFaultConnector) Connect(ctx context.Context) (driver.Conn, error) {
+func (c requestFaultConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	conn, err := c.Connector.Connect(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return commitFaultConn{Conn: conn.(*stdlib.Conn), commit: c.commit}, nil
+	return requestFaultConn{Conn: conn.(*stdlib.Conn), fault: c.fault}, nil
 }
 
-type commitFaultConn struct {
+type requestFaultConn struct {
 	*stdlib.Conn
-	commit func(driver.Tx) error
+	fault requestDBFault
 }
 
-func (c commitFaultConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+func (c requestFaultConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
 	tx, err := c.Conn.BeginTx(ctx, opts)
-	if err != nil {
-		return nil, err
+	if err != nil || c.fault.commit == nil {
+		return tx, err
 	}
-	return commitFaultTx{Tx: tx, commit: c.commit}, nil
+	return commitFaultTx{Tx: tx, commit: c.fault.commit}, nil
+}
+
+func (c requestFaultConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	if c.fault.beforeStatement != nil {
+		if err := c.fault.beforeStatement(query); err != nil {
+			return nil, err
+		}
+	}
+	return c.Conn.ExecContext(ctx, query, args)
+}
+
+func (c requestFaultConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	if c.fault.beforeStatement != nil {
+		if err := c.fault.beforeStatement(query); err != nil {
+			return nil, err
+		}
+	}
+	return c.Conn.QueryContext(ctx, query, args)
 }
 
 type commitFaultTx struct {
@@ -724,8 +1021,8 @@ func TestCoreDocSigRequestIdempotencyDOCXCancellation(t *testing.T) {
 	d.mu.Lock()
 	stats := d.moduleDB.Stats()
 	d.mu.Unlock()
-	if stats.InUse != 0 {
-		t.Fatalf("held cleanup has %d module database connections in use, want 0", stats.InUse)
+	if stats.InUse != 1 {
+		t.Fatalf("held cleanup has %d module database connections in use, want only the process lock", stats.InUse)
 	}
 	busy := d.postRequest(token, key, raw)
 	if busy.status != http.StatusConflict || busy.header.Get("Retry-After") != "1" || busy.str(t, "code") != "request_in_progress" {

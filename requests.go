@@ -13,6 +13,7 @@ import (
 
 	"github.com/CharitonMedia/togavsu-lawpay-docuseal/adapters"
 	"github.com/CharitonMedia/togavsu-lawpay-docuseal/internal/coreapi"
+	"github.com/jackc/pgx/v5"
 )
 
 // Signing any document (PRD section 11): a request sends one matter file, or one mapped
@@ -309,19 +310,23 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, claim *
 		tplID = tm.DocuSealTemplateID
 	}
 	bg := context.WithoutCancel(ctx)
-	var commitAttempted bool
+	var unkeyedPDF string
+	var keepPDF bool
 	if file.Kind() == "docx" {
 		converted, convertErr := s.core.Convert(ctx, a.auth, file.ID)
 		if converted.ID != "" {
 			if claim == nil {
+				unkeyedPDF = converted.ID
 				defer func() {
-					// An unkeyed commit may have applied even if it returned an error.
-					if !commitAttempted {
+					if !keepPDF {
 						_ = s.trashRequestPDF(bg, a, converted.ID)
 					}
 				}()
-			} else if err := s.recordRequestPDF(bg, claim, converted.ID); err != nil {
-				return Request{}, err
+			} else {
+				claim.convertedID = converted.ID
+				if err := s.recordRequestPDF(bg, claim, converted.ID); err != nil {
+					return Request{}, err
+				}
 			}
 		}
 		if convertErr != nil {
@@ -332,11 +337,21 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, claim *
 			return Request{}, err
 		}
 	}
-	tx, err := s.c.DB.BeginTx(ctx, nil)
+	conn, err := s.c.DB.Conn(ctx)
+	if err != nil {
+		return Request{}, err
+	}
+	defer func() { _ = conn.Close() }()
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return Request{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if unkeyedPDF != "" {
+		if err := lockUnkeyedRequestCommit(ctx, tx, id); err != nil {
+			return Request{}, err
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO document_requests (id, matter_id, state, title, file_id, file_version_id, source, docuseal_template_id,
 		order_mode, message_subject, message_body, sent_by, consumer_module, consumer_request_id, last_action_by, created_at, updated_at)
 		VALUES ($1, $2, 'sending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $11, $14, $14)`,
@@ -365,15 +380,21 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, claim *
 			return Request{}, err
 		}
 	}
-	commitAttempted = true
-	if err := tx.Commit(); err != nil {
+	commitErr := tx.Commit()
+	if commitErr != nil && unkeyedPDF != "" && !errors.Is(commitErr, pgx.ErrTxCommitRollback) {
+		discardRequestConnection(conn)
+		keepPDF = s.keepUnkeyedRequestPDF(bg, id)
+	}
+	_ = conn.Close()
+	if commitErr != nil {
 		if claim == nil {
-			return Request{}, err
+			return Request{}, commitErr
 		}
-		if err := s.resolveRequestCommit(bg, claim, err); err != nil {
+		if err := s.resolveRequestCommit(bg, claim, commitErr); err != nil {
 			return Request{}, err
 		}
 	}
+	keepPDF = true
 	if claim != nil {
 		claim.ready = true
 	}
@@ -421,8 +442,10 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, claim *
 			return Request{}, fail(http.StatusBadGateway, "send_failed", "The document wasn't sent. "+cause)
 		}
 		if claim != nil {
-			if err := s.setRequest(bg, id, `state = 'error', last_error = $3`, cause); err != nil {
-				s.c.Logf("lawpay-docuseal: recording failed request %s: %v", id, err)
+			if !s.retryRequestFailure(bg, "recording failed request", id, func(ctx context.Context) error {
+				return s.setRequest(ctx, id, `state = 'error', last_error = $3`, cause)
+			}) {
+				claim.failure = cause
 			}
 		} else if err := s.deleteArchivedRequest(bg, id); err != nil {
 			s.c.Logf("lawpay-docuseal: deleting archived request %s: %v", id, err)
@@ -484,6 +507,31 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, claim *
 		s.c.Logf("lawpay-docuseal: links for request %s: %v", id, err)
 	}
 	return s.requestView(bg, id)
+}
+
+func lockUnkeyedRequestCommit(ctx context.Context, tx *sql.Tx, id string) error {
+	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, requestLockID("lawpay-docuseal request commit", id))
+	return err
+}
+
+func (s *Server) keepUnkeyedRequestPDF(ctx context.Context, id string) bool {
+	err := func() error {
+		tx, err := s.c.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		// Wait for the original transaction to finish before checking for its row.
+		if err := lockUnkeyedRequestCommit(ctx, tx, id); err != nil {
+			return err
+		}
+		var found string
+		return tx.QueryRowContext(ctx, `SELECT id FROM document_requests WHERE id = $1`, id).Scan(&found)
+	}()
+	if err != nil && !errors.Is(err, errNoRows) {
+		s.c.Logf("lawpay-docuseal: checking request %s after commit error: %v", id, err)
+	}
+	return !errors.Is(err, errNoRows)
 }
 
 func (s *Server) deleteArchivedRequest(ctx context.Context, id string) error {

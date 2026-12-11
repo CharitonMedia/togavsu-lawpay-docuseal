@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/CharitonMedia/togavsu-lawpay-docuseal/adapters"
@@ -71,6 +72,9 @@ type Server struct {
 	c     Config
 	core  *coreapi.Client
 	pages pageCache
+
+	requestOwnerMu sync.Mutex
+	requestOwner   *sql.Conn
 
 	// test hooks for fault injection; nil in production.
 	failStoreIDs func() error

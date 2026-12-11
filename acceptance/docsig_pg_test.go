@@ -162,10 +162,15 @@ func newDocEnv(t *testing.T, o docOpts) *docEnv {
 			db = o.wrapDB(db)
 		}
 		if o.maxOpenConns > 0 {
-			db.SetMaxOpenConns(o.maxOpenConns)
+			// The process lock also reserves one session for the server lifetime.
+			db.SetMaxOpenConns(o.maxOpenConns + 1)
 		}
 		srv := lawpaydocuseal.New(lawpaydocuseal.Config{Core: m.CoreURL, Token: m.Token, WebhookSecret: m.WebhookSecret, DB: db,
 			HTTP: &http.Client{Transport: routeTransport{d}}, Clock: e.clock, SkewSeconds: 300, Logf: e.logs.Logf})
+		if err := srv.StartRequestClaims(requestTestContext(t)); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(srv.CloseRequestClaims)
 		e.mu.Lock()
 		e.srv = srv
 		d.moduleDB = db
