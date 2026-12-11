@@ -734,6 +734,7 @@
    "post": {
     "operationId": "sendRequest",
     "summary": "Send a document or a mapped template for signature",
+    "description": "A same-key retry can recover preparation interrupted by a module restart and clean up a converted PDF whose file ID the module saved. If the core's conversion response is lost before the module receives a file ID, an extra PDF can remain on the matter. If the send is interrupted during the DocuSeal call, a same-key retry returns the saved request in its current state. Recovery of that send is outside the scope of a retry.",
     "parameters": [
      {
       "name": "Idempotency-Key",
@@ -807,6 +808,16 @@
      },
      "502": {
       "description": "If the original call had an Idempotency-Key, retry with the same key, body and matter after a 5xx response or a lost response. If a request was created, the retry returns it in its current state. Use a new key only when you intend to start a separate send, for example after a replay shows the request in error.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "A service was unavailable during preparation, or the module could not confirm that the request was saved (request_claim_uncertain). For a keyed call, retry with the same Idempotency-Key, body and matter.",
       "content": {
        "application/json": {
         "schema": {

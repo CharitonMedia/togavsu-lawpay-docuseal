@@ -2,7 +2,6 @@ package lawpaydocuseal
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -147,19 +146,11 @@ func (s *Server) TemplateMaps(ctx context.Context, v viewer) ([]TemplateMap, err
 
 // templateMapFor finds an active map by its id or its DocuSeal template id.
 func (s *Server) templateMapFor(ctx context.Context, id string, docuseal int64) (TemplateMap, error) {
-	return queryTemplateMap(ctx, s.c.DB, id, docuseal)
-}
-
-type rowQuerier interface {
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}
-
-func queryTemplateMap(ctx context.Context, db rowQuerier, id string, docuseal int64) (TemplateMap, error) {
 	col, val := "id", any(id)
 	if id == "" {
 		col, val = "docuseal_template_id", docuseal
 	}
-	tm, err := scanTemplateMap(db.QueryRowContext(ctx, `SELECT `+templateMapCols+` FROM template_maps WHERE `+col+` = $1`, val))
+	tm, err := scanTemplateMap(s.c.DB.QueryRowContext(ctx, `SELECT `+templateMapCols+` FROM template_maps WHERE `+col+` = $1`, val))
 	if errors.Is(err, errNoRows) || (err == nil && !tm.Active) {
 		return tm, invalidInput("template_not_mapped", "That DocuSeal template isn't mapped for use in Togavsu. An admin maps it in Settings.", "template_map_id")
 	}
@@ -342,13 +333,9 @@ type Layout struct {
 }
 
 func (s *Server) layout(ctx context.Context, file string) (Layout, bool, error) {
-	return queryLayout(ctx, s.c.DB, file)
-}
-
-func queryLayout(ctx context.Context, db rowQuerier, file string) (Layout, bool, error) {
 	l := Layout{FileID: file}
 	var signers, fields []byte
-	err := db.QueryRowContext(ctx, `SELECT version_id, signers, fields, updated_at FROM field_layouts WHERE file_id = $1`, file).
+	err := s.c.DB.QueryRowContext(ctx, `SELECT version_id, signers, fields, updated_at FROM field_layouts WHERE file_id = $1`, file).
 		Scan(&l.VersionID, &signers, &fields, &l.UpdatedAt)
 	if errors.Is(err, errNoRows) {
 		return l, false, nil

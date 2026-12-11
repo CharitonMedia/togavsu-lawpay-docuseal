@@ -2,6 +2,7 @@ package acceptance
 
 import (
 	"crypto/ed25519"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -41,6 +42,7 @@ type docOpts struct {
 	consumer      bool
 	maxOpenConns  int
 	afterCoreCall func(*http.Request, *http.Response) error
+	wrapDB        func(*sql.DB) *sql.DB
 }
 
 // textCall is one sms.send.v1 call the texting fixture took.
@@ -51,7 +53,8 @@ type textCall struct {
 
 type docEnv struct {
 	*coreEnv
-	opts docOpts
+	opts     docOpts
+	moduleDB *sql.DB
 
 	dsMu sync.Mutex
 	dss  *fake.DocuSealServer
@@ -154,13 +157,18 @@ func newDocEnv(t *testing.T, o docOpts) *docEnv {
 		tr: &coreTransport{base: c.URL}, tokens: map[string]string{}, matter: c.Open, client: c.ClientContact}
 	d := &docEnv{coreEnv: e, opts: o, optedOut: map[string]bool{}}
 	c.Serve(modID, func(m coretest.Module) http.Handler {
-		if o.maxOpenConns > 0 {
-			m.DB.SetMaxOpenConns(o.maxOpenConns)
+		db := m.DB
+		if o.wrapDB != nil {
+			db = o.wrapDB(db)
 		}
-		srv := lawpaydocuseal.New(lawpaydocuseal.Config{Core: m.CoreURL, Token: m.Token, WebhookSecret: m.WebhookSecret, DB: m.DB,
+		if o.maxOpenConns > 0 {
+			db.SetMaxOpenConns(o.maxOpenConns)
+		}
+		srv := lawpaydocuseal.New(lawpaydocuseal.Config{Core: m.CoreURL, Token: m.Token, WebhookSecret: m.WebhookSecret, DB: db,
 			HTTP: &http.Client{Transport: routeTransport{d}}, Clock: e.clock, SkewSeconds: 300, Logf: e.logs.Logf})
 		e.mu.Lock()
 		e.srv = srv
+		d.moduleDB = db
 		e.mu.Unlock()
 		return srv.Handler()
 	})

@@ -5,19 +5,25 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/base64"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/CharitonMedia/togavsu/pkg/modulekit/coretest"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 func (d *docEnv) postRequest(token, key string, body []byte) resp {
@@ -103,7 +109,7 @@ func TestCoreDocSigRequestIdempotency(t *testing.T) {
 	if got := d.count(sentLinks); got != beforeLinks+1 {
 		t.Fatalf("first send and retry delivered %d links, want 1", got-beforeLinks)
 	}
-	if n := d.count(`SELECT count(*) FROM api_request_keys WHERE user_id = $1 AND key_sha256 = $2 AND request_id = $3`, d.c.Staff.ID, digest, id); n != 1 {
+	if n := d.count(`SELECT count(*) FROM api_request_key_states WHERE user_id = $1 AND key_sha256 = $2 AND request_id = $3`, d.c.Staff.ID, digest, id); n != 1 {
 		t.Fatalf("staff key links to %d requests, want 1", n)
 	}
 
@@ -123,7 +129,7 @@ func TestCoreDocSigRequestIdempotency(t *testing.T) {
 	if got := len(d.docuseal().Submissions()); got != beforeSubmissions+2 {
 		t.Fatalf("two users made %d submissions, want 2", got-beforeSubmissions)
 	}
-	if n := d.count(`SELECT count(*) FROM api_request_keys WHERE user_id = $1 AND key_sha256 = $2 AND request_id = $3`, d.c.Attorney.ID, digest, other.str(t, "id")); n != 1 {
+	if n := d.count(`SELECT count(*) FROM api_request_key_states WHERE user_id = $1 AND key_sha256 = $2 AND request_id = $3`, d.c.Attorney.ID, digest, other.str(t, "id")); n != 1 {
 		t.Fatalf("attorney key links to %d requests, want 1", n)
 	}
 
@@ -202,7 +208,7 @@ func TestCoreDocSigRequestIdempotencyCreateRefused(t *testing.T) {
 		t.Fatalf("refused send: %d %s", first.status, first.body)
 	}
 	sum := sha256.Sum256([]byte(key))
-	id := d.text(`SELECT request_id FROM api_request_keys WHERE user_id = $1 AND key_sha256 = $2`, d.c.Staff.ID, hex.EncodeToString(sum[:]))
+	id := d.text(`SELECT request_id FROM api_request_key_states WHERE user_id = $1 AND key_sha256 = $2`, d.c.Staff.ID, hex.EncodeToString(sum[:]))
 	replay := d.postRequest(token, key, raw)
 	if replay.status != http.StatusCreated || replay.str(t, "id") != id || replay.str(t, "state") != "error" {
 		t.Fatalf("replay of refused send: %d %s, want 201 for failed request %s", replay.status, replay.body, id)
@@ -230,7 +236,7 @@ func TestCoreDocSigRequestIdempotencyArchivedSend(t *testing.T) {
 		t.Fatalf("failed send should leave one archived submission, got %+v", subs)
 	}
 	sum := sha256.Sum256([]byte(key))
-	id := d.text(`SELECT k.request_id FROM api_request_keys k JOIN document_requests r ON r.id = k.request_id
+	id := d.text(`SELECT k.request_id FROM api_request_key_states k JOIN document_requests r ON r.id = k.request_id
 		WHERE k.user_id = $1 AND k.key_sha256 = $2 AND r.state = 'error' AND r.last_error = $3`,
 		d.c.Staff.ID, hex.EncodeToString(sum[:]), reason)
 	replay := d.postRequest(token, key, raw)
@@ -263,15 +269,13 @@ func TestCoreDocSigRequestIdempotencyConcurrentReplays(t *testing.T) {
 	}
 	id := first.str(t, "id")
 
-	// Hold this key's lock to verify that committed replays bypass it.
-	digest := sha256.Sum256([]byte(key))
-	lockHash := sha256.Sum256([]byte("api_request_keys\x00" + d.c.Staff.ID + "\x00" + hex.EncodeToString(digest[:])))
+	// Allow plain reads only. This blocks both claim writes and SELECT FOR UPDATE.
 	tx, err := d.mdb.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, int64(binary.BigEndian.Uint64(lockHash[:]))); err != nil {
+	if _, err := tx.ExecContext(ctx, `LOCK TABLE api_request_claims, api_request_keys IN EXCLUSIVE MODE`); err != nil {
 		t.Fatal(err)
 	}
 
@@ -283,7 +287,11 @@ func TestCoreDocSigRequestIdempotencyConcurrentReplays(t *testing.T) {
 	replays := make(chan result, 2)
 	for range 2 {
 		go func() {
-			<-start
+			select {
+			case <-start:
+			case <-ctx.Done():
+				return
+			}
 			replay, err := d.postRequestContext(ctx, token, key, raw)
 			replays <- result{replay, err}
 		}()
@@ -301,13 +309,102 @@ func TestCoreDocSigRequestIdempotencyConcurrentReplays(t *testing.T) {
 	}
 }
 
-func TestCoreDocSigRequestIdempotencyConcurrentDOCX(t *testing.T) {
+func TestCoreDocSigRequestIdempotencyLegacyKey(t *testing.T) {
 	d := newDocEnv(t, docOpts{edition: "pro"})
+	ctx := requestTestContext(t)
+	raw := requestJSON(t, d.requestBody())
+	token := d.ctxFor(coretest.Staff)
+	first := d.postRequest(token, "", raw)
+	if first.status != http.StatusCreated {
+		t.Fatalf("send for legacy key: %d %s", first.status, first.body)
+	}
+	id := first.str(t, "id")
+	key := "synthetic-legacy-" + randHex()
+	digest := sha256.Sum256([]byte(key))
+	fingerprint := sha256.Sum256(append([]byte(d.matter+"\x00"), raw...))
+	if _, err := d.mdb.ExecContext(ctx, `INSERT INTO api_request_keys
+		(user_id, key_sha256, fingerprint, request_id, created_at) VALUES ($1, $2, $3, $4, now())`,
+		d.c.Staff.ID, hex.EncodeToString(digest[:]), hex.EncodeToString(fingerprint[:]), id); err != nil {
+		t.Fatal(err)
+	}
+	replay := d.postRequest(token, key, raw)
+	if replay.status != http.StatusCreated || replay.str(t, "id") != id || replay.str(t, "state") != "sent" {
+		t.Fatalf("legacy replay: %d %s, want 201 and sent for %s", replay.status, replay.body, id)
+	}
+	if n := d.count(`SELECT count(*) FROM api_request_claims`); n != 0 {
+		t.Fatalf("legacy replay wrote %d claims, want 0", n)
+	}
+}
+
+func TestCoreDocSigRequestIdempotencyConcurrentDOCX(t *testing.T) {
+	d := newDocEnv(t, docOpts{edition: "pro", maxOpenConns: 1})
 	body := d.docxRequestBody()
+	otherBody := maps.Clone(body)
+	otherBody["file_id"] = d.upload(d.c.Staff, d.matter, "Independent.pdf", "application/pdf", []byte(sigPDF))
+	other := requestJSON(t, otherBody)
 	conversionPath := "/api/v1/files/" + body["file_id"].(string) + "/conversions"
-	d.checkConcurrentRequests(body, func(r *http.Request) bool {
-		return r.Method == http.MethodPost && r.URL.Path == conversionPath
+	ctx := requestTestContext(t)
+	converting, holdConversion, releaseConversion := requestGate(ctx)
+	defer releaseConversion()
+	d.setHold(func(r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == conversionPath {
+			holdConversion()
+		}
 	})
+	defer d.setHold(nil)
+	key := "synthetic-concurrent-docx-" + randHex()
+	token := d.ctxFor(coretest.Staff)
+	raw := requestJSON(t, body)
+	type result struct {
+		response resp
+		err      error
+	}
+	first := make(chan result, 1)
+	go func() {
+		r, err := d.postRequestContext(ctx, token, key, raw)
+		first <- result{r, err}
+	}()
+	select {
+	case <-converting:
+	case returned := <-first:
+		t.Fatalf("first call returned before conversion: %d %s (%v)", returned.response.status, returned.response.body, returned.err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	d.mu.Lock()
+	stats := d.moduleDB.Stats()
+	d.mu.Unlock()
+	if stats.InUse != 0 {
+		t.Fatalf("held conversion has %d module database connections in use, want 0", stats.InUse)
+	}
+	busy := d.postRequest(token, key, raw)
+	if busy.status != http.StatusConflict || busy.header.Get("Retry-After") != "1" || busy.str(t, "code") != "request_in_progress" {
+		t.Fatalf("same-key call: %d %s, Retry-After %q", busy.status, busy.body, busy.header.Get("Retry-After"))
+	}
+	if n := len(d.c.Converter.Calls()); n != 0 {
+		t.Fatalf("same-key competitor made %d conversions while the first call was held, want 0", n)
+	}
+	ids := map[string]bool{}
+	for _, independentKey := range []string{"synthetic-independent-" + randHex(), ""} {
+		r := d.postRequest(token, independentKey, other)
+		if r.status != http.StatusCreated || r.str(t, "state") != "sent" {
+			t.Fatalf("independent call with key %q: %d %s", independentKey, r.status, r.body)
+		}
+		ids[r.str(t, "id")] = true
+	}
+	releaseConversion()
+	select {
+	case sent := <-first:
+		if sent.err != nil || sent.response.status != http.StatusCreated || sent.response.str(t, "state") != "sent" {
+			t.Fatalf("original call: %d %s (%v)", sent.response.status, sent.response.body, sent.err)
+		}
+		ids[sent.response.str(t, "id")] = true
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if len(ids) != 3 || d.count(`SELECT count(*) FROM document_requests`) != 3 {
+		t.Fatalf("expected three distinct requests, got %v", ids)
+	}
 	if calls := d.c.Converter.Calls(); len(calls) != 1 || calls[0].To != "pdf" {
 		t.Fatalf("converter calls %+v, want one PDF conversion", calls)
 	}
@@ -317,8 +414,8 @@ func TestCoreDocSigRequestIdempotencyConcurrentDOCX(t *testing.T) {
 			pdfs++
 		}
 	}
-	if pdfs != 1 {
-		t.Fatalf("found %d PDFs on the matter, want 1", pdfs)
+	if pdfs != 2 {
+		t.Fatalf("found %d PDFs on the matter, want the independent calls' PDF and one converted PDF", pdfs)
 	}
 }
 
@@ -330,6 +427,60 @@ func (d *docEnv) docxRequestBody() map[string]any {
 		"matter_id": d.matter, "file_id": docx,
 		"signers": []map[string]any{{"contact_id": d.avery}},
 		"fields":  []map[string]any{placed("s1", "signature", 1, 0.1, 0.8)},
+	}
+}
+
+func TestCoreDocSigRequestIdempotencyStaleClaim(t *testing.T) {
+	d := newDocEnv(t, docOpts{edition: "pro"})
+	ctx := requestTestContext(t)
+	body := d.docxRequestBody()
+	raw := requestJSON(t, body)
+	oldPDF := d.upload(d.c.Staff, d.matter, "Old conversion.pdf", "application/pdf", []byte(sigPDF))
+	key := "synthetic-stale-claim-" + randHex()
+	digest := sha256.Sum256([]byte(key))
+	fingerprint := sha256.Sum256(append([]byte(d.matter+"\x00"), raw...))
+	if _, err := d.mdb.ExecContext(ctx, `INSERT INTO api_request_claims
+		(user_id, key_sha256, fingerprint, state, claim_owner, claim_id, converted_document_id, created_at, updated_at)
+		VALUES ($1, $2, $3, 'preparing', $4, $5, $6, now(), now())`,
+		d.c.Staff.ID, hex.EncodeToString(digest[:]), hex.EncodeToString(fingerprint[:]), "previous-process", "previous-attempt", oldPDF); err != nil {
+		t.Fatal(err)
+	}
+	var trashed, trashedBeforeConversion atomic.Bool
+	d.setHold(func(r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/files/"+oldPDF+"/trash" {
+			trashed.Store(true)
+		}
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/conversions") {
+			trashedBeforeConversion.Store(trashed.Load())
+		}
+	})
+	defer d.setHold(nil)
+	token := d.ctxFor(coretest.Staff)
+	first := d.postRequest(token, key, raw)
+	if first.status != http.StatusCreated || first.str(t, "state") != "sent" {
+		t.Fatalf("takeover: %d %s", first.status, first.body)
+	}
+	if !trashedBeforeConversion.Load() {
+		t.Fatal("takeover did not remove the old PDF before starting conversion")
+	}
+	replay := d.postRequest(token, key, raw)
+	if replay.status != http.StatusCreated || replay.str(t, "id") != first.str(t, "id") {
+		t.Fatalf("takeover replay: %d %s", replay.status, replay.body)
+	}
+	if calls := len(d.c.Converter.Calls()); calls != 1 {
+		t.Fatalf("takeover and replay made %d conversions, want 1", calls)
+	}
+	if n := d.count(`SELECT count(*) FROM document_requests`); n != 1 {
+		t.Fatalf("takeover and replay made %d requests, want 1", n)
+	}
+	newPDF := d.text(`SELECT converted_document_id FROM api_request_key_states WHERE state = 'ready' AND request_id = $1`, first.str(t, "id"))
+	files := d.files(d.matter)
+	active := map[string]bool{}
+	for _, file := range files {
+		active[jsonStr(t, file, "id")] = true
+	}
+	if len(files) != 2 || active[oldPDF] || !active[newPDF] || !active[body["file_id"].(string)] {
+		t.Fatalf("active matter files = %+v, want the DOCX and new PDF %s", files, newPDF)
 	}
 }
 
@@ -366,7 +517,7 @@ func TestCoreDocSigRequestIdempotencyDOCXCleanup(t *testing.T) {
 			if files := d.files(d.matter); len(files) != 1 || files[0]["id"] != body["file_id"] {
 				t.Fatalf("after failed download, active matter files = %+v, want only the original DOCX", files)
 			}
-			if n := d.count(`SELECT count(*) FROM api_request_keys`); n != 0 {
+			if n := d.count(`SELECT count(*) FROM api_request_key_states`); n != 0 {
 				t.Fatalf("failed request left %d key rows, want 0", n)
 			}
 			if n := d.count(`SELECT count(*) FROM document_requests`); n != 0 {
@@ -386,6 +537,120 @@ func TestCoreDocSigRequestIdempotencyDOCXCleanup(t *testing.T) {
 		})
 	}
 }
+
+func TestCoreDocSigRequestIdempotencyFinalCommitError(t *testing.T) {
+	for _, mode := range []string{"applied", "rolled back"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := requestTestContext(t)
+			var armed, faulted atomic.Bool
+			d := newDocEnv(t, docOpts{edition: "pro", maxOpenConns: 1,
+				afterCoreCall: func(r *http.Request, _ *http.Response) error {
+					// The converted PDF has been recorded. The next commit is the final one.
+					if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/download") {
+						armed.Store(true)
+					}
+					return nil
+				},
+				wrapDB: func(db *sql.DB) *sql.DB {
+					return withCommitFault(t, ctx, db, func(tx driver.Tx) error {
+						if !armed.Load() || !faulted.CompareAndSwap(false, true) {
+							return tx.Commit()
+						}
+						finish := tx.Commit
+						if mode == "rolled back" {
+							finish = tx.Rollback
+						}
+						if err := finish(); err != nil {
+							return err
+						}
+						return errors.New("synthetic commit acknowledgement lost")
+					})
+				},
+			})
+			raw := requestJSON(t, d.docxRequestBody())
+			token := d.ctxFor(coretest.Staff)
+			key := "synthetic-commit-error-" + randHex()
+			first := d.postRequest(token, key, raw)
+			if !faulted.Load() {
+				t.Fatalf("final commit fault did not run (%d %s)", first.status, first.body)
+			}
+			if mode == "rolled back" {
+				if first.status != http.StatusServiceUnavailable || first.str(t, "code") != "request_claim_uncertain" ||
+					!strings.Contains(first.str(t, "message"), "Retry with the same key") {
+					t.Fatalf("rolled back final commit: %d %s, want 503 with a same-key retry", first.status, first.body)
+				}
+				if len(d.files(d.matter)) != 1 || d.count(`SELECT count(*) FROM api_request_key_states`) != 0 ||
+					d.count(`SELECT count(*) FROM document_requests`) != 0 || len(d.docuseal().Submissions()) != 0 {
+					t.Fatal("rolled back final commit left a PDF, key, request or submission")
+				}
+				first = d.postRequest(token, key, raw)
+			}
+			if first.status != http.StatusCreated || first.str(t, "state") != "sent" {
+				t.Fatalf("send after final commit error: %d %s, want 201 and sent", first.status, first.body)
+			}
+			replay := d.postRequest(token, key, raw)
+			if replay.status != http.StatusCreated || replay.str(t, "id") != first.str(t, "id") || replay.str(t, "state") != "sent" {
+				t.Fatalf("replay after final commit error: %d %s", replay.status, replay.body)
+			}
+			if len(d.files(d.matter)) != 2 || d.count(`SELECT count(*) FROM document_requests`) != 1 || len(d.docuseal().Submissions()) != 1 {
+				t.Fatal("expected one retained converted PDF, request and submission")
+			}
+		})
+	}
+}
+
+// withCommitFault opens another pool with the module login and wraps only driver commits.
+func withCommitFault(t *testing.T, ctx context.Context, db *sql.DB, commit func(driver.Tx) error) *sql.DB {
+	t.Helper()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	var config *pgx.ConnConfig
+	if err := conn.Raw(func(raw any) error {
+		config = raw.(*stdlib.Conn).Conn().Config()
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wrapped := sql.OpenDB(commitFaultConnector{Connector: stdlib.GetConnector(*config), commit: commit})
+	t.Cleanup(func() { _ = wrapped.Close() })
+	return wrapped
+}
+
+type commitFaultConnector struct {
+	driver.Connector
+	commit func(driver.Tx) error
+}
+
+func (c commitFaultConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Connector.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return commitFaultConn{Conn: conn.(*stdlib.Conn), commit: c.commit}, nil
+}
+
+type commitFaultConn struct {
+	*stdlib.Conn
+	commit func(driver.Tx) error
+}
+
+func (c commitFaultConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+	tx, err := c.Conn.BeginTx(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	return commitFaultTx{Tx: tx, commit: c.commit}, nil
+}
+
+type commitFaultTx struct {
+	driver.Tx
+	commit func(driver.Tx) error
+}
+
+func (tx commitFaultTx) Commit() error { return tx.commit(tx.Tx) }
 
 func TestCoreDocSigRequestIdempotencyDOCXCancellation(t *testing.T) {
 	ctx := requestTestContext(t)
@@ -455,16 +720,26 @@ func TestCoreDocSigRequestIdempotencyDOCXCancellation(t *testing.T) {
 		t.Fatal(ctx.Err())
 	}
 
-	// The retry needs the same lock and the only database connection while cleanup waits.
-	retry, err := d.postRequestContext(ctx, token, key, raw)
-	if err != nil || retry.status != http.StatusCreated || retry.str(t, "state") != "sent" {
-		t.Fatalf("retry after cancellation: %d %s (%v), want 201 and sent", retry.status, retry.body, err)
+	// The claim remains busy until cleanup finishes, but cleanup leaves the connection free.
+	d.mu.Lock()
+	stats := d.moduleDB.Stats()
+	d.mu.Unlock()
+	if stats.InUse != 0 {
+		t.Fatalf("held cleanup has %d module database connections in use, want 0", stats.InUse)
+	}
+	busy := d.postRequest(token, key, raw)
+	if busy.status != http.StatusConflict || busy.header.Get("Retry-After") != "1" || busy.str(t, "code") != "request_in_progress" {
+		t.Fatalf("retry while cleanup waits: %d %s, Retry-After %q", busy.status, busy.body, busy.header.Get("Retry-After"))
 	}
 	releaseCleanup()
 	select {
 	case <-finished:
 	case <-ctx.Done():
 		t.Fatalf("waiting for the cancelled call to finish: %v", ctx.Err())
+	}
+	retry := d.postRequest(token, key, raw)
+	if retry.status != http.StatusCreated || retry.str(t, "state") != "sent" {
+		t.Fatalf("retry after cancellation: %d %s, want 201 and sent", retry.status, retry.body)
 	}
 	if files := d.files(d.matter); len(files) != 2 {
 		t.Fatalf("after cancellation and retry, active matter files = %+v, want the DOCX and one PDF", files)

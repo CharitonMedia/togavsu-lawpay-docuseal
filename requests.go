@@ -128,10 +128,6 @@ type SendInput struct {
 	Reminders  *ReminderInput `json:"reminders"`
 }
 
-type apiRequestKey struct {
-	userID, digest, fingerprint string
-}
-
 // Field types the placement screen offers, and the DocuSeal type each is sent as.
 var fieldTypes = map[string]string{"signature": "signature", "initials": "initials", "date_signed": "date", "text": "text",
 	"checkbox": "checkbox", "name": "text"}
@@ -159,43 +155,10 @@ type resolvedSigner struct {
 
 // SendRequest sends a document or template for signature.
 func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Request, error) {
-	return s.sendRequest(ctx, a, in, nil, nil)
+	return s.sendRequest(ctx, a, in, nil)
 }
 
-type requestTx struct {
-	*sql.Tx
-	conn *sql.Conn
-}
-
-func (s *Server) beginRequestTx(ctx context.Context, opts *sql.TxOptions) (*requestTx, error) {
-	conn, err := s.c.DB.Conn(ctx)
-	if err != nil {
-		return nil, err
-	}
-	tx, err := conn.BeginTx(ctx, opts)
-	if err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	return &requestTx{Tx: tx, conn: conn}, nil
-}
-
-func (tx *requestTx) close() {
-	if tx.conn == nil {
-		return
-	}
-	_ = tx.Rollback()
-	// Close waits for database/sql to finish rolling back on cancellation.
-	_ = tx.conn.Close()
-	tx.conn = nil
-}
-
-// For a keyed send, tx holds the key lock until the new request and key are committed.
-func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *requestTx, key *apiRequestKey) (Request, error) {
-	var db rowQuerier = s.c.DB
-	if tx != nil {
-		db = tx
-	}
+func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, claim *requestClaim) (Request, error) {
 	st, err := s.settings(ctx)
 	if err != nil {
 		return Request{}, err
@@ -246,7 +209,7 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *req
 	case in.FileID != "" && (in.TemplateMapID != "" || in.DocuSealTemplateID != zero):
 		return Request{}, invalidInput("validation_failed", "Send a file or a template, not both.", "file_id")
 	case in.TemplateMapID != "" || in.DocuSealTemplateID != zero:
-		tm, err = queryTemplateMap(ctx, db, in.TemplateMapID, in.DocuSealTemplateID)
+		tm, err = s.templateMapFor(ctx, in.TemplateMapID, in.DocuSealTemplateID)
 		if err != nil {
 			return Request{}, err
 		}
@@ -281,7 +244,7 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *req
 	if source == "pdf" {
 		fields := in.Fields
 		if len(fields) == zero && in.UseLayout {
-			l, found, err := queryLayout(ctx, db, file.ID)
+			l, found, err := s.layout(ctx, file.ID)
 			if err != nil {
 				return Request{}, err
 			}
@@ -334,50 +297,46 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *req
 		}
 	}
 
-	id := s.id()
+	var id string
+	if claim == nil {
+		id = s.id()
+	} else {
+		id = claim.id
+	}
 	now := s.now()
 	var tplID any
 	if source == "template" {
 		tplID = tm.DocuSealTemplateID
 	}
-	var convertedID string
-	var commitErr error
-	defer func() {
-		if tx != nil {
-			tx.close()
-		}
-		if convertedID == "" {
-			return
-		}
-		cleanup := context.WithoutCancel(ctx)
-		if commitErr != nil {
-			lookupErr := s.checkRequestKeyAfterCommitError(cleanup, key)
-			if !s.canTrashConvertedPDF(convertedID, commitErr, lookupErr) {
-				return
+	bg := context.WithoutCancel(ctx)
+	var commitAttempted bool
+	if file.Kind() == "docx" {
+		converted, convertErr := s.core.Convert(ctx, a.auth, file.ID)
+		if converted.ID != "" {
+			if claim == nil {
+				defer func() {
+					// An unkeyed commit may have applied even if it returned an error.
+					if !commitAttempted {
+						_ = s.trashRequestPDF(bg, a, converted.ID)
+					}
+				}()
+			} else if err := s.recordRequestPDF(bg, claim, converted.ID); err != nil {
+				return Request{}, err
 			}
 		}
-		if err := s.core.TrashFile(cleanup, a.auth, convertedID); err != nil {
-			s.c.Logf("lawpay-docuseal: removing converted PDF %s: %v", convertedID, err)
-		}
-	}()
-
-	if file.Kind() == "docx" {
-		converted, err := s.core.Convert(ctx, a.auth, file.ID)
-		convertedID = converted.ID
-		if err != nil {
-			return Request{}, fail(http.StatusBadGateway, "conversion_failed", "The DOCX couldn't be converted to PDF: "+asAppError(err).Message)
+		if convertErr != nil {
+			return Request{}, fail(http.StatusBadGateway, "conversion_failed", "The DOCX couldn't be converted to PDF: "+asAppError(convertErr).Message)
 		}
 		pdf, version, err = s.readSignablePDF(ctx, a, converted)
 		if err != nil {
 			return Request{}, err
 		}
 	}
-	if tx == nil {
-		tx, err = s.beginRequestTx(ctx, nil)
-		if err != nil {
-			return Request{}, err
-		}
+	tx, err := s.c.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Request{}, err
 	}
+	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, `INSERT INTO document_requests (id, matter_id, state, title, file_id, file_version_id, source, docuseal_template_id,
 		order_mode, message_subject, message_body, sent_by, consumer_module, consumer_request_id, last_action_by, created_at, updated_at)
 		VALUES ($1, $2, 'sending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $11, $14, $14)`,
@@ -401,20 +360,24 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *req
 			}
 		}
 	}
-	if key != nil {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO api_request_keys (user_id, key_sha256, fingerprint, request_id, created_at)
-			VALUES ($1, $2, $3, $4, $5)`, key.userID, key.digest, key.fingerprint, id, now); err != nil {
+	if claim != nil {
+		if err := s.markRequestReady(ctx, tx, claim); err != nil {
 			return Request{}, err
 		}
 	}
-	commitErr = tx.Commit()
-	if commitErr != nil {
-		return Request{}, commitErr
+	commitAttempted = true
+	if err := tx.Commit(); err != nil {
+		if claim == nil {
+			return Request{}, err
+		}
+		if err := s.resolveRequestCommit(bg, claim, err); err != nil {
+			return Request{}, err
+		}
 	}
-	convertedID = ""
-	tx.close()
+	if claim != nil {
+		claim.ready = true
+	}
 
-	bg := context.WithoutCancel(ctx)
 	ds := s.docuseal(st)
 	var expireAt time.Time
 	if expireDays > zero {
@@ -457,7 +420,7 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *req
 				Detail: "A DocuSeal submission was left behind after a failed send. Archive it in DocuSeal."})
 			return Request{}, fail(http.StatusBadGateway, "send_failed", "The document wasn't sent. "+cause)
 		}
-		if key != nil {
+		if claim != nil {
 			if err := s.setRequest(bg, id, `state = 'error', last_error = $3`, cause); err != nil {
 				s.c.Logf("lawpay-docuseal: recording failed request %s: %v", id, err)
 			}
@@ -647,18 +610,6 @@ func (s *Server) readSignablePDF(ctx context.Context, a actor, f coreapi.FileInf
 		return nil, "", invalidInput("file_not_signable", "The file isn't a readable PDF.", "file_id")
 	}
 	return pdf, f.CurrentVersionID, nil
-}
-
-func (s *Server) canTrashConvertedPDF(fileID string, commitErr, lookupErr error) bool {
-	if errors.Is(lookupErr, errNoRows) {
-		return true
-	}
-	if lookupErr != nil {
-		s.c.Logf("lawpay-docuseal: keeping converted PDF %s after commit error (%v): could not verify the retry key: %v", fileID, commitErr, lookupErr)
-	} else {
-		s.c.Logf("lawpay-docuseal: keeping converted PDF %s after commit error (%v): the retry key exists", fileID, commitErr)
-	}
-	return false
 }
 
 // resolveSigners checks every signer against the core: a contact on the matter with an
