@@ -16,12 +16,15 @@ import (
 type FileInfo struct {
 	ID               string  `json:"id"`
 	MatterID         *string `json:"matter_id"`
+	ContactID        string  `json:"contact_id"`
+	FolderID         string  `json:"folder_id"`
 	Name             string  `json:"name"`
 	Extension        string  `json:"extension"`
 	Status           *string `json:"status"`
 	SharedWithClient bool    `json:"shared_with_client"`
 	AttorneyOnly     bool    `json:"attorney_only"`
 	CurrentVersionID string  `json:"current_version_id"`
+	TrashedAt        *string `json:"trashed_at"`
 }
 
 // Matter returns the file's matter id, or "".
@@ -140,6 +143,11 @@ func (c *Client) Convert(ctx context.Context, a Auth, file string) (FileInfo, er
 	}
 	err := c.Do(ctx, http.MethodPost, Path("/api/v1/files", file, "conversions"), a, map[string]string{"format": "pdf"}, &out)
 	return out.File, err
+}
+
+// TrashFile moves a file out of the matter's active files (trashFile).
+func (c *Client) TrashFile(ctx context.Context, a Auth, file string) error {
+	return c.Do(ctx, http.MethodPost, Path("/api/v1/files", file, "trash"), a, nil, nil)
 }
 
 // LinkFiles links from to to as an attachment (createFileLink).

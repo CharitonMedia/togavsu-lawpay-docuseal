@@ -33,10 +33,13 @@ func TestFilesMatchPackageDir(t *testing.T) {
 		"migrations/0003_portal.sql", "migrations/0004_fee_agreement_links.sql", "migrations/0005_payment_refund_link.sql",
 		"migrations/0006_hold_fee_agreement_links.sql", "migrations/0007_drop_payments.sql",
 		"migrations/0008_any_document.sql", "migrations/0009_send_screen.sql", "migrations/0010_text_signers.sql",
-		"migrations/0011_api_request_keys.sql"} {
+		"migrations/0011_api_request_keys.sql", "migrations/0012_api_request_claims.sql", "migrations/0013_request_claim_pdf.sql"} {
 		if _, ok := embedded[want]; !ok {
 			t.Errorf("package lacks %s", want)
 		}
+	}
+	if _, ok := embedded["migrations/0013_api_request_failure_reason.sql"]; ok {
+		t.Error("failure storage belongs in the request-claims migration")
 	}
 }
 

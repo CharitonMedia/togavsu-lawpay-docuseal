@@ -46,7 +46,8 @@ the first answer again, except an `unavailable` one.
   - `reminders`: `{ "every_days": 3, "max": 3 }`. Left out, no reminders, as before.
 - **status** `{ "signature_request_id": "..." }` returns `{ "status": "sent" | "partially_signed" | "completed" |
   "voided" | "declined", "signers": [ { "role", "contact_id", "user_id", "signed_at": string|null } ],
-  "signed_file_id": string|null }`. An expired request reads `voided`.
+  "signed_file_id": string|null }`. Expired requests and sends that failed permanently read `voided`.
+  A permanent send failure includes `last_error` with the saved reason.
 - **void** `{ "signature_request_id": "...", "reason": "..." }` returns `{ "status": "voided" }`. Errors add
   `already_completed`.
 - **resend** `{ "signature_request_id": "..." }` returns `{ "status": "sent" }`. Sends every signer whose turn it is

@@ -131,7 +131,7 @@ func TestCoreModSig05TextBeforeUpgrade(t *testing.T) {
 		return d.count(`SELECT count(*) FROM signer_deliveries WHERE signer_id = $1 AND channel = 'text' AND status = 'refused' AND code = 'no_portal_access'`, sid)
 	}
 
-	// No shared copy: as the request was before the upgrade.
+	// A request from before the upgrade has neither a shared copy nor a saved sharing decision.
 	g := d.sendDoc(map[string]any{"file_id": pdf, "title": "Old letter", "signers": []map[string]any{
 		{"role": "Client", "contact_id": d.avery, "deliver_by": []string{"email", "text"}}},
 		"fields": []map[string]any{placed("s1", "signature", 1, 0.1, 0.8)}, "reminders": map[string]any{"every_days": 3, "max": 3}})
@@ -139,7 +139,7 @@ func TestCoreModSig05TextBeforeUpgrade(t *testing.T) {
 	if len(d.textsTo(d.avery)) != 1 {
 		t.Fatalf("first link texts %+v", d.textsTo(d.avery))
 	}
-	if _, err := d.mdb.Exec(`UPDATE document_requests SET sent_file_id = NULL WHERE id = $1`, id); err != nil {
+	if _, err := d.mdb.Exec(`UPDATE document_requests SET sent_file_id = NULL, share_executed_with_client = false WHERE id = $1`, id); err != nil {
 		t.Fatal(err)
 	}
 	if r := d.api(http.MethodPost, "/api/requests/"+id+"/signers/"+sid+"/resend", coretest.Staff, nil); r.status != http.StatusOK {

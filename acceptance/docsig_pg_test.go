@@ -2,6 +2,8 @@ package acceptance
 
 import (
 	"crypto/ed25519"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -35,10 +37,16 @@ const (
 )
 
 type docOpts struct {
-	edition       string
-	declineEditor bool
-	texting       bool
-	consumer      bool
+	edition           string
+	declineEditor     bool
+	texting           bool
+	consumer          bool
+	maxOpenConns      int
+	afterCoreCall     func(*http.Request, *http.Response) error
+	afterDocuSealCall func(*http.Request, *http.Response) error
+	lockConnector     func(*sql.DB) driver.Connector
+	wrapDB            func(*sql.DB) *sql.DB
+	failArchive       bool
 }
 
 // textCall is one sms.send.v1 call the texting fixture took.
@@ -49,11 +57,13 @@ type textCall struct {
 
 type docEnv struct {
 	*coreEnv
-	opts docOpts
+	opts         docOpts
+	moduleDB     *sql.DB
+	moduleConfig lawpaydocuseal.Config
 
 	dsMu sync.Mutex
 	dss  *fake.DocuSealServer
-	// hold, when set, runs before each DocuSeal call, so a test can keep one waiting.
+	// hold, when set, runs before a call to the core or DocuSeal.
 	hold func(*http.Request)
 
 	smsMu    sync.Mutex
@@ -89,15 +99,33 @@ func (d *docEnv) holdFor() func(*http.Request) {
 type routeTransport struct{ d *docEnv }
 
 func (r routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if hold := r.d.holdFor(); hold != nil {
+		hold(req)
+	}
 	if strings.HasPrefix(req.URL.String(), r.d.tr.base) {
-		return r.d.tr.RoundTrip(req)
+		response, err := r.d.tr.RoundTrip(req)
+		if err == nil && r.d.opts.afterCoreCall != nil {
+			if err := r.d.opts.afterCoreCall(req, response); err != nil {
+				_ = response.Body.Close()
+				return nil, err
+			}
+		}
+		return response, err
 	}
 	if req.URL.Hostname() == fake.Host {
+		if r.d.opts.failArchive && req.Method == http.MethodDelete && strings.HasPrefix(req.URL.Path, "/api/submissions/") {
+			return &http.Response{StatusCode: http.StatusUnprocessableEntity, Header: http.Header{"Content-Type": {"application/json"}},
+				Body: io.NopCloser(strings.NewReader(`{"message":"synthetic DocuSeal archive refusal"}`)), Request: req}, nil
+		}
 		if ds := r.d.docuseal(); ds != nil {
-			if hold := r.d.holdFor(); hold != nil {
-				hold(req)
+			response, err := ds.Transport().RoundTrip(req)
+			if err == nil && r.d.opts.afterDocuSealCall != nil {
+				if err := r.d.opts.afterDocuSealCall(req, response); err != nil {
+					_ = response.Body.Close()
+					return nil, err
+				}
 			}
-			return ds.Transport().RoundTrip(req)
+			return response, err
 		}
 	}
 	if req.Body != nil {
@@ -145,10 +173,29 @@ func newDocEnv(t *testing.T, o docOpts) *docEnv {
 		tr: &coreTransport{base: c.URL}, tokens: map[string]string{}, matter: c.Open, client: c.ClientContact}
 	d := &docEnv{coreEnv: e, opts: o, optedOut: map[string]bool{}}
 	c.Serve(modID, func(m coretest.Module) http.Handler {
-		srv := lawpaydocuseal.New(lawpaydocuseal.Config{Core: m.CoreURL, Token: m.Token, WebhookSecret: m.WebhookSecret, DB: m.DB,
-			HTTP: &http.Client{Transport: routeTransport{d}}, Clock: e.clock, SkewSeconds: 300, Logf: e.logs.Logf})
+		db := m.DB
+		if o.wrapDB != nil {
+			db = o.wrapDB(db)
+		}
+		if o.maxOpenConns > 0 {
+			db.SetMaxOpenConns(o.maxOpenConns)
+		}
+		cfg := lawpaydocuseal.Config{Core: m.CoreURL, Token: m.Token, WebhookSecret: m.WebhookSecret, DB: db,
+			HTTP: &http.Client{Transport: routeTransport{d}}, Clock: e.clock, SkewSeconds: 300, Logf: e.logs.Logf}
+		if o.lockConnector != nil {
+			cfg.RequestLockConnector = o.lockConnector(m.DB)
+		} else if o.wrapDB != nil {
+			cfg.RequestLockConnector = requestFaults(t, t.Context(), m.DB, requestDBFault{})
+		}
+		srv := lawpaydocuseal.New(cfg)
+		if err := srv.StartRequestClaims(requestTestContext(t)); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(srv.CloseRequestClaims)
 		e.mu.Lock()
 		e.srv = srv
+		d.moduleDB = db
+		d.moduleConfig = cfg
 		e.mu.Unlock()
 		return srv.Handler()
 	})
@@ -315,6 +362,12 @@ func (d *docEnv) consumerEvents(action string) []map[string]any {
 // upload files data on matter as who and returns the core file id.
 func (d *docEnv) upload(who *coretest.User, matter, name, media string, data []byte) string {
 	d.t.Helper()
+	id := d.stageFile(who, matter, name, media, data)
+	return jsonStr(d.t, who.Must(http.StatusCreated, http.MethodPost, "/api/v1/files", map[string]any{"upload_id": id}).JSON, "id")
+}
+
+func (d *docEnv) stageFile(who *coretest.User, matter, name, media string, data []byte) string {
+	d.t.Helper()
 	up := who.Must(http.StatusCreated, http.MethodPost, "/api/v1/file-uploads", map[string]any{"file_name": name, "matter_id": matter,
 		"size_bytes": len(data), "media_type": media})
 	id := jsonStr(d.t, up.JSON, "id")
@@ -324,7 +377,7 @@ func (d *docEnv) upload(who *coretest.User, matter, name, media string, data []b
 		d.t.Fatalf("upload chunk: %d %s", chunk.Code, chunk.Body)
 	}
 	who.Must(http.StatusOK, http.MethodPost, "/api/v1/file-uploads/"+id+"/complete", map[string]any{})
-	return jsonStr(d.t, who.Must(http.StatusCreated, http.MethodPost, "/api/v1/files", map[string]any{"upload_id": id}).JSON, "id")
+	return id
 }
 
 // template adds an engagement letter template to the fake and maps it as the admin.

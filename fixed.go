@@ -69,6 +69,13 @@ const (
 	day    = two * two * two * three * hour
 )
 
+// Retry database writes that finish a send attempt.
+const (
+	requestWriteAttempts     = three
+	requestWriteBackoff      = ten * (second / thousand)
+	requestReleaseMaxBackoff = second
+)
+
 // contractClaimStale is how long a claimed signature.request.v1 request id waits for its
 // first call to finish before a retry may run it again: far longer than any send takes,
 // so only a call that never finished (the module stopped mid-call) is taken over.

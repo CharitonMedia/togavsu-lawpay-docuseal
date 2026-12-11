@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/CharitonMedia/togavsu-lawpay-docuseal/adapters"
@@ -55,10 +57,13 @@ type Config struct {
 	Token         string
 	WebhookSecret string
 	DB            *sql.DB
-	HTTP          *http.Client
-	DocuSeal      adapters.DocuSeal
-	Clock         Clock
-	IDs           IDs
+	// RequestLockConnector opens advisory-lock sessions outside DB. A nil connector
+	// uses the configuration of DB's pgx connections.
+	RequestLockConnector driver.Connector
+	HTTP                 *http.Client
+	DocuSeal             adapters.DocuSeal
+	Clock                Clock
+	IDs                  IDs
 	// SkewSeconds is how far a core webhook timestamp may be from the module's clock.
 	SkewSeconds int
 	// Logf receives operational log lines; nil logs to the standard logger. No line carries
@@ -71,6 +76,15 @@ type Server struct {
 	c     Config
 	core  *coreapi.Client
 	pages pageCache
+
+	requestOwnerMu        sync.Mutex
+	requestOwner          *requestClaimOwner
+	requestLockMu         sync.Mutex
+	requestLockDB         *sql.DB
+	requestAttempts       sync.Map // Attempt ID to bool. True means a release is pending.
+	requestWrites         sync.WaitGroup
+	requestRecoveryCancel context.CancelFunc
+	requestRecoveryDone   chan struct{}
 
 	// test hooks for fault injection; nil in production.
 	failStoreIDs func() error
@@ -218,11 +232,12 @@ type scanner interface{ Scan(dest ...any) error }
 
 // appError is a refusal the payer or staff user sees.
 type appError struct {
-	Status  int
-	Code    string
-	Message string
-	Fields  []string
-	Extra   map[string]any
+	Status     int
+	Code       string
+	Message    string
+	Fields     []string
+	Extra      map[string]any
+	RetryAfter string
 }
 
 func (e *appError) Error() string { return e.Code + ": " + e.Message }
@@ -275,6 +290,9 @@ func (s *Server) writeErr(w http.ResponseWriter, err error) {
 	}
 	for k, v := range ae.Extra {
 		body[k] = v
+	}
+	if ae.RetryAfter != "" {
+		w.Header().Set("Retry-After", ae.RetryAfter)
 	}
 	writeJSON(w, ae.Status, body)
 }

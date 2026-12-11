@@ -90,20 +90,48 @@ func (s *Server) contractHook(w http.ResponseWriter, r *http.Request) {
 	// sending the document a second time. A claim left by a call that never finished is
 	// taken over once it is older than contractClaimStale.
 	now := s.now()
-	claim, err := s.c.DB.ExecContext(ctx, `INSERT INTO contract_requests (consumer, operation, request_id, response, created_at)
-		VALUES ($1, $2, $3, 'null'::jsonb, $4) ON CONFLICT DO NOTHING`, sender, op, env.RequestID, now)
+	claimed, err := s.claimContractRequest(ctx, sender, op, env.RequestID, now)
 	if err != nil {
 		writeJSON(w, http.StatusOK, contractAnswer{Error: &contractError{Code: "unavailable", Message: "Try again."}})
 		return
 	}
-	if n, _ := claim.RowsAffected(); n == noRows {
+	if !claimed {
 		var stored []byte
 		var at time.Time
-		err := s.c.DB.QueryRowContext(ctx, `SELECT response, created_at FROM contract_requests WHERE consumer = $1 AND operation = $2 AND request_id = $3`,
-			sender, op, env.RequestID).Scan(&stored, &at)
+		var linked string
+		err := s.c.DB.QueryRowContext(ctx, `SELECT CASE WHEN response #>> '{result,status}' = 'sending'
+			THEN jsonb_set(response, '{result,status}', '"sent"') ELSE response END,
+			c.created_at, COALESCE(c.document_request_id, '') FROM contract_requests c
+			WHERE c.consumer = $1 AND c.operation = $2 AND c.request_id = $3`, sender, op, env.RequestID).
+			Scan(&stored, &at, &linked)
 		switch {
 		case err != nil:
 			writeJSON(w, http.StatusOK, contractAnswer{Error: &contractError{Code: "unavailable", Message: "Try again."}})
+			return
+		case op == "create" && linked != "":
+			if err := s.authorizeCreateReplay(ctx, r, sender, env.RequestID, linked); err != nil {
+				writeJSON(w, http.StatusOK, contractAnswer{Error: contractErr(err)})
+				return
+			}
+			if strings.TrimSpace(string(stored)) != "null" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(stored)
+				return
+			}
+			g, err := s.requestView(ctx, linked)
+			if err != nil {
+				writeJSON(w, http.StatusOK, contractAnswer{Error: contractErr(err)})
+				return
+			}
+			if g.State == "error" {
+				writeJSON(w, http.StatusOK, contractAnswer{Error: &contractError{Code: "unavailable", Message: g.LastError}})
+				return
+			}
+			if g.State == "sending" {
+				writeJSON(w, http.StatusOK, contractAnswer{Error: &contractError{Code: "unavailable", Message: "This request is still being handled. Try again shortly."}})
+				return
+			}
+			writeJSON(w, http.StatusOK, contractAnswer{OK: true, Result: contractCreated(linked)})
 			return
 		case strings.TrimSpace(string(stored)) != "null":
 			w.Header().Set("Content-Type", "application/json")
@@ -111,7 +139,8 @@ func (s *Server) contractHook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		taken, err := s.c.DB.ExecContext(ctx, `UPDATE contract_requests SET created_at = $5 WHERE consumer = $1 AND operation = $2 AND request_id = $3
-			AND response = 'null'::jsonb AND created_at = $4 AND created_at < $6`, sender, op, env.RequestID, at, now, now.Add(-contractClaimStale))
+			AND response = 'null'::jsonb AND document_request_id IS NULL AND created_at = $4 AND created_at < $6`,
+			sender, op, env.RequestID, at, now, now.Add(-contractClaimStale))
 		if err != nil {
 			writeJSON(w, http.StatusOK, contractAnswer{Error: &contractError{Code: "unavailable", Message: "Try again."}})
 			return
@@ -123,7 +152,8 @@ func (s *Server) contractHook(w http.ResponseWriter, r *http.Request) {
 	}
 	bg := context.WithoutCancel(ctx)
 	release := func() {
-		_, _ = s.c.DB.ExecContext(bg, `DELETE FROM contract_requests WHERE consumer = $1 AND operation = $2 AND request_id = $3 AND response = 'null'::jsonb`,
+		_, _ = s.c.DB.ExecContext(bg, `DELETE FROM contract_requests WHERE consumer = $1 AND operation = $2 AND request_id = $3
+			AND response = 'null'::jsonb AND document_request_id IS NULL`,
 			sender, op, env.RequestID)
 	}
 	var in contractCreate
@@ -164,6 +194,75 @@ func (s *Server) contractHook(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(raw)
+}
+
+func (s *Server) claimContractRequest(ctx context.Context, consumer, op, requestID string, now time.Time) (bool, error) {
+	const insert = `INSERT INTO contract_requests (consumer, operation, request_id, response, created_at)
+		VALUES ($1, $2, $3, 'null'::jsonb, $4) ON CONFLICT DO NOTHING`
+	if op != "create" {
+		res, err := s.c.DB.ExecContext(ctx, insert, consumer, op, requestID, now)
+		if err != nil {
+			return false, err
+		}
+		n, err := res.RowsAffected()
+		return n == oneRow, err
+	}
+
+	tx, err := s.c.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	claim, err := tx.ExecContext(ctx, insert, consumer, op, requestID, now)
+	if err != nil {
+		return false, err
+	}
+	inserted, err := claim.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	// An older create may have committed its document before saving a response.
+	adoption, err := tx.ExecContext(ctx, `UPDATE contract_requests c SET document_request_id = d.id
+		FROM (SELECT id FROM document_requests WHERE consumer_module = $1 AND consumer_request_id = $2
+			ORDER BY created_at, id LIMIT 1) d
+		WHERE c.consumer = $1 AND c.operation = 'create' AND c.request_id = $2 AND c.document_request_id IS NULL`, consumer, requestID)
+	if err != nil {
+		return false, err
+	}
+	adopted, err := adoption.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return inserted == oneRow && adopted == noRows, tx.Commit()
+}
+
+func (s *Server) authorizeCreateReplay(ctx context.Context, r *http.Request, consumer, requestID, linked string) error {
+	a, err := s.contractActor(ctx, r, consumer, requestID)
+	if err != nil {
+		return err
+	}
+	var matter string
+	if err := s.c.DB.QueryRowContext(ctx, `SELECT matter_id FROM document_requests WHERE id = $1`, linked).Scan(&matter); err != nil {
+		return err
+	}
+	if err := s.authorizeContractCreate(ctx, a, matter); err != nil {
+		return err
+	}
+	if err := s.reconcileRequestDispatch(ctx, linked, a); err != nil {
+		s.c.Logf("lawpay-docuseal: recovering request %s: %v", linked, err)
+	}
+	return nil
+}
+
+func (s *Server) authorizeContractCreate(ctx context.Context, a actor, matter string) error {
+	if a.auth.Context == "" || !a.canEdit() {
+		return &appError{Code: "not_allowed", Message: "Forward the context of the staff user who sends the request."}
+	}
+	_, err := s.core.GetMatter(ctx, a.auth, matter)
+	if coreapi.Is(err, http.StatusNotFound) || coreapi.Is(err, http.StatusForbidden) {
+		return &appError{Code: "not_allowed", Message: "That matter isn't open to this user."}
+	}
+	return err
 }
 
 // contractActor is the consumer, acting as the viewer whose context it forwarded, or as
@@ -212,13 +311,7 @@ func str0(p *string) string {
 
 // contractCreate sends a request for a consumer.
 func (s *Server) contractCreate(ctx context.Context, a actor, in contractCreate) (any, error) {
-	if a.auth.Context == "" {
-		return nil, &appError{Code: "not_allowed", Message: "Forward the context of the staff user who sends the request."}
-	}
-	if _, err := s.core.GetMatter(ctx, a.auth, in.MatterID); err != nil {
-		if coreapi.Is(err, http.StatusNotFound) || coreapi.Is(err, http.StatusForbidden) {
-			return nil, &appError{Code: "not_allowed", Message: "That matter isn't open to this user."}
-		}
+	if err := s.authorizeContractCreate(ctx, a, in.MatterID); err != nil {
 		return nil, err
 	}
 	send := SendInput{MatterID: in.MatterID, Title: in.Title, FileID: in.FileID, DocuSealTemplateID: in.DocuSealTemplateID,
@@ -296,13 +389,20 @@ func (s *Server) contractCreate(ctx context.Context, a actor, in contractCreate)
 	}
 	g, err := s.SendRequest(ctx, a, send)
 	if err != nil {
+		if id, ok := asAppError(err).Extra["request_id"].(string); ok {
+			return contractCreated(id), nil
+		}
 		return nil, err
 	}
-	return map[string]any{"signature_request_id": g.ID, "status": contractStatusOf(g)}, nil
+	return contractCreated(g.ID), nil
 }
 
-// contractRequest reads a request the consumer created.
-func (s *Server) contractRequest(ctx context.Context, a actor, id string) (Request, error) {
+func contractCreated(id string) map[string]any {
+	return map[string]any{"signature_request_id": id, "status": "sent"}
+}
+
+// contractOwnedRequest checks ownership without reconciling a pending dispatch.
+func (s *Server) contractOwnedRequest(ctx context.Context, a actor, id string) (Request, error) {
 	g, found, err := s.requestByID(ctx, id)
 	if err != nil {
 		return g, err
@@ -310,19 +410,22 @@ func (s *Server) contractRequest(ctx context.Context, a actor, id string) (Reque
 	if !found || g.consumer != a.consumer {
 		return g, errNotFound
 	}
-	if a.auth.Context != "" {
-		if _, err := s.core.GetMatter(ctx, a.auth, g.MatterID); err != nil {
-			return g, notFoundAs(err)
-		}
-	}
 	return g, nil
+}
+
+func (s *Server) contractRequest(ctx context.Context, a actor, id string) (Request, error) {
+	g, err := s.contractOwnedRequest(ctx, a, id)
+	if err == nil && a.auth.Context != "" {
+		return s.GetRequest(ctx, a, id)
+	}
+	return g, err
 }
 
 // contractStatusOf is the contract's status: expired and errored requests read voided,
 // since the contract has no other ended status.
 func contractStatusOf(g Request) string {
 	switch g.Status {
-	case "sending":
+	case "sending", "pending":
 		return "sent"
 	case "expired", "error":
 		return "voided"
@@ -340,11 +443,15 @@ func (s *Server) contractStatus(ctx context.Context, a actor, id string) (any, e
 		signers = append(signers, map[string]any{"role": sg.Kind, "contact_id": nullable(sg.ContactID), "user_id": nullable(sg.UserID),
 			"signed_at": sg.SignedAt})
 	}
-	return map[string]any{"status": contractStatusOf(g), "signers": signers, "signed_file_id": nullable(g.ExecutedFileID)}, nil
+	result := map[string]any{"status": contractStatusOf(g), "signers": signers, "signed_file_id": nullable(g.ExecutedFileID)}
+	if g.State == "error" && g.LastError != "" {
+		result["last_error"] = g.LastError
+	}
+	return result, nil
 }
 
 func (s *Server) contractVoid(ctx context.Context, a actor, in contractCreate) (any, error) {
-	g, err := s.contractRequest(ctx, a, in.SignatureRequestID)
+	g, err := s.contractOwnedRequest(ctx, a, in.SignatureRequestID)
 	if err != nil {
 		return nil, err
 	}
@@ -352,13 +459,16 @@ func (s *Server) contractVoid(ctx context.Context, a actor, in contractCreate) (
 		a.roles = []string{"staff"}
 	}
 	if _, err := s.VoidRequest(ctx, a, g.ID, in.Reason); err != nil {
+		if err == errVoidBusy {
+			return nil, fail(http.StatusServiceUnavailable, "request_busy", errVoidBusy.Message)
+		}
 		return nil, err
 	}
 	return map[string]any{"status": "voided"}, nil
 }
 
 func (s *Server) contractResend(ctx context.Context, a actor, id string) (any, error) {
-	g, err := s.contractRequest(ctx, a, id)
+	g, err := s.contractOwnedRequest(ctx, a, id)
 	if err != nil {
 		return nil, err
 	}

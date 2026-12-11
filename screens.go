@@ -3,6 +3,7 @@ package lawpaydocuseal
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"html/template"
 	"net/http"
@@ -215,11 +216,11 @@ func filterKind(people []OptionPerson, kind string) []OptionPerson {
 // sendPage is the send screen: first the picker (a mapped template, or on pro any PDF or
 // DOCX on the matter), then the signers and how the link goes.
 func (s *Server) sendPage(ctx context.Context, v viewer, r *http.Request) (string, data, error) {
-	return s.sendScreen(ctx, v, r, nil)
+	return s.sendScreen(ctx, v, r, nil, "")
 }
 
-// sendScreen draws the send screen; posted, when set, is the refused form with its error.
-func (s *Server) sendScreen(ctx context.Context, v viewer, r *http.Request, failed error) (string, data, error) {
+// sendScreen draws the send screen. An empty key starts a new attempt.
+func (s *Server) sendScreen(ctx context.Context, v viewer, r *http.Request, failed error, key string) (string, data, error) {
 	if !v.canEdit() {
 		return "", nil, errForbidden
 	}
@@ -332,9 +333,11 @@ func (s *Server) sendScreen(ctx context.Context, v viewer, r *http.Request, fail
 	}
 	if failed != nil {
 		f = overlaySend(f, r, failed)
-	} else {
-		f.Key = s.id()
 	}
+	if key == "" {
+		key = s.id()
+	}
+	f.Key = key
 	d["Form"] = f
 	return "send", d, nil
 }
@@ -344,7 +347,6 @@ var signerFieldRe = regexp.MustCompile(`^signers\[([0-9]+)\]`)
 
 // overlaySend puts the posted values back on the form and the refusal beside its field.
 func overlaySend(f sendForm, r *http.Request, failed error) sendForm {
-	f.Key = r.FormValue("idempotency_key")
 	f.Title, f.Order, f.Subject, f.Message = r.FormValue("title"), r.FormValue("order"), r.FormValue("subject"), r.FormValue("message")
 	f.ExpireDays, f.ReminderEvery, f.ReminderMx = r.FormValue("expire_days"), r.FormValue("reminder_every_days"), r.FormValue("reminder_max")
 	for i := range f.Signers {
@@ -470,46 +472,73 @@ func (s *Server) sendDocPost(ctx context.Context, v viewer, r *http.Request) (st
 	if !v.canEdit() {
 		return "", nil, errForbidden
 	}
-	in, err := sendInputOf(v, r)
-	if err != nil {
-		return s.sendScreen(ctx, v, r, err)
-	}
 	key := strings.TrimSpace(r.FormValue("idempotency_key"))
 	if key == "" {
-		return s.sendScreen(ctx, v, r, invalidInput("validation_failed", "This form is out of date. Open Send for signature again.", "idempotency_key"))
+		return s.sendScreen(ctx, v, r, invalidInput("validation_failed", "This form is out of date. Open Send for signature again.", "idempotency_key"), "")
 	}
-	res, err := s.c.DB.ExecContext(ctx, `INSERT INTO form_sends (idempotency_key, user_id, created_at) VALUES ($1, $2, $3)
-		ON CONFLICT DO NOTHING`, key, v.UserID, s.now())
+	lock, err := s.tryRequestLock(ctx, "lawpay-docuseal send form", key)
 	if err != nil {
 		return "", nil, err
 	}
-	if n, _ := res.RowsAffected(); n == noRows {
-		var id, user *string
-		if err := s.c.DB.QueryRowContext(ctx, `SELECT request_id, user_id FROM form_sends WHERE idempotency_key = $1`, key).Scan(&id, &user); err != nil {
+	if lock != nil {
+		defer discardRequestConnection(lock)
+		if _, err := s.c.DB.ExecContext(ctx, `INSERT INTO form_sends (idempotency_key, user_id, created_at) VALUES ($1, $2, $3)
+			ON CONFLICT DO NOTHING`, key, v.UserID, s.now()); err != nil {
 			return "", nil, err
 		}
-		if user == nil || *user != v.UserID {
-			return "", nil, errNotFound
-		}
-		if id == nil {
-			return "message", data{"Title": "Send for signature", "Message": "This was already sent and is still going out. Check the signature requests in a moment.",
-				"Back": "requests" + q(v)}, nil
-		}
-		g, err := s.GetRequest(ctx, v.actor(), *id)
-		if err != nil {
-			return "", nil, err
-		}
-		return s.sentResult(ctx, v, g, "This was already sent. Nothing went out again.")
 	}
-	g, err := s.SendRequest(ctx, v.actor(), in)
+	var id *string
+	var user string
+	err = s.c.DB.QueryRowContext(ctx, `SELECT request_id, user_id FROM form_sends WHERE idempotency_key = $1`, key).Scan(&id, &user)
+	if lock == nil && (errors.Is(err, errNoRows) || (err == nil && id == nil && user == v.UserID)) {
+		return "message", data{"Title": "Send for signature", "Message": "This send is still being prepared. Check the signature requests in a moment.",
+			"Back": "requests" + q(v)}, nil
+	}
 	if err != nil {
-		_, _ = s.c.DB.ExecContext(context.WithoutCancel(ctx), `DELETE FROM form_sends WHERE idempotency_key = $1 AND request_id IS NULL`, key)
-		return s.sendScreen(ctx, v, r, err)
+		return "", nil, err
 	}
-	if _, err := s.c.DB.ExecContext(context.WithoutCancel(ctx), `UPDATE form_sends SET request_id = $2 WHERE idempotency_key = $1`, key, g.ID); err != nil {
-		s.c.Logf("lawpay-docuseal: send form key not linked: %v", err)
+	if user != v.UserID {
+		return "", nil, errNotFound
+	}
+	if id != nil {
+		return s.replayFormSend(ctx, v, r, *id)
+	}
+	in, err := sendInputOf(v, r)
+	if err != nil {
+		return s.sendScreen(ctx, v, r, err, key)
+	}
+	a := v.actor()
+	a.formKey = key
+	g, err := s.SendRequest(ctx, a, in)
+	if err != nil {
+		if id, ok := asAppError(err).Extra["request_id"].(string); ok {
+			return "message", data{"Title": "Send for signature", "Message": asAppError(err).Message,
+				"Back": "request" + q(v, "request_id", id)}, nil
+		}
+		if readErr := s.c.DB.QueryRowContext(ctx, `SELECT request_id FROM form_sends WHERE idempotency_key = $1`, key).Scan(&id); readErr != nil {
+			return "", nil, readErr
+		}
+		if id != nil {
+			return s.replayFormSend(ctx, v, r, *id)
+		}
+		return s.sendScreen(ctx, v, r, err, key)
 	}
 	return s.sentResult(ctx, v, g, "Sent for signature.")
+}
+
+func (s *Server) replayFormSend(ctx context.Context, v viewer, r *http.Request, id string) (string, data, error) {
+	g, err := s.GetRequest(ctx, v.actor(), id)
+	if err != nil {
+		return "", nil, err
+	}
+	switch g.State {
+	case "error":
+		return s.sendScreen(ctx, v, r, fail(http.StatusBadGateway, "send_failed", g.LastError), "")
+	case "sending", "pending":
+		return s.sentResult(ctx, v, g, "This send is still pending.")
+	default:
+		return s.sentResult(ctx, v, g, "The existing request was reused.")
+	}
 }
 
 // sentResult is the plain page after a send: who gets the link and how.
@@ -520,8 +549,12 @@ func (s *Server) sentResult(ctx context.Context, v viewer, g Request, msg string
 	for _, sg := range g.Signers {
 		lines = append(lines, line{Name: names[sg.ID], Role: sg.Role, Ways: waysLabel(sg.DeliverBy), Status: signerLabel(sg), Note: sg.DeliveryNote})
 	}
+	again := ""
+	if g.State != "sending" && g.State != "pending" {
+		again = "sign" + q(v)
+	}
 	return "sent", data{"Title": "Send for signature", "Message": msg, "Request": g, "Lines": lines,
-		"RequestLink": "request" + q(v, "request_id", g.ID), "Again": "sign" + q(v)}, nil
+		"RequestLink": "request" + q(v, "request_id", g.ID), "Again": again}, nil
 }
 
 func waysLabel(ways []string) string {
@@ -538,6 +571,9 @@ func signerLabel(sg RequestSigner) string {
 	case "waiting":
 		return "Waiting for an earlier signer"
 	case "sent":
+		if sg.invitationPending {
+			return "Link pending"
+		}
 		return "Link sent"
 	case "signed":
 		return "Signed"
@@ -930,7 +966,7 @@ func dateOf(t *time.Time) string {
 // requestStatuses are the status filter's choices.
 var requestStatuses = []choice{{Value: "", Label: "Any status"}, {Value: "sent", Label: "Awaiting signatures"},
 	{Value: "partially_signed", Label: "Partly signed"}, {Value: "completed", Label: "Completed"}, {Value: "declined", Label: "Declined"},
-	{Value: "expired", Label: "Expired"}, {Value: "voided", Label: "Voided"}, {Value: "error", Label: "Error"}}
+	{Value: "pending", Label: "Send pending"}, {Value: "expired", Label: "Expired"}, {Value: "voided", Label: "Voided"}, {Value: "error", Label: "Error"}}
 
 func (s *Server) requestsPage(ctx context.Context, v viewer, r *http.Request) (string, data, error) {
 	if id := r.FormValue("request_id"); id != "" {
@@ -1016,7 +1052,7 @@ func (s *Server) requestScreen(ctx context.Context, v viewer, id, voidErr, reaso
 		}
 	}
 	return "request", data{"Title": g.Title, "Request": g, "MatterName": matterName, "Signers": signers, "Files": files,
-		"CanVoid": open, "VoidError": voidErr, "Reason": reason, "Sent": dateOf(g.SentAt), "Expires": dateOf(g.ExpiresAt),
+		"CanVoid": open || (g.Kind == "document" && g.State == "pending" && v.canEdit()), "VoidError": voidErr, "Reason": reason, "Sent": dateOf(g.SentAt), "Expires": dateOf(g.ExpiresAt),
 		"Completed": dateOf(g.CompletedAt), "Order": map[string]string{orderInOrder: "In order", orderAllAtOnce: "All at once"}[g.Order],
 		"FeeAgreement": g.Kind == "fee_agreement", "Back": "requests" + q(v)}, nil
 }
@@ -1034,7 +1070,7 @@ func (s *Server) resendRequestPost(ctx context.Context, v viewer, r *http.Reques
 			name = s.names(ctx, v, []RequestSigner{sg})[sg.ID]
 		}
 	}
-	return "message", data{"Title": g.Title, "Message": "The signing link went to " + name + " again.", "Back": back}, nil
+	return "message", data{"Title": g.Title, "Message": "The signing link went to " + name + ".", "Back": back}, nil
 }
 
 func (s *Server) voidRequestPost(ctx context.Context, v viewer, r *http.Request) (string, data, error) {

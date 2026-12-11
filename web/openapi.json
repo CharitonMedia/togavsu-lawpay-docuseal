@@ -734,12 +734,13 @@
    "post": {
     "operationId": "sendRequest",
     "summary": "Send a document or a mapped template for signature",
+    "description": "A same-key retry can recover preparation interrupted by a module restart. A converted PDF can remain on the matter when it cannot be safely removed. Once a request is saved, a retry returns it even if cleanup is pending. The module checks for the original DocuSeal submission in the background. If delivery needs viewer access, the sender can open the request or repeat the send with the same key.",
     "parameters": [
      {
       "name": "Idempotency-Key",
       "in": "header",
       "required": false,
-      "description": "A retry with the same key and body returns the request the first call made in its current state, without sending it again. To try again after a failed send, use a new key.",
+      "description": "For safe retries, include an Idempotency-Key on the original call. Reuse the same key with the same body and matter on every retry. Once a request is created, a retry returns it in its current state. Retrying a call that was sent without a key can create a second signature request.",
       "schema": {
        "type": "string"
       }
@@ -757,7 +758,7 @@
     },
     "responses": {
      "201": {
-      "description": "OK",
+      "description": "The new request, or the same request in its current state when replaying a key.",
       "content": {
        "application/json": {
         "schema": {
@@ -767,7 +768,16 @@
       }
      },
      "409": {
-      "description": "DocuSeal isn't set up (not_configured), or another call with this Idempotency-Key just finished and its request was removed (request_in_progress). For request_in_progress, retry the same call.",
+      "description": "DocuSeal isn't set up (not_configured), or a request with this key is still being prepared (request_in_progress). For request_in_progress, wait one second and retry with the same key, body and matter.",
+      "headers": {
+       "Retry-After": {
+        "description": "Seconds to wait before retrying. Sent with request_in_progress.",
+        "schema": {
+         "type": "integer",
+         "const": 1
+        }
+       }
+      },
       "content": {
        "application/json": {
         "schema": {
@@ -788,6 +798,35 @@
      },
      "422": {
       "description": "The Idempotency-Key was already used with a different request body or matter (idempotency_key_reused), or the request failed validation (validation_failed).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "502": {
+      "description": "If the response includes request_id, check GET /api/requests/{id}. For a keyed call, you can also retry with the same key, body and matter to read the saved request. After a lost response, use the same key if you supplied one. A pending request is still being recovered. After a confirmed failure shown as error, use a new key to start a new send.",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "503": {
+      "description": "A service was unavailable during preparation, the send could not be confirmed (request_claim_uncertain), or Core could not confirm whether an earlier converted PDF was purged or is inaccessible (request_pdf_cleanup_unconfirmed). When request_id is present, check GET /api/requests/{id}. If you supplied an Idempotency-Key, you can also retry with the same key, body and matter. An unconfirmed PDF keeps its cleanup record.",
+      "headers": {
+       "Retry-After": {
+        "description": "Seconds to wait before retrying. Sent with request_claim_uncertain.",
+        "schema": {
+         "type": "integer",
+         "const": 1
+        }
+       }
+      },
       "content": {
        "application/json": {
         "schema": {
@@ -960,6 +999,10 @@
      },
      "settings_link": {
       "type": "string"
+     },
+     "request_id": {
+      "type": "string",
+      "description": "The saved signature request ID, when available. Check GET /api/requests/{id} for its status."
      }
     },
     "required": [
@@ -1293,6 +1336,7 @@
       "type": "string",
       "enum": [
        "sending",
+       "pending",
        "sent",
        "partially_signed",
        "completed",
