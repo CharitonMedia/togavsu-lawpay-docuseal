@@ -91,12 +91,15 @@ func TestPGDropPayments(t *testing.T) {
 	}
 }
 
-var statementRe = regexp.MustCompile(`(?s)^((CREATE TABLE|CREATE INDEX|CREATE UNIQUE INDEX|CREATE VIEW|ALTER TABLE \w+ ADD CONSTRAINT \w+\s+FOREIGN KEY)\s|(ALTER TABLE \w+ DROP (CONSTRAINT|COLUMN) IF EXISTS|DROP (TABLE|VIEW|INDEX) IF EXISTS) \w+$)`)
+var statementRe = regexp.MustCompile(`(?s)^((CREATE TABLE|CREATE INDEX|CREATE UNIQUE INDEX|CREATE VIEW|ALTER TABLE \w+ ADD CONSTRAINT \w+\s+FOREIGN KEY)\s|(ALTER TABLE \w+ DROP (CONSTRAINT|COLUMN) IF EXISTS|DROP (TABLE|VIEW|INDEX) IF EXISTS) \w+$|` +
+	`ALTER TABLE \w+ ADD COLUMN \w+ [A-Z]+ NOT NULL DEFAULT \w+$|ALTER TABLE \w+ ALTER COLUMN \w+ TYPE [A-Z]+\s+USING \([^;]*\)$)`)
 
 // Migrations hold only CREATE TABLE, INDEX and VIEW statements, the foreign keys to
 // core records that wait on a core item, added in their own trailing migration
-// (package/pending.yaml), the drop of such a key the core can't back yet, and the plain
-// drops (no CASCADE, no row writes) that take the payment half out in 0007.
+// (package/pending.yaml), the drop of such a key the core can't back yet, the plain
+// drops (no CASCADE, no row writes) that take the payment half out in 0007, and a
+// column with a plain default that a USING clause fills from each row's own columns
+// (0010's mark on signers; the core's install check refuses INSERT and UPDATE).
 func TestMigrationsOnlyCreate(t *testing.T) {
 	files, err := Files()
 	if err != nil {

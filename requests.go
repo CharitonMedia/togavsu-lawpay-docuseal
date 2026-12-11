@@ -549,15 +549,9 @@ func (s *Server) signableFile(ctx context.Context, a actor, matter, id string) (
 // resolveSigners checks every signer against the core: a contact on the matter with an
 // email (or a mobile number for a text), or an active firm user with a work email.
 func (s *Server) resolveSigners(ctx context.Context, a actor, m coreapi.Matter, in []SignerInput, order string) ([]resolvedSigner, error) {
-	parties, err := s.core.Parties(ctx, a.auth, m.ID)
+	partyRole, err := s.partyRoles(ctx, a.auth, m.ID)
 	if err != nil {
 		return nil, err
-	}
-	partyRole := map[string]string{}
-	for _, p := range parties {
-		if _, ok := partyRole[p.ContactID]; !ok || p.Role == kindClient {
-			partyRole[p.ContactID] = p.Role
-		}
 	}
 	var users map[string]coreapi.DirectoryUser
 	labels := map[string]bool{}
@@ -720,6 +714,22 @@ func (s *Server) resolveSigners(ctx context.Context, a actor, m coreapi.Matter, 
 		out = append(out, r)
 	}
 	return out, nil
+}
+
+// partyRoles maps each contact on the matter to its party role, client when the contact
+// is a client party in any of its roles.
+func (s *Server) partyRoles(ctx context.Context, a coreapi.Auth, matter string) (map[string]string, error) {
+	parties, err := s.core.Parties(ctx, a, matter)
+	if err != nil {
+		return nil, err
+	}
+	partyRole := map[string]string{}
+	for _, p := range parties {
+		if _, ok := partyRole[p.ContactID]; !ok || p.Role == kindClient {
+			partyRole[p.ContactID] = p.Role
+		}
+	}
+	return partyRole, nil
 }
 
 // portalAccess reports whether a contact signer can sign in the client portal on this
@@ -894,7 +904,11 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 	// link is read only when an email carries it: to a firm user, or to a signer who
 	// doesn't sign in the portal. A text never carries it: it carries the portal's
 	// signing page, which texting gets from the core (CORE-42).
-	viaPortal := sg.UserID == "" && (has(sg.DeliverBy, byPortal) || (has(sg.DeliverBy, byText) && textOK))
+	// The portal's Sign tab shows the request only to a client party on the matter, on a
+	// request whose copy was shared for the portal (portalSigner); any other signer with
+	// the portal ticked gets the DocuSeal link by email and the portal isn't counted sent.
+	portalOK := has(sg.DeliverBy, byPortal) && portalSigner(g, sg)
+	viaPortal := sg.UserID == "" && (portalOK || (has(sg.DeliverBy, byText) && textOK))
 	var url string
 	var linkErr error
 	needsLink := has(sg.DeliverBy, byEmail) && !viaPortal
@@ -933,6 +947,10 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 	for _, way := range sg.DeliverBy {
 		switch way {
 		case byPortal:
+			if !portalOK {
+				record(byPortal, "refused", "not_client_party", notePortalNotClient+emailStill(sg))
+				continue
+			}
 			record(byPortal, "sent", "", "")
 		case byEmail:
 			var res []coreapi.MailResult
@@ -1027,15 +1045,23 @@ const (
 	noteNoPortalText = "The text wasn't sent: this signer has no client portal access on this matter, and a texted signing link opens in the client portal."
 	noteTextNoAccess = "The text wasn't sent: this signer has no client portal access on this matter, and a texted signing link opens in the client portal. " +
 		"Send it by email, or give this person client portal access and send it again."
+	notePortalNotClient = "The link wasn't put in the client portal: only a client party on this matter signs there, " +
+		"on a request whose copy was shared for the portal."
 	noteTextBeforePortal = "The text wasn't sent: this request was sent before signing links by text opened in the client portal. " +
 		"Send it by email, or give this person client portal access and send it again."
 )
 
 // textReady reports whether a signing text can go to sg: the request has the shared
 // copy the portal's signing page reads, the signer is a client party on the matter, and
-// they still have client portal access. Otherwise it gives the note to keep. When the
-// module may not read client access itself (a reminder runs as the module), the send's
-// check stands and the core's signing page checks access again.
+// they still have client portal access. Otherwise it gives the note to keep.
+//
+// A staff send or resend reads client access and decides on it; when access is good it
+// also clears the mark migration 0010 left (signers.text_before_portal). A reminder runs
+// as the module, which may not read client access. Then a signer the upgrade marked, one
+// with a text ticked before texted links opened in the portal and perhaps never checked
+// for portal access, gets no text, and their email carries the DocuSeal link as before.
+// Any other signer was checked at the send, and the core's signing page checks access
+// again.
 func (s *Server) textReady(ctx context.Context, a coreapi.Auth, g Request, sg RequestSigner) (bool, string) {
 	if !portalSigner(g, sg) {
 		return false, noteTextBeforePortal
@@ -1043,9 +1069,15 @@ func (s *Server) textReady(ctx context.Context, a coreapi.Auth, g Request, sg Re
 	access, err := s.core.GetClientAccess(ctx, a, sg.ContactID)
 	switch {
 	case err == nil && access.Active:
+		_, _ = s.c.DB.ExecContext(ctx, `UPDATE signers SET text_before_portal = false WHERE id = $1 AND text_before_portal`, sg.ID)
 		return true, ""
 	case err == nil || coreapi.Is(err, http.StatusNotFound):
 		return false, noteTextNoAccess
+	}
+	var marked bool
+	if err := s.c.DB.QueryRowContext(ctx, `SELECT text_before_portal FROM signers WHERE id = $1`, sg.ID).Scan(&marked); err != nil || marked {
+		// Unread, the mark counts: the DocuSeal link by email reaches every signer.
+		return false, noteTextBeforePortal
 	}
 	return true, ""
 }

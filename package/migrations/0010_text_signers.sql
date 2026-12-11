@@ -36,3 +36,13 @@ CREATE VIEW signature_requests AS
   JOIN signers s ON s.request_id = d.id
   WHERE d.sent_file_id IS NOT NULL AND d.state NOT IN ('sending', 'error') AND s.contact_id IS NOT NULL
     AND s.role_kind = 'client' AND s.deliver_by && ARRAY['portal', 'text']::TEXT[] AND s.status <> 'waiting';
+
+-- Before this upgrade a text carried the DocuSeal link and its signer needed no portal
+-- access. A signer still waiting to sign with a text ticked when this runs is marked: a
+-- reminder runs as the module, which may not read client access, so for a marked signer
+-- it sends no text and its email carries the DocuSeal link as before. A staff resend
+-- reads access and clears the mark once access is good. A migration writes no rows, so
+-- the mark is a column filled from each signer's own row; signers added later get false.
+ALTER TABLE signers ADD COLUMN text_before_portal BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE signers ALTER COLUMN text_before_portal TYPE BOOLEAN
+  USING (status IN ('waiting', 'sent') AND deliver_by && ARRAY['text']::TEXT[]);
