@@ -281,7 +281,7 @@ func (s *Server) fileExecuted(ctx context.Context, st Settings, g *Request) erro
 	ds := s.docuseal(st)
 	shared := false
 	for _, sg := range g.Signers {
-		if has(sg.DeliverBy, byPortal) {
+		if portalSigner(*g, sg) {
 			shared = true
 		}
 	}

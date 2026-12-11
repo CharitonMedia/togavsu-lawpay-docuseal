@@ -26,9 +26,14 @@ the first answer again, except an `unavailable` one.
   until the signed copy exists, except the shared unsigned copy the client portal's signature view needs.
 
   Optional fields (batch 3):
-  - `signers[].deliver_by`: list of `email`, `text`, `portal`. Default `["email"]`, plus `portal` for a client with
-    portal access when `notify_client_by_portal` is true. A text goes through the texting module's `sms.send.v1`;
-    when it is refused or texting isn't installed, the email still goes and the reason is kept on the signer.
+  - `signers[].deliver_by`: list of `email`, `text`, `portal`. Default `["email"]`, plus `portal` for a `client` signer
+    who is a client party on the matter with active client portal access when `notify_client_by_portal` is true;
+    any other signer keeps `["email"]`. A text goes through the texting module's `sms.send.v1`;
+    when it is refused or texting isn't installed, the email still goes and the reason is kept on the signer. A text
+    carries the client portal's signing page, so it goes only to a client party on the matter with client portal
+    access; for anyone else the text is dropped rather than the request refused, the email still goes (a signer
+    asked for text alone gets the link by email instead), and the reason is kept on the signer. Such a text-alone
+    signer who has no email is refused with `signer_missing_email`.
   - `signers[].phone_e164`: mobile number for the text when it isn't the contact's primary one (`+15555550100` form). It
     must be one of the contact's saved phone numbers, else `invalid_input`. Every text to that signer (link, resend,
     reminder) goes to it.

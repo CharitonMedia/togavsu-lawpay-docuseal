@@ -996,7 +996,7 @@
         "portal"
        ]
       },
-      "description": "Default email. A firm user gets email only; portal needs client portal access."
+      "description": "Default email. A firm user gets email only. Portal and text need a client party on the matter with client portal access: a text carries the portal's signing page (CORE-42), never the DocuSeal link. Through signature.request.v1 a text for a signer without it is dropped with a delivery note instead of refused."
      },
      "phone_e164": {
       "type": "string",

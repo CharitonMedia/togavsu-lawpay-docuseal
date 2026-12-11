@@ -232,6 +232,10 @@ func (s *Server) contractCreate(ctx context.Context, a actor, in contractCreate)
 	}
 	orders := map[int]bool{}
 	labels := map[string]int{}
+	// notify_client_by_portal adds the portal only for a client party on this matter with
+	// active portal access, the test the send applies (portalAccess); anyone else keeps
+	// email alone rather than having the whole request refused.
+	var partyRole map[string]string
 	for i, sg := range in.Signers {
 		role := strings.ToLower(strings.TrimSpace(sg.Role))
 		if role != kindClient && role != kindFirm && role != kindOther {
@@ -246,7 +250,17 @@ func (s *Server) contractCreate(ctx context.Context, a actor, in contractCreate)
 		if len(ways) == zero {
 			ways = []string{byEmail}
 			if role == kindClient && in.NotifyClientByPortal && sg.ContactID != nil {
-				if acc, err := s.core.GetClientAccess(ctx, a.auth, *sg.ContactID); err == nil && acc.Active {
+				if partyRole == nil {
+					var err error
+					if partyRole, err = s.partyRoles(ctx, a.auth, in.MatterID); err != nil {
+						return nil, err
+					}
+				}
+				r := resolvedSigner{SignerInput: SignerInput{ContactID: *sg.ContactID}, kind: kindOther}
+				if partyRole[r.ContactID] == kindClient {
+					r.kind = kindClient
+				}
+				if ok, err := s.portalAccess(ctx, a.auth, r); err == nil && ok {
 					ways = append(ways, byPortal)
 				}
 			}
