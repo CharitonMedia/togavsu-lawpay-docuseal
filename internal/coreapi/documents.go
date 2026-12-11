@@ -16,12 +16,15 @@ import (
 type FileInfo struct {
 	ID               string  `json:"id"`
 	MatterID         *string `json:"matter_id"`
+	ContactID        string  `json:"contact_id"`
+	FolderID         string  `json:"folder_id"`
 	Name             string  `json:"name"`
 	Extension        string  `json:"extension"`
 	Status           *string `json:"status"`
 	SharedWithClient bool    `json:"shared_with_client"`
 	AttorneyOnly     bool    `json:"attorney_only"`
 	CurrentVersionID string  `json:"current_version_id"`
+	TrashedAt        *string `json:"trashed_at"`
 }
 
 // Matter returns the file's matter id, or "".

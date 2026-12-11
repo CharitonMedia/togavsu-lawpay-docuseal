@@ -75,7 +75,8 @@ type Server struct {
 
 	requestOwnerMu  sync.Mutex
 	requestOwner    *requestClaimOwner
-	requestAttempts sync.Map // Attempt ID to *requestClaim. Nil marks an active attempt.
+	requestAttempts sync.Map // Attempt ID to bool. True means a release is pending.
+	requestReleases sync.WaitGroup
 
 	// test hooks for fault injection; nil in production.
 	failStoreIDs func() error

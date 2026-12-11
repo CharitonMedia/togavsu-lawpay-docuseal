@@ -313,18 +313,23 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, claim *
 	var unkeyedPDF string
 	var keepPDF bool
 	if file.Kind() == "docx" {
-		converted, convertErr := s.core.Convert(ctx, a.auth, file.ID)
+		convertCtx := ctx
+		if claim != nil {
+			// Finish reading the conversion result so a cancelled caller cannot lose the file ID.
+			convertCtx = bg
+		}
+		converted, convertErr := s.core.Convert(convertCtx, a.auth, file.ID)
 		if converted.ID != "" {
 			if claim == nil {
 				unkeyedPDF = converted.ID
 				defer func() {
 					if !keepPDF {
-						_ = s.trashRequestPDF(bg, a, converted.ID)
+						s.tryCleanRequestPDF(bg, a, convertedRequestPDF(converted))
 					}
 				}()
 			} else {
-				claim.convertedID = converted.ID
-				if err := s.recordRequestPDF(bg, claim, converted.ID); err != nil {
+				claim.pdf = convertedRequestPDF(converted)
+				if err := s.recordRequestPDF(bg, claim); err != nil {
 					return Request{}, err
 				}
 			}
@@ -489,26 +494,82 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, claim *
 	if !expireAt.IsZero() {
 		exp = expireAt
 	}
-	markSent := func(ctx context.Context) error {
-		return s.setRequest(ctx, id, `state = 'sent', sent_at = $3, expires_at = $4, reminder_every = $5, reminder_max = $6`,
-			now, exp, every, most)
-	}
-	if claim != nil {
-		if err := s.retryRequestWrite(bg, "recording sent request", id, markSent); err != nil {
-			return undo("The signing couldn't be saved.")
+	state, err := s.markRequestSent(bg, id, now, exp, every, most, claim != nil)
+	if err != nil {
+		if claim != nil {
+			if state == "sending" {
+				return undo("The signing couldn't be saved.")
+			}
+			return Request{}, errRequestClaimUncertain
 		}
-	} else if err := markSent(bg); err != nil {
 		return Request{}, err
+	}
+	if state != "sent" {
+		return s.requestView(bg, id)
 	}
 	g, _, err := s.requestByID(bg, id)
 	if err != nil {
 		return Request{}, err
+	}
+	if g.State != "sent" {
+		return s.requestView(bg, id)
 	}
 	s.event(bg, a.auth, "signature.sent", "signature_request", id, in.MatterID, title+" sent for signature", false)
 	if err := s.sendNext(bg, a.auth, st, g); err != nil {
 		s.c.Logf("lawpay-docuseal: links for request %s: %v", id, err)
 	}
 	return s.requestView(bg, id)
+}
+
+func (s *Server) markRequestSent(ctx context.Context, id string, sentAt time.Time, expiresAt any, every, most int, keyed bool) (string, error) {
+	state := "sending"
+	readState := func(ctx context.Context) error {
+		state = ""
+		var current string
+		if err := s.c.DB.QueryRowContext(ctx, `SELECT state FROM document_requests WHERE id = $1`, id).Scan(&current); err != nil {
+			return err
+		}
+		state = current
+		return nil
+	}
+	markSent := func(ctx context.Context) error {
+		if state == "" {
+			if err := readState(ctx); err != nil {
+				return err
+			}
+			if state != "sending" {
+				return nil
+			}
+		}
+		res, err := s.c.DB.ExecContext(ctx, `UPDATE document_requests SET state = 'sent', sent_at = $3, expires_at = $4,
+			reminder_every = $5, reminder_max = $6, updated_at = $2 WHERE id = $1 AND state = 'sending'`,
+			id, s.now(), sentAt, expiresAt, every, most)
+		if err == nil {
+			var rows int64
+			rows, err = res.RowsAffected()
+			if err == nil && rows == oneRow {
+				state = "sent"
+				return nil
+			}
+			if err == nil {
+				err = errors.New("sent update did not change the request")
+			}
+		}
+		if readErr := readState(ctx); readErr != nil {
+			return readErr
+		}
+		if state == "sending" {
+			return err
+		}
+		return nil
+	}
+	var err error
+	if keyed {
+		err = s.retryRequestWrite(ctx, "recording sent request", id, markSent)
+	} else {
+		err = markSent(ctx)
+	}
+	return state, err
 }
 
 func lockUnkeyedRequestCommit(ctx context.Context, tx *sql.Tx, id string) error {

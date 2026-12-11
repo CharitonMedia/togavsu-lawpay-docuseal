@@ -347,6 +347,12 @@ func (d *docEnv) consumerEvents(action string) []map[string]any {
 // upload files data on matter as who and returns the core file id.
 func (d *docEnv) upload(who *coretest.User, matter, name, media string, data []byte) string {
 	d.t.Helper()
+	id := d.stageFile(who, matter, name, media, data)
+	return jsonStr(d.t, who.Must(http.StatusCreated, http.MethodPost, "/api/v1/files", map[string]any{"upload_id": id}).JSON, "id")
+}
+
+func (d *docEnv) stageFile(who *coretest.User, matter, name, media string, data []byte) string {
+	d.t.Helper()
 	up := who.Must(http.StatusCreated, http.MethodPost, "/api/v1/file-uploads", map[string]any{"file_name": name, "matter_id": matter,
 		"size_bytes": len(data), "media_type": media})
 	id := jsonStr(d.t, up.JSON, "id")
@@ -356,7 +362,7 @@ func (d *docEnv) upload(who *coretest.User, matter, name, media string, data []b
 		d.t.Fatalf("upload chunk: %d %s", chunk.Code, chunk.Body)
 	}
 	who.Must(http.StatusOK, http.MethodPost, "/api/v1/file-uploads/"+id+"/complete", map[string]any{})
-	return jsonStr(d.t, who.Must(http.StatusCreated, http.MethodPost, "/api/v1/files", map[string]any{"upload_id": id}).JSON, "id")
+	return id
 }
 
 // template adds an engagement letter template to the fake and maps it as the admin.

@@ -71,8 +71,9 @@ const (
 
 // Retry database writes that finish a send attempt.
 const (
-	requestWriteAttempts = three
-	requestWriteBackoff  = ten * (second / thousand)
+	requestWriteAttempts     = three
+	requestWriteBackoff      = ten * (second / thousand)
+	requestReleaseMaxBackoff = second
 )
 
 // contractClaimStale is how long a claimed signature.request.v1 request id waits for its

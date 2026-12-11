@@ -10,6 +10,8 @@ import (
 	"errors"
 	"net/http"
 	"time"
+
+	"github.com/CharitonMedia/togavsu-lawpay-docuseal/internal/coreapi"
 )
 
 const requestOwnerLock = "lawpay-docuseal request owner"
@@ -61,10 +63,11 @@ func (s *Server) requestOwnerSession(ctx context.Context) (*requestClaimOwner, e
 	return owner, nil
 }
 
-// CloseRequestClaims releases the advisory lock.
+// CloseRequestClaims saves pending releases before giving up the advisory lock.
 func (s *Server) CloseRequestClaims() {
 	s.requestOwnerMu.Lock()
 	defer s.requestOwnerMu.Unlock()
+	s.requestReleases.Wait()
 	if s.requestOwner != nil {
 		discardRequestConnection(s.requestOwner.conn)
 		s.requestOwner = nil
@@ -109,15 +112,24 @@ type requestClaim struct {
 	key         apiRequestKey
 	id          string // The candidate request ID also identifies this attempt before it is ready.
 	owner       string
-	convertedID string
+	pdf         requestPDF
 	pdfRecorded bool
 	ready       bool
 	lost        bool
 }
 
 type requestClaimRow struct {
-	owner, id, requestID, fingerprint, convertedID string
-	reclaimable                                    bool
+	owner, id, requestID, fingerprint string
+	pdf                               requestPDF
+	reclaimable, hasPDFCleanup        bool
+}
+
+type requestPDF struct {
+	id, version, matter, contact, folder string
+}
+
+func convertedRequestPDF(f coreapi.FileInfo) requestPDF {
+	return requestPDF{id: f.ID, version: f.CurrentVersionID, matter: f.Matter(), contact: f.ContactID, folder: f.FolderID}
 }
 
 var (
@@ -125,26 +137,27 @@ var (
 		Message: "The request could not be saved. Retry with the same key and body."}
 	errRequestKeyReused = fail(http.StatusUnprocessableEntity, "idempotency_key_reused",
 		"This Idempotency-Key was already used with a different request body or matter. Use a new key.")
-	errRequestKeyTaken    = errors.New("signing request key already linked")
-	errRequestReleaseOwed = errors.New("retry key claim release is pending")
+	errRequestKeyTaken       = errors.New("signing request key already linked")
+	errRequestPDFUnavailable = fail(http.StatusServiceUnavailable, "request_pdf_cleanup_unconfirmed",
+		"Core could not confirm whether the earlier converted PDF was purged or is inaccessible. The retry key still has its cleanup record.")
 )
 
 func (s *Server) sendKeyedRequest(ctx context.Context, a actor, in SendInput, key apiRequestKey) (Request, error) {
 	linked, err := key.readLinked(ctx, s.c.DB.QueryRowContext)
-	if err == nil {
+	if err == nil && (!linked.hasPDFCleanup || linked.fingerprint != key.fingerprint) {
 		return s.replayRequest(ctx, a, key, linked)
 	}
-	if !errors.Is(err, errNoRows) {
+	if err != nil && !errors.Is(err, errNoRows) {
 		s.c.Logf("lawpay-docuseal: reading retry key: %v", err)
 		return Request{}, errRequestClaimUncertain
 	}
 
 	claim := requestClaim{key: key, id: s.id()}
 	cleanup := context.WithoutCancel(ctx)
-	s.requestAttempts.Store(claim.id, (*requestClaim)(nil))
+	s.requestAttempts.Store(claim.id, false)
 	defer func() {
 		if claim.owner != "" && !claim.ready && !claim.lost {
-			_ = s.releaseRequestClaim(cleanup, &claim)
+			s.releaseRequestClaim(cleanup, claim)
 		} else {
 			s.requestAttempts.Delete(claim.id)
 		}
@@ -167,29 +180,35 @@ func (s *Server) sendKeyedRequest(ctx context.Context, a actor, in SendInput, ke
 		s.c.Logf("lawpay-docuseal: acquiring retry key: %v", err)
 		return Request{}, errRequestClaimUncertain
 	}
-	if row.requestID != "" {
-		return s.replayRequest(ctx, a, key, row)
-	}
 	if !claim.heldBy(row) {
+		if row.requestID != "" {
+			return s.replayRequest(ctx, a, key, row)
+		}
 		return Request{}, &appError{Status: http.StatusConflict, Code: "request_in_progress", RetryAfter: "1",
 			Message: "A request with this key is still being prepared. Retry with the same key and body."}
 	}
 
-	if row.convertedID != "" {
-		if err := s.trashRequestPDF(cleanup, a, row.convertedID); err != nil {
+	if row.pdf.id != "" {
+		if err := s.cleanRequestPDF(cleanup, a, row.pdf); err != nil {
 			return Request{}, err
 		}
+		if row.requestID == "" {
+			if err := s.recordRequestPDF(cleanup, &claim); err != nil {
+				return Request{}, err
+			}
+		}
+	}
+	if row.requestID != "" {
+		if err := s.deleteRequestClaim(cleanup, &claim); err != nil {
+			s.c.Logf("lawpay-docuseal: deleting finished retry key claim: %v", err)
+		}
+		return s.replayRequest(ctx, a, key, row)
 	}
 	defer func() {
 		if !claim.ready {
 			s.cleanupRequestClaim(cleanup, a, &claim)
 		}
 	}()
-	if row.convertedID != "" {
-		if err := s.recordRequestPDF(ctx, &claim, ""); err != nil {
-			return Request{}, err
-		}
-	}
 	g, err := s.sendRequest(ctx, a, in, &claim)
 	if !errors.Is(err, errRequestKeyTaken) {
 		return g, err
@@ -230,20 +249,26 @@ func (claim *requestClaim) heldBy(row requestClaimRow) bool {
 
 func (key apiRequestKey) readLinked(ctx context.Context, query func(context.Context, string, ...any) *sql.Row) (requestClaimRow, error) {
 	var row requestClaimRow
-	err := query(ctx, `SELECT fingerprint, request_id FROM api_request_keys WHERE user_id = $1 AND key_sha256 = $2`,
-		key.userID, key.digest).Scan(&row.fingerprint, &row.requestID)
+	err := query(ctx, `SELECT fingerprint, request_id, EXISTS (
+		SELECT 1 FROM api_request_claims WHERE user_id = $1 AND key_sha256 = $2 AND converted_document_id <> ''
+	) FROM api_request_keys WHERE user_id = $1 AND key_sha256 = $2`,
+		key.userID, key.digest).Scan(&row.fingerprint, &row.requestID, &row.hasPDFCleanup)
 	return row, err
 }
 
+const requestPDFColumns = `COALESCE(converted_document_id, ''), COALESCE(converted_document_version_id, ''),
+	COALESCE(converted_document_matter_id, ''), COALESCE(converted_document_contact_id, ''), COALESCE(converted_document_folder_id, '')`
+
 func (key apiRequestKey) readClaim(ctx context.Context, tx *sql.Tx, lock bool) (requestClaimRow, error) {
-	query := `SELECT claim_owner, claim_id, fingerprint, COALESCE(converted_document_id, ''), reclaimable
-		FROM api_request_claims WHERE user_id = $1 AND key_sha256 = $2`
+	query := `SELECT claim_owner, claim_id, fingerprint, reclaimable, ` + requestPDFColumns +
+		` FROM api_request_claims WHERE user_id = $1 AND key_sha256 = $2`
 	if lock {
 		query += ` FOR UPDATE`
 	}
 	var row requestClaimRow
 	err := tx.QueryRowContext(ctx, query, key.userID, key.digest).
-		Scan(&row.owner, &row.id, &row.fingerprint, &row.convertedID, &row.reclaimable)
+		Scan(&row.owner, &row.id, &row.fingerprint, &row.reclaimable,
+			&row.pdf.id, &row.pdf.version, &row.pdf.matter, &row.pdf.contact, &row.pdf.folder)
 	return row, err
 }
 
@@ -253,21 +278,7 @@ func (s *Server) acquireRequestClaim(ctx context.Context, claim *requestClaim) (
 	if err != nil {
 		return row, nil, s.requestOwnerFailed(nil, err)
 	}
-	for {
-		row, commitErr, err = s.acquireRequestClaimTx(ctx, claim, owner)
-		if !errors.Is(err, errRequestReleaseOwed) {
-			return row, commitErr, err
-		}
-		// The claim transaction has ended. Only one retry can run the release.
-		if previous, ok := s.requestAttempts.Load(row.id); ok {
-			owed := previous.(*requestClaim)
-			if owed != nil && s.requestAttempts.CompareAndSwap(row.id, owed, (*requestClaim)(nil)) {
-				if err := s.releaseRequestClaim(probe, owed); err != nil {
-					return row, nil, errRequestClaimUncertain
-				}
-			}
-		}
-	}
+	return s.acquireRequestClaimTx(ctx, claim, owner)
 }
 
 func (s *Server) acquireRequestClaimTx(ctx context.Context, claim *requestClaim, owner *requestClaimOwner) (row requestClaimRow, commitErr, err error) {
@@ -288,18 +299,30 @@ func (s *Server) acquireRequestClaimTx(ctx context.Context, claim *requestClaim,
 		// in one transaction, and an older version may write a key during preparation.
 		linked, err := key.readLinked(ctx, tx.QueryRowContext)
 		if !errors.Is(err, errNoRows) {
-			return linked, nil, err
+			if err != nil || !linked.hasPDFCleanup || linked.fingerprint != key.fingerprint {
+				return linked, nil, err
+			}
+			if missing || row.pdf.id == "" {
+				// A cleanup record appeared between the two reads.
+				continue
+			}
 		}
 		if !missing {
-			if row.fingerprint != key.fingerprint {
+			if linked.requestID == "" && row.fingerprint != key.fingerprint {
 				return row, nil, errRequestKeyReused
 			}
 			if claim.heldBy(row) && row.owner == owner.id {
+				if linked.requestID != "" {
+					row.requestID, row.fingerprint = linked.requestID, linked.fingerprint
+				}
 				return row, nil, nil
 			}
-			if attempt, ok := s.requestAttempts.Load(row.id); ok {
-				if attempt.(*requestClaim) != nil {
-					return row, nil, errRequestReleaseOwed
+			if pending, ok := s.requestAttempts.Load(row.id); ok && !row.reclaimable {
+				if linked.requestID != "" {
+					return linked, nil, nil
+				}
+				if pending.(bool) {
+					return row, nil, errRequestClaimUncertain
 				}
 				return row, nil, nil
 			}
@@ -309,6 +332,9 @@ func (s *Server) acquireRequestClaimTx(ctx context.Context, claim *requestClaim,
 				return row, nil, s.requestOwnerFailed(owner, err)
 			}
 			if active {
+				if linked.requestID != "" {
+					return linked, nil, nil
+				}
 				return row, nil, nil
 			}
 		}
@@ -325,19 +351,22 @@ func (s *Server) acquireRequestClaimTx(ctx context.Context, claim *requestClaim,
 		} else {
 			err = tx.QueryRowContext(ctx, `UPDATE api_request_claims SET claim_owner = $3, claim_id = $4, updated_at = $5, reclaimable = false
 				WHERE user_id = $1 AND key_sha256 = $2 AND claim_id = $6 AND claim_owner = $7
-				RETURNING COALESCE(converted_document_id, '')`,
-				key.userID, key.digest, owner.id, claim.id, now, row.id, row.owner).Scan(&row.convertedID)
+				RETURNING `+requestPDFColumns,
+				key.userID, key.digest, owner.id, claim.id, now, row.id, row.owner).
+				Scan(&row.pdf.id, &row.pdf.version, &row.pdf.matter, &row.pdf.contact, &row.pdf.folder)
 		}
 		if err == nil {
 			// A concurrent send may have replaced its claim after both of our reads.
 			linked, err := key.readLinked(ctx, tx.QueryRowContext)
 			if err == nil {
-				if _, err := tx.ExecContext(ctx, deleteRequestClaimSQL, key.userID, key.digest, owner.id, claim.id); err != nil {
-					return row, nil, err
+				if row.pdf.id == "" {
+					if _, err := tx.ExecContext(ctx, deleteRequestClaimSQL, key.userID, key.digest, owner.id, claim.id); err != nil {
+						return row, nil, err
+					}
+					return linked, tx.Commit(), nil
 				}
-				return linked, tx.Commit(), nil
-			}
-			if !errors.Is(err, errNoRows) {
+				row.requestID, row.fingerprint = linked.requestID, linked.fingerprint
+			} else if !errors.Is(err, errNoRows) {
 				return row, nil, err
 			}
 			claim.owner = owner.id
@@ -373,31 +402,64 @@ func (s *Server) rereadRequestClaim(ctx context.Context, key apiRequestKey) (req
 	return row, err
 }
 
-func (s *Server) recordRequestPDF(ctx context.Context, claim *requestClaim, fileID string) error {
+func (s *Server) recordRequestPDF(ctx context.Context, claim *requestClaim) error {
 	var id string
-	err := s.c.DB.QueryRowContext(ctx, `UPDATE api_request_claims SET converted_document_id = $5, updated_at = $6
+	pdf := claim.pdf
+	err := s.c.DB.QueryRowContext(ctx, `UPDATE api_request_claims SET converted_document_id = $5,
+		converted_document_version_id = $6, converted_document_matter_id = $7,
+		converted_document_contact_id = $8, converted_document_folder_id = $9, updated_at = $10
 		WHERE user_id = $1 AND key_sha256 = $2 AND claim_owner = $3 AND claim_id = $4 AND NOT reclaimable RETURNING claim_id`,
-		claim.key.userID, claim.key.digest, claim.owner, claim.id, nullable(fileID), s.now()).Scan(&id)
+		claim.key.userID, claim.key.digest, claim.owner, claim.id, nullable(pdf.id),
+		nullable(pdf.version), nullable(pdf.matter), nullable(pdf.contact), nullable(pdf.folder), s.now()).Scan(&id)
 	if errors.Is(err, errNoRows) {
 		claim.lost = true
 		return errRequestClaimUncertain
 	}
-	claim.pdfRecorded = err == nil && fileID != ""
+	claim.pdfRecorded = err == nil && pdf.id != ""
 	return err
 }
 
-func (s *Server) trashRequestPDF(ctx context.Context, a actor, id string) error {
-	if err := s.core.TrashFile(ctx, a.auth, id); err != nil {
-		s.c.Logf("lawpay-docuseal: removing converted PDF %s: %v", id, err)
+func (s *Server) cleanRequestPDF(ctx context.Context, a actor, pdf requestPDF) error {
+	// The converted file may have been selected as the source of another request.
+	var used bool
+	err := s.c.DB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM document_requests WHERE file_id = $1)`, pdf.id).Scan(&used)
+	if err != nil || used {
 		return err
 	}
-	return nil
+	f, err := s.core.GetFileInfo(ctx, a.auth, pdf.id)
+	if err == nil {
+		// Older claims have no conversion snapshot. Leave their files in place.
+		if f.TrashedAt != nil || pdf.version == "" || convertedRequestPDF(f) != pdf {
+			return nil
+		}
+		err = s.core.TrashFile(ctx, a.auth, pdf.id)
+		if !coreapi.Is(err, http.StatusNotFound) {
+			return err
+		}
+		// The file may have been purged or become inaccessible since the first read.
+		f, err = s.core.GetFileInfo(ctx, a.auth, pdf.id)
+		if err == nil {
+			if f.TrashedAt != nil || convertedRequestPDF(f) != pdf {
+				return nil
+			}
+			return errRequestPDFUnavailable
+		}
+	}
+	var problem *coreapi.Error
+	if errors.As(err, &problem) && (problem.Status == http.StatusGone ||
+		(problem.Status == http.StatusNotFound && problem.Code == "file_purged")) {
+		return nil
+	}
+	if coreapi.Is(err, http.StatusNotFound) || coreapi.Is(err, http.StatusForbidden) {
+		return errRequestPDFUnavailable
+	}
+	return err
 }
 
 func (s *Server) cleanupRequestClaim(ctx context.Context, a actor, claim *requestClaim) {
 	if claim.lost {
-		if claim.convertedID != "" {
-			_ = s.trashRequestPDF(ctx, a, claim.convertedID)
+		if claim.pdf.id != "" && !claim.pdfRecorded {
+			s.tryCleanRequestPDF(ctx, a, claim.pdf)
 		}
 		return
 	}
@@ -405,9 +467,9 @@ func (s *Server) cleanupRequestClaim(ctx context.Context, a actor, claim *reques
 	if err != nil && !errors.Is(err, errNoRows) {
 		s.c.Logf("lawpay-docuseal: checking retry key before cleanup: %v", err)
 		// A failed write of the newly converted PDF stopped preparation before commit.
-		if claim.convertedID != "" && !claim.pdfRecorded {
-			if s.trashRequestPDF(ctx, a, claim.convertedID) == nil {
-				claim.convertedID = ""
+		if claim.pdf.id != "" && !claim.pdfRecorded {
+			if s.tryCleanRequestPDF(ctx, a, claim.pdf) {
+				claim.pdf = requestPDF{}
 			}
 		}
 		return
@@ -416,16 +478,17 @@ func (s *Server) cleanupRequestClaim(ctx context.Context, a actor, claim *reques
 		return
 	}
 	if err == nil && !claim.heldBy(row) {
-		if claim.convertedID != "" {
-			_ = s.trashRequestPDF(ctx, a, claim.convertedID)
+		if claim.pdf.id != "" && !claim.pdfRecorded && row.pdf.id != claim.pdf.id {
+			s.tryCleanRequestPDF(ctx, a, claim.pdf)
 		}
 		return
 	}
-	fileID := firstNonEmpty(row.convertedID, claim.convertedID)
-	if fileID != "" {
-		if err := s.trashRequestPDF(ctx, a, fileID); err != nil {
-			return
-		}
+	pdf := row.pdf
+	if pdf.id == "" {
+		pdf = claim.pdf
+	}
+	if pdf.id != "" && !s.tryCleanRequestPDF(ctx, a, pdf) {
+		return
 	}
 	if errors.Is(err, errNoRows) {
 		return
@@ -443,6 +506,14 @@ func (s *Server) cleanupRequestClaim(ctx context.Context, a actor, claim *reques
 	}
 }
 
+func (s *Server) tryCleanRequestPDF(ctx context.Context, a actor, pdf requestPDF) bool {
+	if err := s.cleanRequestPDF(ctx, a, pdf); err != nil {
+		s.c.Logf("lawpay-docuseal: cleaning up converted PDF %s: %v", pdf.id, err)
+		return false
+	}
+	return true
+}
+
 const deleteRequestClaimSQL = `DELETE FROM api_request_claims
 	WHERE user_id = $1 AND key_sha256 = $2 AND claim_owner = $3 AND claim_id = $4 AND NOT reclaimable`
 
@@ -454,19 +525,42 @@ func (s *Server) deleteRequestClaim(ctx context.Context, claim *requestClaim) er
 	return err
 }
 
-func (s *Server) releaseRequestClaim(ctx context.Context, claim *requestClaim) error {
+func (s *Server) releaseRequestClaim(ctx context.Context, claim requestClaim) {
 	err := s.retryRequestWrite(ctx, "releasing retry key claim", claim.id, func(ctx context.Context) error {
-		_, err := s.c.DB.ExecContext(ctx, `UPDATE api_request_claims SET reclaimable = true,
-			converted_document_id = COALESCE(converted_document_id, $5), updated_at = $6
-			WHERE user_id = $1 AND key_sha256 = $2 AND claim_owner = $3 AND claim_id = $4`,
-			claim.key.userID, claim.key.digest, claim.owner, claim.id, nullable(claim.convertedID), s.now())
-		return err
+		return s.saveRequestRelease(ctx, claim)
 	})
-	if err != nil {
-		s.requestAttempts.Store(claim.id, claim)
-	} else {
+	if err == nil {
 		s.requestAttempts.Delete(claim.id)
+		return
 	}
+
+	s.requestOwnerMu.Lock()
+	defer s.requestOwnerMu.Unlock()
+	s.requestAttempts.Store(claim.id, true)
+	s.requestReleases.Go(func() { s.retryRequestRelease(claim) })
+}
+
+func (s *Server) retryRequestRelease(claim requestClaim) {
+	defer s.requestAttempts.Delete(claim.id)
+	for delay := requestWriteBackoff; ; delay = min(delay*two, requestReleaseMaxBackoff) {
+		time.Sleep(delay)
+		if err := s.saveRequestRelease(context.Background(), claim); err == nil {
+			return
+		}
+	}
+}
+
+func (s *Server) saveRequestRelease(ctx context.Context, claim requestClaim) error {
+	pdf := claim.pdf
+	_, err := s.c.DB.ExecContext(ctx, `UPDATE api_request_claims SET reclaimable = true,
+		converted_document_id = COALESCE(converted_document_id, $5),
+		converted_document_version_id = CASE WHEN converted_document_id IS NULL THEN $6 ELSE converted_document_version_id END,
+		converted_document_matter_id = CASE WHEN converted_document_id IS NULL THEN $7 ELSE converted_document_matter_id END,
+		converted_document_contact_id = CASE WHEN converted_document_id IS NULL THEN $8 ELSE converted_document_contact_id END,
+		converted_document_folder_id = CASE WHEN converted_document_id IS NULL THEN $9 ELSE converted_document_folder_id END,
+		updated_at = $10 WHERE user_id = $1 AND key_sha256 = $2 AND claim_owner = $3 AND claim_id = $4`,
+		claim.key.userID, claim.key.digest, claim.owner, claim.id, nullable(pdf.id),
+		nullable(pdf.version), nullable(pdf.matter), nullable(pdf.contact), nullable(pdf.folder), s.now())
 	return err
 }
 
