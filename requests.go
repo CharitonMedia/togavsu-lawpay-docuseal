@@ -126,7 +126,6 @@ type SendInput struct {
 	Message    string         `json:"message"`
 	ExpireDays *int           `json:"expire_days"`
 	Reminders  *ReminderInput `json:"reminders"`
-	requestKey *apiRequestKey
 }
 
 type apiRequestKey struct {
@@ -144,7 +143,6 @@ func invalidInput(code, msg string, fields ...string) *appError {
 var (
 	errNeedsPro = invalidInput("needs_pro", "Sending any file needs DocuSeal Pro. You can send a DocuSeal template instead.", "file_id")
 	errNoEditor = invalidInput("file_not_signable", "A DOCX can be sent only when the module may convert it to PDF (editor:run). Send a PDF instead.", "file_id")
-	errKeyTaken = errors.New("signing request key already linked")
 )
 
 // resolvedSigner is a signer with what the core says about them at send time. Name,
@@ -168,6 +166,15 @@ type fileSource struct {
 
 // SendRequest sends a document or template for signature.
 func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Request, error) {
+	return s.sendRequest(ctx, a, in, nil, nil)
+}
+
+// For a keyed send, tx holds the key lock until the new request and key are committed.
+func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, tx *sql.Tx, key *apiRequestKey) (Request, error) {
+	var db rowQuerier = s.c.DB
+	if tx != nil {
+		db = tx
+	}
 	st, err := s.settings(ctx)
 	if err != nil {
 		return Request{}, err
@@ -216,7 +223,7 @@ func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Reques
 	case in.FileID != "" && (in.TemplateMapID != "" || in.DocuSealTemplateID != zero):
 		return Request{}, invalidInput("validation_failed", "Send a file or a template, not both.", "file_id")
 	case in.TemplateMapID != "" || in.DocuSealTemplateID != zero:
-		tm, err = s.templateMapFor(ctx, in.TemplateMapID, in.DocuSealTemplateID)
+		tm, err = queryTemplateMap(ctx, db, in.TemplateMapID, in.DocuSealTemplateID)
 		if err != nil {
 			return Request{}, err
 		}
@@ -245,7 +252,7 @@ func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Reques
 	if source == "pdf" {
 		fields := in.Fields
 		if len(fields) == zero && in.UseLayout {
-			l, found, err := s.layout(ctx, src.original)
+			l, found, err := queryLayout(ctx, db, src.original)
 			if err != nil {
 				return Request{}, err
 			}
@@ -304,11 +311,13 @@ func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Reques
 	if source == "template" {
 		tplID = tm.DocuSealTemplateID
 	}
-	tx, err := s.c.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return Request{}, err
+	if tx == nil {
+		tx, err = s.c.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return Request{}, err
+		}
+		defer func() { _ = tx.Rollback() }()
 	}
-	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, `INSERT INTO document_requests (id, matter_id, state, title, file_id, file_version_id, source, docuseal_template_id,
 		order_mode, message_subject, message_body, sent_by, consumer_module, consumer_request_id, last_action_by, created_at, updated_at)
 		VALUES ($1, $2, 'sending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $11, $14, $14)`,
@@ -332,19 +341,10 @@ func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Reques
 			}
 		}
 	}
-	if key := in.requestKey; key != nil {
-		// The unique key lets only the winning transaction reach the DocuSeal create call.
-		res, err := tx.ExecContext(ctx, `INSERT INTO api_request_keys (user_id, key_sha256, fingerprint, request_id, created_at)
-			VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`, key.userID, key.digest, key.fingerprint, id, now)
-		if err != nil {
+	if key != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO api_request_keys (user_id, key_sha256, fingerprint, request_id, created_at)
+			VALUES ($1, $2, $3, $4, $5)`, key.userID, key.digest, key.fingerprint, id, now); err != nil {
 			return Request{}, err
-		}
-		n, err := res.RowsAffected()
-		if err != nil {
-			return Request{}, err
-		}
-		if n == noRows {
-			return Request{}, errKeyTaken
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -394,7 +394,11 @@ func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Reques
 				Detail: "A DocuSeal submission was left behind after a failed send. Archive it in DocuSeal."})
 			return Request{}, fail(http.StatusBadGateway, "send_failed", "The document wasn't sent. "+cause)
 		}
-		if err := s.deleteArchivedRequest(bg, id, in.requestKey != nil); err != nil {
+		if key != nil {
+			if err := s.setRequest(bg, id, `state = 'error', last_error = $3`, cause); err != nil {
+				s.c.Logf("lawpay-docuseal: recording failed request %s: %v", id, err)
+			}
+		} else if err := s.deleteArchivedRequest(bg, id); err != nil {
 			s.c.Logf("lawpay-docuseal: deleting archived request %s: %v", id, err)
 		}
 		return Request{}, fail(http.StatusBadGateway, "send_failed", "The document wasn't sent. "+cause)
@@ -456,17 +460,12 @@ func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Reques
 	return s.requestView(bg, id)
 }
 
-func (s *Server) deleteArchivedRequest(ctx context.Context, id string, keyed bool) error {
+func (s *Server) deleteArchivedRequest(ctx context.Context, id string) error {
 	tx, err := s.c.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if keyed {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM api_request_keys WHERE request_id = $1`, id); err != nil {
-			return err
-		}
-	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM signer_deliveries WHERE request_id = $1`, id); err != nil {
 		return err
 	}

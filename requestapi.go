@@ -3,6 +3,8 @@ package lawpaydocuseal
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"io"
@@ -83,19 +85,7 @@ func (s *Server) requestRoutes(m *http.ServeMux) {
 			digest:      hex.EncodeToString(digest[:]),
 			fingerprint: hex.EncodeToString(fingerprint[:]),
 		}
-		g, found, err := s.replayRequest(ctx, v, requestKey)
-		if found || err != nil {
-			return http.StatusCreated, g, err
-		}
-		in.requestKey = &requestKey
-		g, err = s.SendRequest(ctx, v.actor(), in)
-		if !errors.Is(err, errKeyTaken) {
-			return http.StatusCreated, g, err
-		}
-		g, found, err = s.replayRequest(ctx, v, requestKey)
-		if !found && err == nil {
-			return zero, nil, fail(http.StatusConflict, "request_in_progress", "Another call with this key just finished. Send the call again.")
-		}
+		g, err := s.sendKeyedRequest(ctx, v.actor(), in, requestKey)
 		return http.StatusCreated, g, err
 	}))
 	m.HandleFunc("GET /api/requests/{id}", s.api(func(ctx context.Context, v viewer, r *http.Request) (int, any, error) {
@@ -121,20 +111,33 @@ func (s *Server) requestRoutes(m *http.ServeMux) {
 	}))
 }
 
-func (s *Server) replayRequest(ctx context.Context, v viewer, key apiRequestKey) (Request, bool, error) {
+func (s *Server) sendKeyedRequest(ctx context.Context, a actor, in SendInput, key apiRequestKey) (Request, error) {
+	// The lookup must see the previous holder's commit after it acquires the lock.
+	tx, err := s.c.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return Request{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	lockHash := sha256.Sum256([]byte("api_request_keys\x00" + key.userID + "\x00" + key.digest))
+	lockID := int64(binary.BigEndian.Uint64(lockHash[:]))
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, lockID); err != nil {
+		return Request{}, err
+	}
 	var fingerprint, id string
-	err := s.c.DB.QueryRowContext(ctx, `SELECT fingerprint, request_id FROM api_request_keys
+	err = tx.QueryRowContext(ctx, `SELECT fingerprint, request_id FROM api_request_keys
 		WHERE user_id = $1 AND key_sha256 = $2`, key.userID, key.digest).Scan(&fingerprint, &id)
 	if errors.Is(err, errNoRows) {
-		return Request{}, false, nil
+		return s.sendRequest(ctx, a, in, tx, &key)
 	}
 	if err != nil {
-		return Request{}, false, err
+		return Request{}, err
 	}
 	if fingerprint != key.fingerprint {
-		return Request{}, true, fail(http.StatusUnprocessableEntity, "idempotency_key_reused",
+		return Request{}, fail(http.StatusUnprocessableEntity, "idempotency_key_reused",
 			"This Idempotency-Key was already used with a different request body or matter. Use a new key.")
 	}
-	g, err := s.GetRequest(ctx, v.actor(), id)
-	return g, true, err
+	if err := tx.Commit(); err != nil {
+		return Request{}, err
+	}
+	return s.GetRequest(ctx, a, id)
 }

@@ -53,7 +53,7 @@ type docEnv struct {
 
 	dsMu sync.Mutex
 	dss  *fake.DocuSealServer
-	// hold, when set, runs before each DocuSeal call, so a test can keep one waiting.
+	// hold, when set, runs before a call to the core or DocuSeal.
 	hold func(*http.Request)
 
 	smsMu    sync.Mutex
@@ -89,14 +89,14 @@ func (d *docEnv) holdFor() func(*http.Request) {
 type routeTransport struct{ d *docEnv }
 
 func (r routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if hold := r.d.holdFor(); hold != nil {
+		hold(req)
+	}
 	if strings.HasPrefix(req.URL.String(), r.d.tr.base) {
 		return r.d.tr.RoundTrip(req)
 	}
 	if req.URL.Hostname() == fake.Host {
 		if ds := r.d.docuseal(); ds != nil {
-			if hold := r.d.holdFor(); hold != nil {
-				hold(req)
-			}
 			return ds.Transport().RoundTrip(req)
 		}
 	}
