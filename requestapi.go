@@ -2,7 +2,11 @@ package lawpaydocuseal
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
 	"net/http"
+	"strings"
 )
 
 // requestRoutes are the JSON endpoints for signing any document (PRD 11.9): DocuSeal
@@ -50,15 +54,65 @@ func (s *Server) requestRoutes(m *http.ServeMux) {
 		return http.StatusOK, map[string]any{"data": gs}, err
 	}))
 	m.HandleFunc("POST /api/requests", s.api(func(ctx context.Context, v viewer, r *http.Request) (int, any, error) {
+		key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 		var in SendInput
-		if err := decode(r, &in); err != nil {
-			return 0, nil, err
+		var bodyHash string
+		if key == "" {
+			if err := decode(r, &in); err != nil {
+				return 0, nil, err
+			}
+		} else {
+			body, err := io.ReadAll(io.LimitReader(r.Body, maxBody))
+			if err != nil {
+				return 0, nil, err
+			}
+			sum := sha256.Sum256(body)
+			bodyHash = hex.EncodeToString(sum[:])
+			if err := decodeBody(body, &in); err != nil {
+				return 0, nil, err
+			}
 		}
 		if in.MatterID == "" {
 			in.MatterID = v.Matter()
 		}
+		if key == "" {
+			g, err := s.SendRequest(ctx, v.actor(), in)
+			return http.StatusCreated, g, err
+		}
+		res, err := s.c.DB.ExecContext(ctx, `INSERT INTO form_sends (idempotency_key, user_id, body_sha256, created_at)
+			VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`, key, v.UserID, bodyHash, s.now())
+		if err != nil {
+			return 0, nil, err
+		}
+		if n, _ := res.RowsAffected(); n == noRows {
+			var id, user, storedHash *string
+			if err := s.c.DB.QueryRowContext(ctx, `SELECT request_id, user_id, body_sha256 FROM form_sends WHERE idempotency_key = $1`,
+				key).Scan(&id, &user, &storedHash); err != nil {
+				return 0, nil, err
+			}
+			if user == nil || *user != v.UserID {
+				return 0, nil, errNotFound
+			}
+			if storedHash == nil || *storedHash != bodyHash {
+				return 0, nil, fail(http.StatusUnprocessableEntity, "idempotency_key_reused",
+					"This Idempotency-Key was already used with a different request body. Use a new key.")
+			}
+			if id == nil {
+				return 0, nil, fail(http.StatusConflict, "request_in_progress",
+					"This request is still going out. Check the signature requests in a moment.")
+			}
+			g, err := s.GetRequest(ctx, v.actor(), *id)
+			return http.StatusCreated, g, err
+		}
 		g, err := s.SendRequest(ctx, v.actor(), in)
-		return http.StatusCreated, g, err
+		if err != nil {
+			_, _ = s.c.DB.ExecContext(context.WithoutCancel(ctx), `DELETE FROM form_sends WHERE idempotency_key = $1 AND request_id IS NULL`, key)
+			return 0, nil, err
+		}
+		if _, err := s.c.DB.ExecContext(context.WithoutCancel(ctx), `UPDATE form_sends SET request_id = $2 WHERE idempotency_key = $1`, key, g.ID); err != nil {
+			s.c.Logf("lawpay-docuseal: send API key not linked: %v", err)
+		}
+		return http.StatusCreated, g, nil
 	}))
 	m.HandleFunc("GET /api/requests/{id}", s.api(func(ctx context.Context, v viewer, r *http.Request) (int, any, error) {
 		if !v.staff() {

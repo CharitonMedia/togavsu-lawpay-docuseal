@@ -20,6 +20,10 @@ func decode(r *http.Request, v any) error {
 	if err != nil {
 		return err
 	}
+	return decodeBody(body, v)
+}
+
+func decodeBody(body []byte, v any) error {
 	if len(body) == 0 {
 		return nil
 	}

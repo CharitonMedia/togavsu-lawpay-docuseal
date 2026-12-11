@@ -734,6 +734,17 @@
    "post": {
     "operationId": "sendRequest",
     "summary": "Send a document or a mapped template for signature",
+    "parameters": [
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "description": "Optional key so a retried send answers with the first request instead of sending twice.",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
     "requestBody": {
      "required": true,
      "content": {
@@ -751,6 +762,26 @@
        "application/json": {
         "schema": {
          "$ref": "#/components/schemas/Request"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "The first send with this Idempotency-Key is still in progress (request_in_progress).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "422": {
+      "description": "The Idempotency-Key was already used with a different request body (idempotency_key_reused).",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
         }
        }
       }
