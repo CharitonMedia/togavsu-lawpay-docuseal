@@ -51,10 +51,11 @@ type docEnv struct {
 	*coreEnv
 	opts docOpts
 
-	dsMu sync.Mutex
-	dss  *fake.DocuSealServer
-	// hold, when set, runs before each DocuSeal call, so a test can keep one waiting.
-	hold func(*http.Request)
+	dsMu      sync.Mutex
+	dss       *fake.DocuSealServer
+	hold      func(*http.Request) // hold for DocuSeal calls
+	coreHold  func(*http.Request) // hold for core calls
+	coreCalls []*http.Request     // recorded core calls for assertions
 
 	smsMu    sync.Mutex
 	texts    []textCall
@@ -84,12 +85,46 @@ func (d *docEnv) holdFor() func(*http.Request) {
 	return d.hold
 }
 
+func (d *docEnv) setCoreHold(f func(*http.Request)) {
+	d.dsMu.Lock()
+	defer d.dsMu.Unlock()
+	d.coreHold = f
+}
+
+func (d *docEnv) coreHoldFor() func(*http.Request) {
+	d.dsMu.Lock()
+	defer d.dsMu.Unlock()
+	return d.coreHold
+}
+
+func (d *docEnv) recordCoreCall(req *http.Request) {
+	d.dsMu.Lock()
+	defer d.dsMu.Unlock()
+	d.coreCalls = append(d.coreCalls, req)
+}
+
+func (d *docEnv) coreCallsTo(path string) []*http.Request {
+	d.dsMu.Lock()
+	defer d.dsMu.Unlock()
+	var out []*http.Request
+	for _, req := range d.coreCalls {
+		if req.URL.Path == path {
+			out = append(out, req)
+		}
+	}
+	return out
+}
+
 // routeTransport sends the module's calls to the core or the DocuSeal fake and refuses
 // every other host, so no test reaches the network.
 type routeTransport struct{ d *docEnv }
 
 func (r routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if strings.HasPrefix(req.URL.String(), r.d.tr.base) {
+		if hold := r.d.coreHoldFor(); hold != nil {
+			hold(req)
+		}
+		r.d.recordCoreCall(req)
 		return r.d.tr.RoundTrip(req)
 	}
 	if req.URL.Hostname() == fake.Host {

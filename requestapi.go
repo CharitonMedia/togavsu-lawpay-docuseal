@@ -8,6 +8,7 @@ import (
 	"hash/fnv"
 	"io"
 	"net/http"
+	"time"
 )
 
 // requestRoutes are the JSON endpoints for signing any document (PRD 11.9): DocuSeal
@@ -87,15 +88,34 @@ func (s *Server) requestRoutes(m *http.ServeMux) {
 
 		// For file uploads (DOCX or PDF), take a per-key lock before reading the file
 		// so concurrent calls with the same key don't both convert the same DOCX.
+		// The lock is held through the replay check, file conversion, and key insert.
 		if in.FileID != "" {
 			lockKey := advisoryLockKey(requestKey.userID, requestKey.digest)
-			if err := s.withAdvisoryLock(ctx, lockKey, func(ctx context.Context) (Request, bool, error) {
+			g, found, err := s.withAdvisoryLockResult(ctx, lockKey, func(ctx context.Context) (Request, bool, error) {
 				return s.replayRequest(ctx, v, requestKey)
-			}); err != nil {
+			})
+			if err != nil {
 				return zero, nil, err
 			}
+			if found {
+				return http.StatusCreated, g, nil
+			}
+			in.requestKey = &requestKey
+			g, err = s.SendRequest(ctx, v.actor(), in)
+			if !errors.Is(err, errKeyTaken) {
+				return http.StatusCreated, g, err
+			}
+			// Key was taken by a concurrent call; replay under the lock.
+			g, found, err = s.withAdvisoryLockResult(ctx, lockKey, func(ctx context.Context) (Request, bool, error) {
+				return s.replayRequest(ctx, v, requestKey)
+			})
+			if !found && err == nil {
+				return zero, nil, fail(http.StatusConflict, "request_in_progress", "Another call with this key just finished. Send the call again.")
+			}
+			return http.StatusCreated, g, err
 		}
 
+		// No file: replay without a lock (templates don't convert).
 		g, found, err := s.replayRequest(ctx, v, requestKey)
 		if found || err != nil {
 			return http.StatusCreated, g, err
@@ -150,13 +170,58 @@ func (s *Server) replayRequest(ctx context.Context, v viewer, key apiRequestKey)
 	}
 	g, err := s.GetRequest(ctx, v.actor(), id)
 	// If the request is stuck in sending state past the timeout, mark it error.
-	if err == nil && g.State == "sending" && g.sendingAt != nil && s.now().Sub(*g.sendingAt) > sendTimeoutLimit {
-		reason := "The send did not finish and may need checking in DocuSeal."
-		_ = s.setRequest(ctx, id, `state = 'error', last_error = $3`, reason)
-		g.State = "error"
-		g.LastError = reason
+	// Use sending_at if set, otherwise fall back to created_at for requests created before migration 0012.
+	if err == nil && g.State == "sending" {
+		var since time.Time
+		if g.sendingAt != nil {
+			since = *g.sendingAt
+		} else {
+			since = g.CreatedAt
+		}
+		if s.now().Sub(since) > sendTimeoutLimit {
+			reason := "The send did not finish and may need checking in DocuSeal."
+			// Conditional update: only mark error if still in sending state.
+			res, err := s.c.DB.ExecContext(ctx, `UPDATE document_requests SET state = 'error', last_error = $2, updated_at = $3
+				WHERE id = $1 AND state = 'sending'`, id, reason, s.now())
+			if err != nil {
+				return Request{}, false, err
+			}
+			n, _ := res.RowsAffected()
+			if n == oneRow {
+				g.State = "error"
+				g.LastError = reason
+			} else {
+				// State changed concurrently; reload to get the current state.
+				g, err = s.GetRequest(ctx, v.actor(), id)
+				if err != nil {
+					return Request{}, false, err
+				}
+			}
+		}
 	}
 	return g, true, err
+}
+
+// withAdvisoryLockResult runs fn inside a short transaction holding pg_advisory_xact_lock
+// and returns the result from fn.
+func (s *Server) withAdvisoryLockResult(ctx context.Context, key int64, fn func(context.Context) (Request, bool, error)) (Request, bool, error) {
+	tx, err := s.c.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Request{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, key); err != nil {
+		return Request{}, false, err
+	}
+	// Use the transaction's context for the callback.
+	g, found, err := fn(ctx)
+	if err != nil {
+		return Request{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Request{}, false, err
+	}
+	return g, found, nil
 }
 
 // advisoryLockKey computes a 64-bit hash for pg_advisory_xact_lock from user id and key digest.
@@ -166,21 +231,4 @@ func advisoryLockKey(userID, digest string) int64 {
 	h.Write([]byte{byte(zero)})
 	h.Write([]byte(digest))
 	return int64(h.Sum64())
-}
-
-// withAdvisoryLock runs fn inside a short transaction holding pg_advisory_xact_lock.
-func (s *Server) withAdvisoryLock(ctx context.Context, key int64, fn func(context.Context) (Request, bool, error)) error {
-	tx, err := s.c.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, key); err != nil {
-		return err
-	}
-	// Use the transaction's context for the callback.
-	if _, _, err := fn(ctx); err != nil {
-		return err
-	}
-	return tx.Commit()
 }

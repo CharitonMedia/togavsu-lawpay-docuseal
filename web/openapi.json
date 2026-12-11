@@ -756,26 +756,26 @@
      }
     },
     "responses": {
-     "201": {
-      "description": "OK",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Request"
+      "201": {
+       "description": "OK. If an Idempotency-Key is provided and a request with that key already exists, the existing request is returned in its current state (which may be sending, sent, error, etc.).",
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Request"
+         }
         }
        }
-      }
-     },
-     "409": {
-      "description": "DocuSeal isn't set up (not_configured), or another call with this Idempotency-Key is still in progress (request_in_progress). For request_in_progress, retry the same call.",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Error"
+      },
+      "409": {
+       "description": "DocuSeal isn't set up (not_configured), or an Idempotency-Key conflict occurred but the existing request could not be found on replay (request_in_progress). For request_in_progress, retry the same call.",
+       "content": {
+        "application/json": {
+         "schema": {
+          "$ref": "#/components/schemas/Error"
+         }
         }
        }
-      }
-     },
+      },
      "413": {
       "description": "The request body is too large (body_too_large).",
       "content": {

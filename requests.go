@@ -396,8 +396,16 @@ func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Reques
 		}
 		if in.requestKey != nil {
 			// Keyed request: keep the request in error state with the key linked so retries return the same id.
-			if err := s.setRequest(bg, id, `state = 'error', last_error = $3`, "The document wasn't sent. "+cause); err != nil {
+			// Conditional update: only mark error if still in sending state.
+			res, err := s.c.DB.ExecContext(bg, `UPDATE document_requests SET state = 'error', last_error = $2, updated_at = $3
+				WHERE id = $1 AND state = 'sending'`, id, "The document wasn't sent. "+cause, s.now())
+			if err != nil {
 				return Request{}, err
+			}
+			if n, _ := res.RowsAffected(); n == noRows {
+				// State changed concurrently (e.g., retry marked it error); reload to get current state.
+				g, _, _ := s.requestByID(bg, id)
+				return g, fail(http.StatusBadGateway, "send_failed", "The document wasn't sent. "+cause)
 			}
 			return Request{}, fail(http.StatusBadGateway, "send_failed", "The document wasn't sent. "+cause)
 		}
@@ -407,8 +415,15 @@ func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Reques
 		}
 		return Request{}, fail(http.StatusBadGateway, "send_failed", "The document wasn't sent. "+cause)
 	}
-	if err := s.setRequest(bg, id, `docuseal_submission_id = $3, audit_url = $4`, sub.ID, sub.AuditURL); err != nil {
+	// Save the DocuSeal submission ID and audit URL, conditional on still being in sending state.
+	res, err := s.c.DB.ExecContext(bg, `UPDATE document_requests SET docuseal_submission_id = $2, audit_url = $3, updated_at = $4
+		WHERE id = $1 AND state = 'sending'`, id, sub.ID, sub.AuditURL, s.now())
+	if err != nil {
 		return undo("The signing couldn't be saved.")
+	}
+	if n, _ := res.RowsAffected(); n == noRows {
+		// State changed concurrently (e.g., retry marked it error); archive and return error.
+		return undo("The request was marked error by a concurrent retry.")
 	}
 	for i, sg := range signers {
 		ds, ok := sub.Submitter(sg.Role)
@@ -423,9 +438,15 @@ func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Reques
 		if err != nil {
 			return undo("The signing link couldn't be stored safely.")
 		}
-		if _, err := s.c.DB.ExecContext(bg, `UPDATE signers SET docuseal_submitter_id = $2, signing_link_sealed = $3 WHERE id = $1`,
-			signerIDs[i], ds.ID, sealed); err != nil {
+		// Update signer with submitter ID and sealed link, conditional on request still sending.
+		res, err = s.c.DB.ExecContext(bg, `UPDATE signers SET docuseal_submitter_id = $2, signing_link_sealed = $3
+			WHERE id = $1 AND EXISTS (SELECT 1 FROM document_requests WHERE id = $4 AND state = 'sending')`,
+			signerIDs[i], ds.ID, sealed, id)
+		if err != nil {
 			return undo("The signing couldn't be saved.")
+		}
+		if n, _ := res.RowsAffected(); n == noRows {
+			return undo("The request was marked error by a concurrent retry.")
 		}
 	}
 	// The portal's Sign tab shows the document from a shared unsigned copy, as the fee
@@ -441,17 +462,31 @@ func (s *Server) SendRequest(ctx context.Context, a actor, in SendInput) (Reques
 		if err != nil {
 			return undo("The copy for the client portal couldn't be filed on the matter.")
 		}
-		if err := s.setRequest(bg, id, `sent_file_id = $3`, file.ID); err != nil {
+		// Link the sent file, conditional on request still sending.
+		res, err = s.c.DB.ExecContext(bg, `UPDATE document_requests SET sent_file_id = $2, updated_at = $3
+			WHERE id = $1 AND state = 'sending'`, id, file.ID, s.now())
+		if err != nil {
 			return undo("The copy for the client portal couldn't be linked.")
+		}
+		if n, _ := res.RowsAffected(); n == noRows {
+			return undo("The request was marked error by a concurrent retry.")
 		}
 	}
 	var exp any
 	if !expireAt.IsZero() {
 		exp = expireAt
 	}
-	if err := s.setRequest(bg, id, `state = 'sent', sent_at = $3, expires_at = $4, reminder_every = $5, reminder_max = $6`,
-		now, exp, every, most); err != nil {
+	// Transition to sent state, conditional on still being in sending state.
+	res, err = s.c.DB.ExecContext(bg, `UPDATE document_requests SET state = 'sent', sent_at = $2, expires_at = $3,
+		reminder_every = $4, reminder_max = $5, updated_at = $6
+		WHERE id = $1 AND state = 'sending'`, id, now, exp, every, most, s.now())
+	if err != nil {
 		return Request{}, err
+	}
+	if n, _ := res.RowsAffected(); n == noRows {
+		// State changed concurrently (e.g., retry marked it error); the request is not ours to send.
+		g, _, _ := s.requestByID(bg, id)
+		return g, fail(http.StatusConflict, "send_aborted", "The request was marked error by a concurrent retry and was not sent.")
 	}
 	g, _, err := s.requestByID(bg, id)
 	if err != nil {
@@ -1250,6 +1285,7 @@ type Request struct {
 	SentBy             string          `json:"sent_by,omitempty"`
 	Reminders          ReminderInput   `json:"reminders"`
 	Signers            []RequestSigner `json:"signers"`
+	CreatedAt          time.Time       `json:"created_at"`
 
 	submissionID, subject, body, consumer string
 	reminderEvery, reminderMax            int
@@ -1280,7 +1316,7 @@ type RequestSigner struct {
 const requestCols = `g.id, g.kind, g.title, g.matter_id, COALESCE(g.file_id, ''), COALESCE(g.fee_agreement_id, ''), g.source, g.docuseal_template_id,
 	g.order_mode, g.state, g.sent_at, g.expires_at, g.executed_at, COALESCE(g.executed_file_id, ''), COALESCE(g.audit_file_id, ''),
 	COALESCE(g.sent_file_id, ''), g.void_reason, g.last_error, g.sent_by, COALESCE(g.docuseal_submission_id, ''), g.message_subject,
-	g.message_body, g.consumer_module, g.reminder_every, g.reminder_max, g.sending_at`
+	g.message_body, g.consumer_module, g.reminder_every, g.reminder_max, g.created_at, g.sending_at`
 
 func tp(n sql.NullTime) *time.Time {
 	if !n.Valid {
@@ -1293,14 +1329,17 @@ func tp(n sql.NullTime) *time.Time {
 func scanRequest(r scanner) (Request, error) {
 	var g Request
 	var tpl sql.NullInt64
-	var sent, exp, done, sending sql.NullTime
+	var sent, exp, done, created, sending sql.NullTime
 	err := r.Scan(&g.ID, &g.Kind, &g.Title, &g.MatterID, &g.FileID, &g.FeeAgreementID, &g.Source, &tpl, &g.Order, &g.State, &sent, &exp,
 		&done, &g.ExecutedFileID, &g.AuditFileID, &g.SentFileID, &g.VoidReason, &g.LastError, &g.SentBy, &g.submissionID, &g.subject,
-		&g.body, &g.consumer, &g.reminderEvery, &g.reminderMax, &sending)
+		&g.body, &g.consumer, &g.reminderEvery, &g.reminderMax, &created, &sending)
 	if tpl.Valid {
 		g.DocuSealTemplateID = &tpl.Int64
 	}
 	g.SentAt, g.ExpiresAt, g.CompletedAt, g.sendingAt = tp(sent), tp(exp), tp(done), tp(sending)
+	if created.Valid {
+		g.CreatedAt = created.Time.UTC()
+	}
 	g.Reminders = ReminderInput{EveryDays: g.reminderEvery, Max: g.reminderMax}
 	if g.Kind == "fee_agreement" {
 		g.Title, g.Source, g.Order = "Fee agreement", "template", orderInOrder
