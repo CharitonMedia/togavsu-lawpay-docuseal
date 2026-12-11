@@ -75,7 +75,7 @@
 <table><tr><th>Signer</th><th>Role</th><th>Link goes by</th><th>Status</th></tr>
 {{range .Lines}}<tr><td>{{.Name}}</td><td>{{.Role}}</td><td>{{.Ways}}</td><td>{{.Status}}{{if .Note}}<br><span class="warn">{{.Note}}</span>{{end}}</td></tr>{{end}}</table>
 <p><a href="{{.RequestLink}}">See the request status</a></p>
-<p><a href="{{.Again}}">Send something else</a></p>
+{{if .Again}}<p><a href="{{.Again}}">Send something else</a></p>{{end}}
 {{template "bottom" .}}{{end}}
 
 {{define "place"}}{{template "top" .}}{{with .Model}}

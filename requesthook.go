@@ -101,16 +101,13 @@ func (s *Server) applyDocument(ctx context.Context, st Settings, ev DocuSealEven
 		if !strings.EqualFold(sub.Status, "expired") {
 			return "ignored", g.ID, nil
 		}
-		res, err := s.c.DB.ExecContext(ctx, `UPDATE document_requests SET state = 'expired', expired_at = $2, last_action_by = 'webhook', updated_at = $2
-			WHERE id = $1 AND state = 'sent'`, g.ID, s.now())
+		applied, err := s.expireDocumentRequest(ctx, g, "", false)
 		if err != nil {
 			return "", "", err
 		}
-		if n, _ := res.RowsAffected(); n != oneRow {
+		if !applied {
 			return "ignored", g.ID, nil
 		}
-		s.stopSigners(ctx, g.ID, "expired")
-		s.ended(ctx, g, "signature.expired", g.Title+" expired before everyone signed", "expired")
 		return "applied", g.ID, nil
 	case "submission.completed":
 		if g.State != "sent" {
@@ -126,6 +123,39 @@ func (s *Server) applyDocument(ctx context.Context, st Settings, ev DocuSealEven
 		return "applied", g.ID, s.complete(ctx, st, g.ID, at)
 	}
 	return "ignored", g.ID, nil
+}
+
+func (s *Server) expireDocumentRequest(ctx context.Context, g Request, submission string, dispatching bool) (bool, error) {
+	tx, err := s.c.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := s.now()
+	res, err := tx.ExecContext(ctx, `UPDATE document_requests SET state = 'expired', expired_at = $2, last_action_by = 'webhook',
+		updated_at = $2, docuseal_submission_id = COALESCE(NULLIF($3, ''), docuseal_submission_id), dispatch_unconfirmed = false, last_error = ''
+		WHERE id = $1 AND (state = 'sent' OR ($4 AND `+dispatchCanSettle+`))`, g.ID, now, submission, dispatching)
+	if err != nil {
+		return false, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != oneRow {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE signers SET status = 'stopped' WHERE request_id = $1 AND status IN ('waiting', 'sent')`, g.ID); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE reminder_schedule SET stopped_at = $2, stop_reason = 'expired'
+		WHERE request_id = $1 AND stopped_at IS NULL`, g.ID, now); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM signer_invitations WHERE request_id = $1`, g.ID); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	s.ended(ctx, g, "signature.expired", g.Title+" expired before everyone signed", "expired")
+	return true, nil
 }
 
 func allSigned(g Request) bool {
@@ -372,7 +402,9 @@ func (s *Server) sweepDocuments(ctx context.Context, st Settings) error {
 func (s *Server) sweepReminders(ctx context.Context, st Settings) error {
 	now := s.now()
 	rows, err := s.c.DB.QueryContext(ctx, `SELECT m.signer_id, m.request_id, m.next_at FROM reminder_schedule m
-		WHERE m.stopped_at IS NULL AND m.next_at <= $1 ORDER BY m.next_at`, now)
+		WHERE m.stopped_at IS NULL AND m.next_at <= $1
+		AND NOT EXISTS (SELECT 1 FROM signer_invitations WHERE signer_id = m.signer_id)
+		ORDER BY m.next_at`, now)
 	if err != nil {
 		return err
 	}

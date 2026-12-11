@@ -11,14 +11,16 @@ the link goes by email, no text, no reminders, and the file goes as it is with i
 ## Operations the provider serves
 
 Every call is `{ "request_id": "...", "input": { ... } }`; the answer is `{ "ok": true, "result": { ... } }` or
-`{ "ok": false, "error": { "code": "...", "message": "..." } }`. A repeated `request_id` from the same consumer gets
-the first answer again, except an `unavailable` one.
+`{ "ok": false, "error": { "code": "...", "message": "..." } }`. Once create saves a request, a retry from the
+same consumer with the same `request_id` returns that request and its current status. Other calls replay the
+first answer for a given `request_id`. An `unavailable` answer may be retried.
 
 - **create** `{ "matter_id": "...", "file_id": "<core file id of the PDF or DOCX to sign>", "title": "...",
   "signers": [ { "role": "client" | "firm" | "other", "contact_id": string|null, "user_id": string|null,
   "order": integer } ], "message": string|null, "notify_client_by_portal": bool }` returns
-  `{ "signature_request_id": "...", "status": "sent" }`. Needs the forwarded context of the staff user who sends;
-  without it, or on a matter that user can't see (a walled matter included), the answer is `not_allowed`. A `client`
+  `{ "signature_request_id": "...", "status": "sent" }`. A pending send returns the request ID with status `sending`.
+  Check its status or repeat create with the same request ID. The call needs the forwarded context of the staff user
+  who sends. Without that context, or on a matter they can't see, the answer is `not_allowed`. A `client`
   or `other` signer is a contact on the matter with an email; a `firm` signer is a firm user with a work email.
   Equal `order` numbers sign in parallel. Errors add `signer_missing_email`, `file_not_signable` (not a PDF or
   DOCX, or a DOCX while the provider may not convert it), `matter_closed`, `invalid_input`, and `unsupported` (any
@@ -44,7 +46,7 @@ the first answer again, except an `unavailable` one.
     the signers by position; x, y, w and h are fractions of the page from its top left. Needs the Pro edition.
   - `expire_days`: days until the request expires; 0 for none. Default the provider's setting.
   - `reminders`: `{ "every_days": 3, "max": 3 }`. Left out, no reminders, as before.
-- **status** `{ "signature_request_id": "..." }` returns `{ "status": "sent" | "partially_signed" | "completed" |
+- **status** `{ "signature_request_id": "..." }` returns `{ "status": "sending" | "sent" | "partially_signed" | "completed" |
   "voided" | "declined", "signers": [ { "role", "contact_id", "user_id", "signed_at": string|null } ],
   "signed_file_id": string|null }`. An expired request reads `voided`.
 - **void** `{ "signature_request_id": "...", "reason": "..." }` returns `{ "status": "voided" }`. Errors add

@@ -114,7 +114,8 @@ func (r routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	if req.URL.Hostname() == fake.Host {
 		if r.d.opts.failArchive && req.Method == http.MethodDelete && strings.HasPrefix(req.URL.Path, "/api/submissions/") {
-			return nil, errors.New("synthetic DocuSeal archive failure")
+			return &http.Response{StatusCode: http.StatusUnprocessableEntity, Header: http.Header{"Content-Type": {"application/json"}},
+				Body: io.NopCloser(strings.NewReader(`{"message":"synthetic DocuSeal archive refusal"}`)), Request: req}, nil
 		}
 		if ds := r.d.docuseal(); ds != nil {
 			response, err := ds.Transport().RoundTrip(req)

@@ -154,6 +154,7 @@ type coreCall struct {
 type failRule struct {
 	method, path, prefix, suffix string
 	n                            int
+	status                       int
 }
 
 func (f *failRule) matches(method, path string) bool {
@@ -181,23 +182,32 @@ func (c *coreTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	c.mu.Lock()
 	c.calls = append(c.calls, coreCall{Method: r.Method, Path: r.URL.Path, Header: r.Header.Clone()})
-	fail := false
+	status := 0
 	for _, f := range c.rules {
 		if f.matches(r.Method, r.URL.Path) {
 			f.n--
-			fail = true
+			status = f.status
+			if status == 0 {
+				status = http.StatusServiceUnavailable
+			}
 			break
 		}
 	}
 	c.mu.Unlock()
-	if fail {
+	if status != 0 {
 		if r.Body != nil {
 			r.Body.Close()
 		}
-		return &http.Response{StatusCode: http.StatusServiceUnavailable, Header: http.Header{"Content-Type": {"application/json"}},
+		return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"application/json"}},
 			Body: io.NopCloser(strings.NewReader(`{"code":"unavailable","message":"synthetic outage"}`)), Request: r}, nil
 	}
 	return http.DefaultTransport.RoundTrip(r)
+}
+
+func (c *coreTransport) rejectNext(method, path string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.rules = append(c.rules, &failRule{method: method, path: path, n: 1, status: http.StatusUnprocessableEntity})
 }
 
 // failNext makes the next n calls to method and exactly path answer 503.

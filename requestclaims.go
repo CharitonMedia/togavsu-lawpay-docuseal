@@ -213,13 +213,23 @@ func convertedRequestPDF(f coreapi.FileInfo) requestPDF {
 
 var (
 	errRequestClaimUncertain = &appError{Status: http.StatusServiceUnavailable, Code: "request_claim_uncertain", RetryAfter: "1",
-		Message: "The request could not be saved. Retry with the same key and body."}
+		Message: "The request could not be confirmed. Retry with the same key and body."}
 	errRequestKeyReused = fail(http.StatusUnprocessableEntity, "idempotency_key_reused",
 		"This Idempotency-Key was already used with a different request body or matter. Use a new key.")
 	errRequestKeyTaken       = errors.New("signing request key already linked")
 	errRequestPDFUnavailable = fail(http.StatusServiceUnavailable, "request_pdf_cleanup_unconfirmed",
 		"Core could not confirm whether the earlier converted PDF was purged or is inaccessible. The retry key still has its cleanup record.")
 )
+
+func pendingRequest(id string, keyed bool) *appError {
+	ae := *errRequestClaimUncertain
+	ae.Message = "The send is still pending. Check the status of this request."
+	if keyed {
+		ae.Message += " You can also retry with the same key and body."
+	}
+	ae.Extra = map[string]any{"request_id": id}
+	return &ae
+}
 
 func (s *Server) sendKeyedRequest(ctx context.Context, a actor, in SendInput, key apiRequestKey) (Request, error) {
 	linked, err := key.readLinked(ctx, s.c.DB.QueryRowContext)
@@ -632,5 +642,9 @@ func (s *Server) resolveRequestCommit(ctx context.Context, claim *requestClaim, 
 		return nil
 	}
 	s.c.Logf("lawpay-docuseal: committing request %s: %v (retry key read: %v)", claim.id, commitErr, err)
+	if linked, err := claim.key.readLinked(ctx, s.c.DB.QueryRowContext); err == nil && linked.requestID == claim.id {
+		claim.ready = true
+		return pendingRequest(claim.id, true)
+	}
 	return errRequestClaimUncertain
 }

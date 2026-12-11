@@ -734,7 +734,7 @@
    "post": {
     "operationId": "sendRequest",
     "summary": "Send a document or a mapped template for signature",
-    "description": "A same-key retry can recover preparation interrupted by a module restart. A converted PDF can remain on the matter when it cannot be safely removed. Once a request is saved, a retry returns it even if cleanup is pending. If dispatch was interrupted, the module looks for the original DocuSeal submission and recovers the request without creating another submission.",
+    "description": "A same-key retry can recover preparation interrupted by a module restart. A converted PDF can remain on the matter when it cannot be safely removed. Once a request is saved, a retry returns it even if cleanup is pending. An unconfirmed dispatch stays in sending while the module checks for the original DocuSeal submission in the background.",
     "parameters": [
      {
       "name": "Idempotency-Key",
@@ -807,7 +807,7 @@
       }
      },
      "502": {
-      "description": "If the original call had an Idempotency-Key, retry with the same key, body and matter after a 5xx response or a lost response. If a request was created, the retry returns it in its current state. Use a new key only when you intend to start a separate send, for example after a replay shows the request in error.",
+      "description": "If the response includes request_id, check GET /api/requests/{id}. For a keyed call, you can also retry with the same key, body and matter to read the saved request. After a lost response, use the same key if you supplied one. A sending request is still pending. After a confirmed failure shown as error, use a new key to start a new send.",
       "content": {
        "application/json": {
         "schema": {
@@ -817,7 +817,7 @@
       }
      },
      "503": {
-      "description": "A service was unavailable during preparation, the module could not confirm that the request was saved (request_claim_uncertain), or Core could not confirm whether an earlier converted PDF was purged or is inaccessible (request_pdf_cleanup_unconfirmed). Retry request_claim_uncertain with the same Idempotency-Key, body and matter. An unconfirmed PDF keeps its cleanup record.",
+      "description": "A service was unavailable during preparation, the send could not be confirmed (request_claim_uncertain), or Core could not confirm whether an earlier converted PDF was purged or is inaccessible (request_pdf_cleanup_unconfirmed). When request_id is present, check GET /api/requests/{id}. If you supplied an Idempotency-Key, you can also retry with the same key, body and matter. An unconfirmed PDF keeps its cleanup record.",
       "headers": {
        "Retry-After": {
         "description": "Seconds to wait before retrying. Sent with request_claim_uncertain.",
@@ -999,6 +999,10 @@
      },
      "settings_link": {
       "type": "string"
+     },
+     "request_id": {
+      "type": "string",
+      "description": "The saved signature request ID, when available. Check GET /api/requests/{id} for its status."
      }
     },
     "required": [

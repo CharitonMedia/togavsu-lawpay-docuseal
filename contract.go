@@ -99,11 +99,29 @@ func (s *Server) contractHook(w http.ResponseWriter, r *http.Request) {
 	if n, _ := claim.RowsAffected(); n == noRows {
 		var stored []byte
 		var at time.Time
-		err := s.c.DB.QueryRowContext(ctx, `SELECT response, created_at FROM contract_requests WHERE consumer = $1 AND operation = $2 AND request_id = $3`,
-			sender, op, env.RequestID).Scan(&stored, &at)
+		var linked string
+		err := s.c.DB.QueryRowContext(ctx, `SELECT response, created_at, COALESCE(document_request_id, '') FROM contract_requests
+			WHERE consumer = $1 AND operation = $2 AND request_id = $3`, sender, op, env.RequestID).Scan(&stored, &at, &linked)
 		switch {
 		case err != nil:
 			writeJSON(w, http.StatusOK, contractAnswer{Error: &contractError{Code: "unavailable", Message: "Try again."}})
+			return
+		case op == "create" && linked != "":
+			a, err := s.contractActor(ctx, r, sender, env.RequestID)
+			if err == nil && (a.auth.Context == "" || !a.canEdit()) {
+				err = errForbidden
+			}
+			var result any
+			if err == nil {
+				var g Request
+				g, err = s.GetRequest(ctx, a, linked)
+				result = contractCreated(g)
+			}
+			if err != nil {
+				writeJSON(w, http.StatusOK, contractAnswer{Error: contractErr(err)})
+				return
+			}
+			writeJSON(w, http.StatusOK, contractAnswer{OK: true, Result: result})
 			return
 		case strings.TrimSpace(string(stored)) != "null":
 			w.Header().Set("Content-Type", "application/json")
@@ -111,7 +129,8 @@ func (s *Server) contractHook(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		taken, err := s.c.DB.ExecContext(ctx, `UPDATE contract_requests SET created_at = $5 WHERE consumer = $1 AND operation = $2 AND request_id = $3
-			AND response = 'null'::jsonb AND created_at = $4 AND created_at < $6`, sender, op, env.RequestID, at, now, now.Add(-contractClaimStale))
+			AND response = 'null'::jsonb AND document_request_id IS NULL AND created_at = $4 AND created_at < $6`,
+			sender, op, env.RequestID, at, now, now.Add(-contractClaimStale))
 		if err != nil {
 			writeJSON(w, http.StatusOK, contractAnswer{Error: &contractError{Code: "unavailable", Message: "Try again."}})
 			return
@@ -123,7 +142,8 @@ func (s *Server) contractHook(w http.ResponseWriter, r *http.Request) {
 	}
 	bg := context.WithoutCancel(ctx)
 	release := func() {
-		_, _ = s.c.DB.ExecContext(bg, `DELETE FROM contract_requests WHERE consumer = $1 AND operation = $2 AND request_id = $3 AND response = 'null'::jsonb`,
+		_, _ = s.c.DB.ExecContext(bg, `DELETE FROM contract_requests WHERE consumer = $1 AND operation = $2 AND request_id = $3
+			AND response = 'null'::jsonb AND document_request_id IS NULL`,
 			sender, op, env.RequestID)
 	}
 	var in contractCreate
@@ -296,9 +316,16 @@ func (s *Server) contractCreate(ctx context.Context, a actor, in contractCreate)
 	}
 	g, err := s.SendRequest(ctx, a, send)
 	if err != nil {
+		if id, ok := asAppError(err).Extra["request_id"].(string); ok {
+			return contractCreated(Request{ID: id, Status: "sending"}), nil
+		}
 		return nil, err
 	}
-	return map[string]any{"signature_request_id": g.ID, "status": contractStatusOf(g)}, nil
+	return contractCreated(g), nil
+}
+
+func contractCreated(g Request) map[string]any {
+	return map[string]any{"signature_request_id": g.ID, "status": contractStatusOf(g)}
 }
 
 // contractRequest reads a request the consumer created.
@@ -311,9 +338,7 @@ func (s *Server) contractRequest(ctx context.Context, a actor, id string) (Reque
 		return g, errNotFound
 	}
 	if a.auth.Context != "" {
-		if _, err := s.core.GetMatter(ctx, a.auth, g.MatterID); err != nil {
-			return g, notFoundAs(err)
-		}
+		return s.GetRequest(ctx, a, id)
 	}
 	return g, nil
 }
@@ -322,8 +347,6 @@ func (s *Server) contractRequest(ctx context.Context, a actor, id string) (Reque
 // since the contract has no other ended status.
 func contractStatusOf(g Request) string {
 	switch g.Status {
-	case "sending":
-		return "sent"
 	case "expired", "error":
 		return "voided"
 	}

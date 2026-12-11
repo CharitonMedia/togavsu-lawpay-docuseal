@@ -236,7 +236,7 @@ func TestCoreDocSigRequestIdempotencyArchivedSend(t *testing.T) {
 	key := "synthetic-archived-" + randHex()
 	const reason = "The copy for the client portal couldn't be filed on the matter."
 
-	d.tr.failNext(http.MethodPost, "/api/v1/files", 1)
+	d.tr.rejectNext(http.MethodPost, "/api/v1/files")
 	first := d.postRequest(token, key, raw)
 	if first.status != http.StatusBadGateway || first.str(t, "code") != "send_failed" {
 		t.Fatalf("failed send: %d %s", first.status, first.body)
@@ -283,7 +283,7 @@ func TestCoreDocSigRequestIdempotencyTerminalFailure(t *testing.T) {
 					wantCode, reason = "docuseal_failed", "DocuSeal refused the request: "
 				} else {
 					body["signers"] = []map[string]any{{"contact_id": d.avery, "deliver_by": []string{"portal"}}}
-					d.tr.failNext(http.MethodPost, "/api/v1/files", 1)
+					d.tr.rejectNext(http.MethodPost, "/api/v1/files")
 				}
 				raw := requestJSON(t, body)
 				token, key := d.ctxFor(coretest.Staff), "synthetic-terminal-update-"+randHex()
@@ -1615,7 +1615,11 @@ func TestCoreDocSigRequestIdempotencyUnkeyedDOCXCommitError(t *testing.T) {
 			})
 			body := d.docxRequestBody()
 			first := d.postRequest(d.ctxFor(coretest.Staff), "", requestJSON(t, body))
-			if !faulted.Load() || first.status != http.StatusBadGateway {
+			wantStatus := http.StatusBadGateway
+			if mode == "unknown applied" {
+				wantStatus = http.StatusServiceUnavailable
+			}
+			if !faulted.Load() || first.status != wantStatus {
 				t.Fatalf("unkeyed commit error: %d %s, faulted %t", first.status, first.body, faulted.Load())
 			}
 			files := d.files(d.matter)
@@ -1623,6 +1627,10 @@ func TestCoreDocSigRequestIdempotencyUnkeyedDOCXCommitError(t *testing.T) {
 			if mode == "unknown applied" {
 				if len(files) != 2 || requests != 1 {
 					t.Fatalf("applied commit left files %+v and %d requests, want the DOCX, converted PDF and request", files, requests)
+				}
+				if id := first.str(t, "request_id"); id == "" || id != d.text(`SELECT id FROM document_requests`) ||
+					strings.Contains(first.str(t, "message"), "same key") {
+					t.Fatalf("applied unkeyed commit did not return the saved request ID and status advice: %s", first.body)
 				}
 			} else if len(files) != 2 || requests != 0 {
 				t.Fatalf("rolled back commit left files %+v and %d requests, want the DOCX and retained PDF", files, requests)

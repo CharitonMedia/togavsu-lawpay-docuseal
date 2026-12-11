@@ -3,6 +3,7 @@ package lawpaydocuseal
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"html/template"
 	"net/http"
@@ -470,44 +471,61 @@ func (s *Server) sendDocPost(ctx context.Context, v viewer, r *http.Request) (st
 	if !v.canEdit() {
 		return "", nil, errForbidden
 	}
-	in, err := sendInputOf(v, r)
-	if err != nil {
-		return s.sendScreen(ctx, v, r, err)
-	}
 	key := strings.TrimSpace(r.FormValue("idempotency_key"))
 	if key == "" {
 		return s.sendScreen(ctx, v, r, invalidInput("validation_failed", "This form is out of date. Open Send for signature again.", "idempotency_key"))
 	}
-	res, err := s.c.DB.ExecContext(ctx, `INSERT INTO form_sends (idempotency_key, user_id, created_at) VALUES ($1, $2, $3)
-		ON CONFLICT DO NOTHING`, key, v.UserID, s.now())
+	lock, err := s.tryRequestLock(ctx, "lawpay-docuseal send form", key)
 	if err != nil {
 		return "", nil, err
 	}
-	if n, _ := res.RowsAffected(); n == noRows {
-		var id, user *string
-		if err := s.c.DB.QueryRowContext(ctx, `SELECT request_id, user_id FROM form_sends WHERE idempotency_key = $1`, key).Scan(&id, &user); err != nil {
+	if lock != nil {
+		defer discardRequestConnection(lock)
+		if _, err := s.c.DB.ExecContext(ctx, `INSERT INTO form_sends (idempotency_key, user_id, created_at) VALUES ($1, $2, $3)
+			ON CONFLICT DO NOTHING`, key, v.UserID, s.now()); err != nil {
 			return "", nil, err
 		}
-		if user == nil || *user != v.UserID {
-			return "", nil, errNotFound
-		}
-		if id == nil {
-			return "message", data{"Title": "Send for signature", "Message": "This was already sent and is still going out. Check the signature requests in a moment.",
-				"Back": "requests" + q(v)}, nil
-		}
+	}
+	var id *string
+	var user string
+	err = s.c.DB.QueryRowContext(ctx, `SELECT request_id, user_id FROM form_sends WHERE idempotency_key = $1`, key).Scan(&id, &user)
+	if lock == nil && (errors.Is(err, errNoRows) || (err == nil && id == nil && user == v.UserID)) {
+		return "message", data{"Title": "Send for signature", "Message": "This send is still being prepared. Check the signature requests in a moment.",
+			"Back": "requests" + q(v)}, nil
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	if user != v.UserID {
+		return "", nil, errNotFound
+	}
+	if id != nil {
 		g, err := s.GetRequest(ctx, v.actor(), *id)
 		if err != nil {
 			return "", nil, err
 		}
-		return s.sentResult(ctx, v, g, "This was already sent. Nothing went out again.")
+		msg := "This was already sent. Nothing went out again."
+		switch g.State {
+		case "sending":
+			msg = "This send is still pending."
+		case "error":
+			msg = "This send failed. Open the request for details."
+		}
+		return s.sentResult(ctx, v, g, msg)
 	}
-	g, err := s.SendRequest(ctx, v.actor(), in)
+	in, err := sendInputOf(v, r)
 	if err != nil {
-		_, _ = s.c.DB.ExecContext(context.WithoutCancel(ctx), `DELETE FROM form_sends WHERE idempotency_key = $1 AND request_id IS NULL`, key)
 		return s.sendScreen(ctx, v, r, err)
 	}
-	if _, err := s.c.DB.ExecContext(context.WithoutCancel(ctx), `UPDATE form_sends SET request_id = $2 WHERE idempotency_key = $1`, key, g.ID); err != nil {
-		s.c.Logf("lawpay-docuseal: send form key not linked: %v", err)
+	a := v.actor()
+	a.formKey = key
+	g, err := s.SendRequest(ctx, a, in)
+	if err != nil {
+		if id, ok := asAppError(err).Extra["request_id"].(string); ok {
+			return "message", data{"Title": "Send for signature", "Message": asAppError(err).Message,
+				"Back": "request" + q(v, "request_id", id)}, nil
+		}
+		return s.sendScreen(ctx, v, r, err)
 	}
 	return s.sentResult(ctx, v, g, "Sent for signature.")
 }
@@ -520,8 +538,12 @@ func (s *Server) sentResult(ctx context.Context, v viewer, g Request, msg string
 	for _, sg := range g.Signers {
 		lines = append(lines, line{Name: names[sg.ID], Role: sg.Role, Ways: waysLabel(sg.DeliverBy), Status: signerLabel(sg), Note: sg.DeliveryNote})
 	}
+	again := ""
+	if g.State != "sending" {
+		again = "sign" + q(v)
+	}
 	return "sent", data{"Title": "Send for signature", "Message": msg, "Request": g, "Lines": lines,
-		"RequestLink": "request" + q(v, "request_id", g.ID), "Again": "sign" + q(v)}, nil
+		"RequestLink": "request" + q(v, "request_id", g.ID), "Again": again}, nil
 }
 
 func waysLabel(ways []string) string {
@@ -538,6 +560,9 @@ func signerLabel(sg RequestSigner) string {
 	case "waiting":
 		return "Waiting for an earlier signer"
 	case "sent":
+		if sg.invitationPending {
+			return "Link pending"
+		}
 		return "Link sent"
 	case "signed":
 		return "Signed"
@@ -1006,7 +1031,7 @@ func (s *Server) requestScreen(ctx context.Context, v viewer, id, voidErr, reaso
 			signed = dateOf(sg.DeclinedAt)
 		}
 		signers = append(signers, signerView{RequestSigner: sg, Name: names[sg.ID], Ways: waysLabel(sg.DeliverBy), State: signerLabel(sg),
-			Signed: signed, Sent: dateOf(sg.SentAt), Next: dateOf(sg.NextReminder), CanResend: open && sg.Status == "sent"})
+			Signed: signed, Sent: dateOf(sg.SentAt), Next: dateOf(sg.NextReminder), CanResend: open && sg.Status == "sent" && !sg.invitationPending})
 	}
 	type fileView struct{ Label, Name, Href string }
 	var files []fileView

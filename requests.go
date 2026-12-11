@@ -28,6 +28,7 @@ type actor struct {
 	roles     []string
 	consumer  string
 	requestID string
+	formKey   string
 }
 
 func (v viewer) actor() actor {
@@ -315,18 +316,12 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, claim *
 		tplID = tm.DocuSealTemplateID
 	}
 	bg := context.WithoutCancel(ctx)
-	var unkeyedPDF string
 	var keepPDF bool
 	if file.Kind() == "docx" {
-		convertCtx := ctx
-		if claim != nil {
-			// Finish reading the conversion result so a cancelled caller cannot lose the file ID.
-			convertCtx = bg
-		}
-		converted, convertErr := s.core.Convert(convertCtx, a.auth, file.ID)
+		// Finish reading the conversion result so a cancelled caller cannot lose the file ID.
+		converted, convertErr := s.core.Convert(bg, a.auth, file.ID)
 		if converted.ID != "" {
 			if claim == nil {
-				unkeyedPDF = converted.ID
 				defer func() {
 					if !keepPDF {
 						if snapshot := convertedRequestPDF(converted); !s.tryCleanRequestPDF(bg, a, snapshot) {
@@ -350,6 +345,10 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, claim *
 		}
 	}
 	now := s.now()
+	sealedContext, err := s.sealLink("sender context:"+id, a.auth.Context)
+	if err != nil {
+		return Request{}, err
+	}
 	dispatch := requestDispatch{id: id, base: strings.TrimRight(st.DocuSealBase, "/"), sentAt: now, every: every, most: most}
 	if expireDays > zero {
 		dispatch.expires = sql.NullTime{Time: now.AddDate(zero, zero, expireDays), Valid: true}
@@ -373,15 +372,15 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, claim *
 		return Request{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if unkeyedPDF != "" {
+	if claim == nil {
 		if err := lockUnkeyedRequestCommit(ctx, tx, id); err != nil {
 			return Request{}, err
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO document_requests (id, matter_id, state, title, file_id, file_version_id, source, docuseal_template_id,
-		order_mode, message_subject, message_body, sent_by, consumer_module, consumer_request_id, last_action_by, created_at, updated_at)
-		VALUES ($1, $2, 'sending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $11, $14, $14)`,
-		id, in.MatterID, title, nullable(file.ID), version, source, tplID, order, subject, body, a.userID, a.consumer, a.requestID, now); err != nil {
+		order_mode, message_subject, message_body, sent_by, consumer_module, consumer_request_id, last_action_by, created_at, updated_at, sender_context_sealed)
+		VALUES ($1, $2, 'sending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $11, $14, $14, $15)`,
+		id, in.MatterID, title, nullable(file.ID), version, source, tplID, order, subject, body, a.userID, a.consumer, a.requestID, now, sealedContext); err != nil {
 		return Request{}, err
 	}
 	requestSigners := make([]RequestSigner, len(signers))
@@ -406,14 +405,23 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, claim *
 		if err := s.markRequestReady(ctx, tx, claim); err != nil {
 			return Request{}, err
 		}
+	} else if err := a.linkRequest(ctx, tx, id); err != nil {
+		return Request{}, err
 	}
 	if err := dispatch.insert(ctx, tx); err != nil {
 		return Request{}, err
 	}
 	commitErr := tx.Commit()
-	if commitErr != nil && unkeyedPDF != "" && !errors.Is(commitErr, pgx.ErrTxCommitRollback) {
+	if commitErr != nil && claim == nil && !errors.Is(commitErr, pgx.ErrTxCommitRollback) {
 		discardRequestConnection(conn)
-		keepPDF = s.keepUnkeyedRequestPDF(bg, id)
+		saved, err := s.unkeyedRequestCommitted(bg, id)
+		keepPDF = saved || err != nil
+		if saved {
+			return Request{}, pendingRequest(id, false)
+		}
+		if err != nil {
+			return Request{}, fail(http.StatusServiceUnavailable, "request_claim_uncertain", "The request could not be confirmed. Check your signature requests before starting another send.")
+		}
 	}
 	_ = conn.Close()
 	if commitErr != nil {
@@ -436,7 +444,7 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, claim *
 	// recovery only observes the external ID, even when the UPDATE's reply is lost.
 	allowed, err := dispatch.start(bg, s.c.DB)
 	if err != nil || !allowed {
-		return Request{}, errRequestClaimUncertain
+		return Request{}, pendingRequest(id, claim != nil)
 	}
 	ds := s.docuseal(st)
 	// DocuSeal's preserved order makes each submitter wait for the one before; with two
@@ -478,16 +486,42 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, claim *
 			s.finishDispatchFailure(bg, &dispatch, "DocuSeal refused the request: "+message, false)
 		} else {
 			s.rememberDispatchLookupFailure(bg, &dispatch, "DocuSeal did not confirm the request: "+message)
-			next := "Check the request before trying again."
-			if claim != nil {
-				next = "Retry with the same key and body."
-			}
-			return Request{}, fail(http.StatusBadGateway, "docuseal_failed", "DocuSeal couldn't confirm the signing. "+next)
+			pending := pendingRequest(id, claim != nil)
+			pending.Status, pending.Code, pending.RetryAfter = http.StatusBadGateway, "docuseal_failed", ""
+			return Request{}, pending
 		}
 		return Request{}, fail(http.StatusBadGateway, "docuseal_failed", "DocuSeal couldn't create the signing: "+message)
 	}
-	g := Request{ID: id, MatterID: in.MatterID, Title: title, Signers: requestSigners}
-	return s.finishDispatch(bg, a.auth, st, &dispatch, g, sub, claim != nil)
+	g := Request{ID: id, MatterID: in.MatterID, Title: title, SentBy: a.userID, Signers: requestSigners}
+	result, err := s.finishDispatch(bg, a.auth, st, &dispatch, g, sub, claim != nil || a.formKey != "" || a.consumer != "")
+	if err != nil && asAppError(err).Code != "send_failed" {
+		s.c.Logf("lawpay-docuseal: finishing request %s: %v", id, err)
+		return Request{}, pendingRequest(id, claim != nil)
+	}
+	return result, err
+}
+
+func (a actor) linkRequest(ctx context.Context, tx *sql.Tx, id string) error {
+	var res sql.Result
+	var err error
+	switch {
+	case a.formKey != "":
+		res, err = tx.ExecContext(ctx, `UPDATE form_sends SET request_id = $3
+			WHERE idempotency_key = $1 AND user_id = $2 AND request_id IS NULL`, a.formKey, a.userID, id)
+	case a.consumer != "":
+		res, err = tx.ExecContext(ctx, `UPDATE contract_requests SET document_request_id = $3
+			WHERE consumer = $1 AND operation = 'create' AND request_id = $2 AND document_request_id IS NULL`,
+			a.consumer, a.requestID, id)
+	default:
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == oneRow {
+		return err
+	}
+	return errRequestKeyTaken
 }
 
 func lockUnkeyedRequestCommit(ctx context.Context, tx *sql.Tx, id string) error {
@@ -495,7 +529,7 @@ func lockUnkeyedRequestCommit(ctx context.Context, tx *sql.Tx, id string) error 
 	return err
 }
 
-func (s *Server) keepUnkeyedRequestPDF(ctx context.Context, id string) bool {
+func (s *Server) unkeyedRequestCommitted(ctx context.Context, id string) (bool, error) {
 	err := func() error {
 		tx, err := s.c.DB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 		if err != nil {
@@ -512,7 +546,10 @@ func (s *Server) keepUnkeyedRequestPDF(ctx context.Context, id string) bool {
 	if err != nil && !errors.Is(err, errNoRows) {
 		s.c.Logf("lawpay-docuseal: checking request %s after commit error: %v", id, err)
 	}
-	return !errors.Is(err, errNoRows)
+	if errors.Is(err, errNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (s *Server) deleteArchivedRequest(ctx context.Context, id string) error {
@@ -522,6 +559,9 @@ func (s *Server) deleteArchivedRequest(ctx context.Context, id string) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, `DELETE FROM signer_deliveries WHERE request_id = $1`, id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM signer_invitations WHERE request_id = $1`, id); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM signers WHERE request_id = $1`, id); err != nil {
@@ -936,47 +976,6 @@ func fieldRole(tpl adapters.Template, field string, signers []resolvedSigner) st
 
 // ---- sending links ----
 
-// sendNext sends the link to every signer whose turn it is: all of them at once, or in
-// order the lowest order still waiting once everyone before has signed.
-func (s *Server) sendNext(ctx context.Context, a coreapi.Auth, st Settings, g Request) error {
-	if g.State != "sent" {
-		return nil
-	}
-	// The turn is the lowest order with a signer who hasn't signed; its waiting signers
-	// get the link now.
-	next := zero
-	for _, sg := range g.Signers {
-		if (sg.Status == "waiting" || sg.Status == "sent") && (next == zero || sg.Order < next) {
-			next = sg.Order
-		}
-	}
-	if next == zero {
-		return nil
-	}
-	for _, sg := range g.Signers {
-		if sg.Status != "waiting" || sg.Order != next {
-			continue
-		}
-		res, err := s.c.DB.ExecContext(ctx, `UPDATE signers SET status = 'sent', sent_at = $2 WHERE id = $1 AND status = 'waiting'`, sg.ID, s.now())
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n != oneRow {
-			continue
-		}
-		s.deliver(ctx, a, st, g, sg, "link")
-		if g.reminderEvery > zero && g.reminderMax > zero {
-			_, err := s.c.DB.ExecContext(ctx, `INSERT INTO reminder_schedule (signer_id, request_id, every_days, max_count, next_at)
-				VALUES ($1, $2, $3, $4, $5) ON CONFLICT (signer_id) DO NOTHING`, sg.ID, g.ID, g.reminderEvery, g.reminderMax,
-				s.now().AddDate(zero, zero, g.reminderEvery))
-			if err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
 // deliver sends one signer the link by every way ticked, records each try, and keeps a
 // note the sender sees when one didn't go. A text that can't go never stops the email.
 //
@@ -985,6 +984,39 @@ func (s *Server) sendNext(ctx context.Context, a coreapi.Auth, st Settings, g Re
 // by email instead, as a contract request does for a text it drops; with no email on the
 // contact, the sender is told in app, once for each signer.
 func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Request, sg RequestSigner, purpose string) []string {
+	notes, _ := s.deliverWithReceipts(ctx, a, st, g, sg, purpose, false)
+	return notes
+}
+
+func (s *Server) deliverWithReceipts(ctx context.Context, a coreapi.Auth, st Settings, g Request, sg RequestSigner, purpose string, durable bool) ([]string, error) {
+	var notes []string
+	var retry error
+	delivered := false
+	recorded := map[string]bool{}
+	if durable {
+		rows, err := s.c.DB.QueryContext(ctx, `SELECT channel, status, detail FROM signer_deliveries
+			WHERE signer_id = $1 AND purpose = 'link' AND code <> $2 ORDER BY at`, sg.ID, codeTextDropped)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var channel, status, detail string
+			if err := rows.Scan(&channel, &status, &detail); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			recorded[channel] = true
+			delivered = delivered || status == "sent"
+			if detail != "" {
+				notes = append(notes, detail)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		a.Idempotency = "lpds-invite-" + sg.ID
+	}
 	// A text carries the portal's signing page, so it goes only when that page can open
 	// for this signer; a request sent before texts opened in the portal may have no page.
 	textOK, textNote := true, ""
@@ -1006,7 +1038,7 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 	var url string
 	var linkErr error
 	needsLink := (has(sg.DeliverBy, byEmail) && !viaPortal) || emailInstead
-	if needsLink {
+	if needsLink && !recorded[byEmail] {
 		url, linkErr = s.signingLink(ctx, st, g, sg)
 		if linkErr != nil {
 			s.c.Logf("lawpay-docuseal: signing link for signer %s of request %s unavailable: %v", sg.ID, g.ID, docusealMessage(linkErr))
@@ -1037,11 +1069,12 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 		_ = s.c.DB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM signer_deliveries
 			WHERE signer_id = $1 AND channel = $2 AND status = 'failed')`, sg.ID, byEmail).Scan(&told)
 	}
-	var notes []string
-	delivered := false
 	record := func(channel, status, code, detail string) {
-		_, _ = s.c.DB.ExecContext(ctx, `INSERT INTO signer_deliveries (id, signer_id, request_id, channel, purpose, status, code, detail, at)
+		_, err := s.c.DB.ExecContext(ctx, `INSERT INTO signer_deliveries (id, signer_id, request_id, channel, purpose, status, code, detail, at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, s.id(), sg.ID, g.ID, channel, purpose, status, code, detail, s.now())
+		if durable && err != nil {
+			retry = errors.Join(retry, err)
+		}
 		if status == "sent" {
 			delivered = true
 		} else {
@@ -1050,9 +1083,16 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 	}
 	// email sends the link by email and records it; lead goes before a failure's note.
 	email := func(lead string) {
+		if recorded[byEmail] {
+			return
+		}
 		var res []coreapi.MailResult
 		var err error
 		if needsLink && url == "" {
+			if durable && linkErr != nil && !errors.Is(linkErr, errNoLink) {
+				retry = errors.Join(retry, linkErr)
+				return
+			}
 			record(byEmail, "failed", "no_link", lead+"The email didn't go out: DocuSeal didn't give the signing link. Use Resend.")
 			return
 		}
@@ -1065,6 +1105,8 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 			res, err = s.core.Mail(ctx, a, g.MatterID, []string{sg.ContactID}, subject, body+"\n\nSign here: "+url, "")
 		}
 		switch {
+		case durable && retryInvitation(err):
+			retry = errors.Join(retry, err)
 		case err != nil:
 			record(byEmail, "failed", asAppError(err).Code, lead+"The email didn't go out. Use Resend.")
 		case len(res) > zero && res[zero].Status == mailSkipped && strings.Contains(res[zero].Error, "no current primary email"):
@@ -1080,6 +1122,12 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 		}
 	}
 	for _, way := range sg.DeliverBy {
+		if recorded[way] {
+			if way == byText && emailInstead {
+				email("")
+			}
+			continue
+		}
 		switch way {
 		case byPortal:
 			if !portalOK {
@@ -1118,6 +1166,10 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 			// and each reminder.
 			var to string
 			if err := s.c.DB.QueryRowContext(ctx, `SELECT text_to_e164 FROM signers WHERE id = $1`, sg.ID).Scan(&to); err != nil && !errors.Is(err, errNoRows) {
+				if durable {
+					retry = errors.Join(retry, err)
+					continue
+				}
 				record(byText, "failed", "unavailable", "The text wasn't sent: the signer's mobile number couldn't be read."+emailStill(sg))
 				continue
 			}
@@ -1126,7 +1178,14 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 			}
 			// The module texts as itself, as its reminders do: a viewer context forwarded
 			// by a signature.request.v1 consumer can't be forwarded again.
-			err := s.core.CallContract(ctx, coreapi.Service, smsContract, "send", s.id(), in, &out)
+			callID := sg.ID
+			smsAuth := coreapi.Service
+			if !durable {
+				callID = s.id()
+			} else {
+				smsAuth.Idempotency = a.Idempotency
+			}
+			err := s.core.CallContract(ctx, smsAuth, smsContract, "send", callID, in, &out)
 			var ce *coreapi.ContractError
 			switch {
 			case err == nil:
@@ -1137,6 +1196,8 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 				record(byText, "refused", "texting_off", "The text wasn't sent because the texting module isn't installed or linked."+emailStill(sg))
 			case coreapi.HasCode(err, "scope_denied") || coreapi.Is(err, http.StatusForbidden):
 				record(byText, "refused", "texting_off", "The text wasn't sent because the module may not call the texting module (contracts:call)."+emailStill(sg))
+			case durable && retryInvitation(err):
+				retry = errors.Join(retry, err)
 			default:
 				record(byText, "failed", "unavailable", "The text wasn't sent: the texting module didn't answer."+emailStill(sg))
 			}
@@ -1148,7 +1209,10 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 		sg.ID, codeTextDropped).Scan(&dropped); err == nil && dropped != "" {
 		notes = append([]string{dropped}, notes...)
 	}
-	_, _ = s.c.DB.ExecContext(ctx, `UPDATE signers SET delivery_note = $2 WHERE id = $1`, sg.ID, strings.Join(notes, " "))
+	_, err := s.c.DB.ExecContext(ctx, `UPDATE signers SET delivery_note = $2 WHERE id = $1`, sg.ID, strings.Join(notes, " "))
+	if durable && err != nil {
+		retry = errors.Join(retry, err)
+	}
 	if emailInstead && !delivered && !told && g.SentBy != "" {
 		// Nothing reached the signer: tell the sender once, as for a declined or expired request.
 		title := sg.Role + " didn't get the signing link for " + g.Title
@@ -1159,7 +1223,17 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 			s.c.Logf("lawpay-docuseal: notice for signer %s of request %s failed: %v", sg.ID, g.ID, err)
 		}
 	}
-	return notes
+	return notes, retry
+}
+
+func retryInvitation(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ce *coreapi.Error
+	return !errors.As(err, &ce) || ce.Status >= http.StatusInternalServerError ||
+		ce.Status == http.StatusRequestTimeout || ce.Status == http.StatusTooManyRequests ||
+		ce.Status == http.StatusUnauthorized || ce.Status == http.StatusForbidden
 }
 
 // Delivery notes for a text that can't open the portal's signing page.
@@ -1312,7 +1386,8 @@ type RequestSigner struct {
 	RemindersSent int        `json:"reminders_sent"`
 	NextReminder  *time.Time `json:"next_reminder_at,omitempty"`
 
-	submitterID string
+	submitterID       string
+	invitationPending bool
 }
 
 const requestCols = `g.id, g.kind, g.title, g.matter_id, COALESCE(g.file_id, ''), COALESCE(g.fee_agreement_id, ''), g.source, g.docuseal_template_id,
@@ -1379,7 +1454,8 @@ func (s *Server) loadSigners(ctx context.Context, gs []*Request) error {
 	}
 	rows, err := s.c.DB.QueryContext(ctx, `SELECT r.request_id, r.signer_id, r.position, r.role_label, r.role_kind, COALESCE(r.contact_id, ''),
 		COALESCE(r.user_id, ''), array_to_string(r.deliver_by, ','), r.sign_order, r.status, r.docuseal_submitter_id, r.sent_at, r.signed_at, r.declined_at,
-		r.delivery_note, COALESCE(m.sent_count, 0), m.next_at, m.stopped_at
+		r.delivery_note, COALESCE(m.sent_count, 0), m.next_at, m.stopped_at,
+		EXISTS (SELECT 1 FROM signer_invitations WHERE signer_id = r.signer_id)
 		FROM request_signers r LEFT JOIN reminder_schedule m ON m.signer_id = r.signer_id
 		WHERE r.request_id = ANY($1) ORDER BY r.request_id, r.position`, ids)
 	if err != nil {
@@ -1392,7 +1468,7 @@ func (s *Server) loadSigners(ctx context.Context, gs []*Request) error {
 		var ways string
 		var sent, signed, declined, next, stopped sql.NullTime
 		if err := rows.Scan(&gid, &sg.ID, &sg.Position, &sg.Role, &sg.Kind, &sg.ContactID, &sg.UserID, &ways, &sg.Order, &sg.Status,
-			&sg.submitterID, &sent, &signed, &declined, &sg.DeliveryNote, &sg.RemindersSent, &next, &stopped); err != nil {
+			&sg.submitterID, &sent, &signed, &declined, &sg.DeliveryNote, &sg.RemindersSent, &next, &stopped, &sg.invitationPending); err != nil {
 			return err
 		}
 		sg.DeliverBy = strings.Split(ways, ",")
@@ -1512,8 +1588,8 @@ func (s *Server) GetRequest(ctx context.Context, a actor, id string) (Request, e
 	if _, err := s.core.GetMatter(ctx, a.auth, g.MatterID); err != nil {
 		return Request{}, notFoundAs(err)
 	}
-	if g.Kind == "document" && (g.State == "sending" || g.State == "error") {
-		if err := s.reconcileRequestDispatch(ctx, id, true); err != nil {
+	if g.Kind == "document" && (g.State == "sending" || g.State == "error" || g.State == "sent") {
+		if err := s.reconcileRequestDispatch(ctx, id, a); err != nil {
 			s.c.Logf("lawpay-docuseal: recovering request %s: %v", id, err)
 			return g, nil
 		}
@@ -1598,6 +1674,22 @@ func (s *Server) ResendSigner(ctx context.Context, a actor, id, signer string) (
 	}
 	if g.State != "sent" {
 		return Request{}, fail(http.StatusConflict, "not_sent", "Only an open request can be resent.")
+	}
+	lock, err := s.tryRequestLock(ctx, invitationLock, id)
+	if err != nil {
+		return Request{}, err
+	}
+	if lock == nil {
+		return Request{}, invitationPending()
+	}
+	defer discardRequestConnection(lock)
+	var pending bool
+	if err := s.c.DB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM signer_invitations i JOIN signers sg ON sg.id = i.signer_id
+		WHERE i.request_id = $1 AND ($2 = '' OR sg.id = $2) AND sg.status = 'sent')`, id, signer).Scan(&pending); err != nil {
+		return Request{}, err
+	}
+	if pending {
+		return Request{}, invitationPending()
 	}
 	sent := false
 	for _, sg := range g.Signers {
