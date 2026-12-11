@@ -306,14 +306,14 @@ func TestCoreDocSigRequestIdempotencyTerminalFailure(t *testing.T) {
 					}
 				}
 				id := d.text(`SELECT request_id FROM api_request_keys`)
-				state := d.text(`SELECT state FROM document_requests WHERE id = $1`, id)
+				state := d.text(`SELECT CASE WHEN dispatch_pending THEN 'pending' ELSE state END FROM document_requests WHERE id = $1`, id)
 				savedReason := d.text(`SELECT COALESCE((SELECT reason FROM document_request_failures WHERE request_id = $1), '')`, id)
 				if mode == "transient" {
 					if terminal.Load() != 2 || fallback.Load() != 0 || state != "error" || savedReason != "" {
 						t.Fatalf("terminal attempts %d, fallback attempts %d, state %q, fallback reason %q", terminal.Load(), fallback.Load(), state, savedReason)
 					}
 					savedReason = d.text(`SELECT last_error FROM document_requests WHERE id = $1`, id)
-				} else if terminal.Load() < 3 || fallback.Load() != 2 || state != "sending" {
+				} else if terminal.Load() < 3 || fallback.Load() != 2 || state != "pending" {
 					t.Fatalf("terminal attempts %d, fallback attempts %d, state %q, fallback reason %q", terminal.Load(), fallback.Load(), state, savedReason)
 				}
 				if !strings.HasPrefix(savedReason, reason) {

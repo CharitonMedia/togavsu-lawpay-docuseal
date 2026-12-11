@@ -167,7 +167,7 @@ func (s *Server) clientSignDocument(ctx context.Context, v viewer, id, back stri
 	if err != nil {
 		return "", d, err
 	}
-	if !found || v.ContactID == "" || g.State == "sending" || g.State == "error" {
+	if !found || v.ContactID == "" || g.State == "sending" || g.State == "pending" || g.State == "error" {
 		return "", d, errNotFound
 	}
 	for _, sg := range g.Signers {

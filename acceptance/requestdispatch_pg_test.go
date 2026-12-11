@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -116,13 +117,13 @@ func TestCoreDocSigRequestIdempotencyRecoveryAfterCreate(t *testing.T) {
 				}
 			} else {
 				other := d.secondRequestServer(ctx)
-				waitRequestCondition(t, "the second instance to adopt the submission", func() bool {
-					return d.text(`SELECT state FROM document_requests WHERE id = $1`, id) == "sent"
+				waitRequestCondition(t, "the second instance to adopt the submission with a fresh context", func() bool {
+					replay, err := postRequestAt(ctx, other.URL, d.ctxFor(coretest.Staff), key, raw)
+					if err != nil || replay.status != http.StatusCreated || replay.str(t, "id") != id {
+						t.Fatalf("replay on the second instance: %d %s (%v)", replay.status, replay.body, err)
+					}
+					return replay.str(t, "state") == "sent"
 				})
-				replay, err := postRequestAt(ctx, other.URL, token, key, raw)
-				if err != nil || replay.status != http.StatusCreated || replay.str(t, "state") != "sent" || replay.str(t, "id") != id {
-					t.Fatalf("replay on the second instance: %d %s (%v)", replay.status, replay.body, err)
-				}
 			}
 			if got := d.text(`SELECT docuseal_submission_id FROM document_requests WHERE id = $1`, id); got != created.ID {
 				t.Fatalf("request adopted submission %q, want %q", got, created.ID)
@@ -176,8 +177,8 @@ func TestCoreDocSigRequestIdempotencyRecoveryAfterTerminalOutage(t *testing.T) {
 				d.setting("docuseal_api_key", d.secrets["docuseal_api_key"])
 			}
 			id := d.text(`SELECT request_id FROM api_request_keys`)
-			if got := d.text(`SELECT state FROM document_requests WHERE id = $1`, id); got != "sending" {
-				t.Fatalf("state while terminal writes fail = %q", got)
+			if d.count(`SELECT count(*) FROM document_requests WHERE id = $1 AND dispatch_pending`, id) != 1 {
+				t.Fatal("dispatch was not pending while terminal writes failed")
 			}
 			if mode == "refusal with lock loss" {
 				lock := testRequestLockID("lawpay-docuseal request dispatch", id)
@@ -190,12 +191,12 @@ func TestCoreDocSigRequestIdempotencyRecoveryAfterTerminalOutage(t *testing.T) {
 				}
 				d.secondRequestServer(ctx)
 				waitRequestCondition(t, "the second instance to see the missing submission", func() bool {
-					return d.count(`SELECT count(*) FROM document_requests WHERE id = $1 AND state = 'sending' AND dispatch_unconfirmed`, id) == 1
+					return d.count(`SELECT count(*) FROM document_requests WHERE id = $1 AND state = 'error' AND dispatch_pending AND dispatch_unconfirmed`, id) == 1
 				})
 			}
 			down.Store(false)
 			waitRequestCondition(t, "the background worker to save the exact outcome", func() bool {
-				return d.count(`SELECT count(*) FROM document_requests WHERE id = $1 AND state = 'error' AND NOT dispatch_unconfirmed`, id) == 1
+				return d.count(`SELECT count(*) FROM document_requests WHERE id = $1 AND state = 'error' AND NOT dispatch_pending AND NOT dispatch_unconfirmed`, id) == 1
 			})
 			replay := d.postRequest(token, key, raw)
 			if replay.status != http.StatusCreated || replay.str(t, "id") != id || replay.str(t, "state") != "error" ||
@@ -260,6 +261,7 @@ func TestCoreDocSigDispatchContractAndFormReplay(t *testing.T) {
 			file := d.upload(d.c.Staff, d.matter, "Tagged.pdf", "application/pdf", []byte(taggedPDF))
 			key := "synthetic-" + randHex()
 			var id string
+			var createInput, firstCreate map[string]any
 			switch entry {
 			case "contract":
 				in := map[string]any{"matter_id": d.matter, "file_id": file, "title": "Original",
@@ -269,10 +271,11 @@ func TestCoreDocSigDispatchContractAndFormReplay(t *testing.T) {
 					t.Fatalf("first contract call: %+v", first)
 				}
 				id = d.text(`SELECT document_request_id FROM contract_requests WHERE request_id = $1`, key)
+				firstCreate, createInput = first, in
 				in["title"] = "Changed by retry"
 				for _, answer := range []map[string]any{first, d.contractCallID("create", key, coretest.Staff, d.matter, in)} {
 					result, _ := answer["result"].(map[string]any)
-					if result["signature_request_id"] != id || result["status"] != "sending" {
+					if result["signature_request_id"] != id || result["status"] != "sent" {
 						t.Fatalf("pending contract replay: %+v, want %s", answer, id)
 					}
 				}
@@ -294,8 +297,19 @@ func TestCoreDocSigDispatchContractAndFormReplay(t *testing.T) {
 			}
 			allowLookup.Store(true)
 			waitRequestCondition(t, "the linked request to send", func() bool {
-				return d.text(`SELECT state FROM document_requests WHERE id = $1`, id) == "sent"
+				return d.request(id)["state"] == "sent" && d.mailsWith(d.avery, "Sign here:") == 1
 			})
+			if entry == "contract" {
+				sub := d.docuseal().Last().ID
+				d.hook(d.docuseal().Sign(sub, "Client", d.clock.Now()))
+				if got := d.contractCallID("create", key, coretest.Staff, d.matter, createInput); !reflect.DeepEqual(got, firstCreate) {
+					t.Fatalf("replay after completion = %+v, first response = %+v", got, firstCreate)
+				}
+				if got := d.contractCallID("status", "synthetic-status-"+randHex(), coretest.Staff, d.matter,
+					map[string]any{"signature_request_id": id}); got["result"].(map[string]any)["status"] != "completed" {
+					t.Fatalf("status after completion = %+v", got)
+				}
+			}
 			if d.count(`SELECT count(*) FROM document_requests WHERE title = 'Original'`) != 1 ||
 				d.count(`SELECT count(*) FROM document_requests`) != 1 || len(d.docuseal().CallsTo(http.MethodPost, docuSealPDFCreate)) != 1 {
 				t.Fatal("retry created another request or changed the first one")
@@ -321,7 +335,7 @@ func TestCoreDocSigDispatchReplaysPublishedUpload(t *testing.T) {
 	}
 	id := first.str(t, "request_id")
 	waitRequestCondition(t, "the portal PDF to be attached", func() bool {
-		return d.text(`SELECT sent_file_id FROM document_requests WHERE id = $1`, id) != ""
+		return d.request(id)["sent_file_id"] != nil
 	})
 	pubs := d.tr.of(http.MethodPost, "/api/v1/files")
 	if len(pubs) != 2 || len(d.tr.of(http.MethodPost, "/api/v1/file-uploads")) != 2 || len(d.files(d.matter)) != 2 {
@@ -335,13 +349,17 @@ func TestCoreDocSigDispatchReplaysPublishedUpload(t *testing.T) {
 }
 
 func TestCoreDocSigDispatchUsesOriginalSenderOnWall(t *testing.T) {
-	var lost, allowLookup, denySender, denied atomic.Bool
+	var lost, allowLookup, denySender, denied, lookedUp atomic.Bool
 	d := newDocEnv(t, docOpts{edition: "pro", afterDocuSealCall: func(r *http.Request, res *http.Response) error {
 		if r.URL.Path == docuSealPDFCreate && r.Method == http.MethodPost && lost.CompareAndSwap(false, true) {
 			return errors.New("synthetic lost create response")
 		}
-		if r.URL.Path == "/api/submitters" && !allowLookup.Load() {
-			emptyDispatchLookup(res)
+		if r.URL.Path == "/api/submitters" {
+			if allowLookup.Load() {
+				lookedUp.Store(true)
+			} else {
+				emptyDispatchLookup(res)
+			}
 		}
 		return nil
 	}, afterCoreCall: func(r *http.Request, res *http.Response) error {
@@ -368,22 +386,26 @@ func TestCoreDocSigDispatchUsesOriginalSenderOnWall(t *testing.T) {
 	id := first.str(t, "request_id")
 	denySender.Store(true)
 	allowLookup.Store(true)
-	waitRequestCondition(t, "recovery to meet a sender authorization denial", denied.Load)
-	if d.text(`SELECT state FROM document_requests WHERE id = $1`, id) != "sending" || d.docuseal().Last().Archived {
-		t.Fatal("missing authorization settled the valid submission")
+	waitRequestCondition(t, "background recovery to find the submission", lookedUp.Load)
+	if denied.Load() || len(d.tr.of(http.MethodPost, "/api/v1/files")) != 0 {
+		t.Fatal("background recovery used the original viewer context")
 	}
-	if _, err := d.mdb.Exec(`UPDATE document_requests SET state = 'error', dispatch_unconfirmed = true WHERE id = $1`, id); err != nil {
-		t.Fatal(err)
+	if d.count(`SELECT count(*) FROM information_schema.columns WHERE table_name = 'document_requests' AND column_name = 'sender_context_sealed'`) != 0 {
+		t.Fatal("the request schema still stores viewer context")
 	}
-	waitRequestCondition(t, "a legacy unconfirmed error to return to pending even while authorization is denied", func() bool {
-		return d.text(`SELECT state FROM document_requests WHERE id = $1`, id) == "sending"
-	})
+	if r := d.api(http.MethodGet, "/api/requests/"+id, coretest.Attorney, nil); r.status != http.StatusNotFound || !denied.Load() {
+		t.Fatalf("sender denied by the matter wall: %d %s", r.status, r.body)
+	}
+	if d.count(`SELECT count(*) FROM document_requests WHERE id = $1 AND dispatch_pending`, id) != 1 || d.docuseal().Last().Archived {
+		t.Fatal("missing authorization settled the submission")
+	}
 	denySender.Store(false)
-	waitRequestCondition(t, "background recovery to resume the walled dispatch", func() bool {
-		return d.count(`SELECT count(*) FROM document_requests WHERE id = $1 AND state = 'sent' AND sent_file_id IS NOT NULL`, id) == 1
+	waitRequestCondition(t, "the sender to resume the walled dispatch", func() bool {
+		r := d.api(http.MethodGet, "/api/requests/"+id, coretest.Attorney, nil)
+		return r.status == http.StatusOK && r.str(t, "state") == "sent" && r.str(t, "sent_file_id") != ""
 	})
 	pubs := d.tr.of(http.MethodPost, "/api/v1/files")
-	if len(pubs) != 1 || pubs[0].Header.Get(coretest.ContextHeader) != token || d.docuseal().Last().Archived {
+	if len(pubs) != 1 || pubs[0].Header.Get(coretest.ContextHeader) == "" || d.docuseal().Last().Archived {
 		t.Fatal("recovery used a different viewer or archived the submission")
 	}
 }
@@ -409,12 +431,12 @@ func TestCoreDocSigDispatchChecksAgainAfterEmptyLookup(t *testing.T) {
 	}
 	id := first.str(t, "request_id")
 	waitRequestCondition(t, "two background lookups", func() bool { return lookups.Load() >= 2 })
-	if state := d.text(`SELECT state FROM document_requests WHERE id = $1`, id); state != "sending" {
-		t.Fatalf("empty lookup settled the request as %q", state)
+	if d.count(`SELECT count(*) FROM document_requests WHERE id = $1 AND dispatch_pending`, id) != 1 {
+		t.Fatal("empty lookup settled the request")
 	}
 	allowLookup.Store(true)
 	waitRequestCondition(t, "a later background lookup to find the submission", func() bool {
-		return d.text(`SELECT state FROM document_requests WHERE id = $1`, id) == "sent"
+		return d.request(id)["state"] == "sent"
 	})
 	if len(d.docuseal().CallsTo(http.MethodPost, docuSealPDFCreate)) != 1 {
 		t.Fatal("recovery issued another create")
@@ -485,13 +507,13 @@ func TestCoreDocSigDispatchSavesArchiveIntentFirst(t *testing.T) {
 	}
 	id := first.str(t, "request_id")
 	sub := d.docuseal().Last().ID
-	if d.text(`SELECT state FROM document_requests WHERE id = $1`, id) != "sending" ||
+	if d.count(`SELECT count(*) FROM document_requests WHERE id = $1 AND dispatch_pending`, id) != 1 ||
 		len(d.docuseal().CallsTo(http.MethodDelete, "/api/submissions/"+sub)) != 0 {
 		t.Fatal("attempted to archive without durable intent")
 	}
 	allowIntent.Store(true)
 	waitRequestCondition(t, "saved intent to be used to archive", func() bool {
-		return d.text(`SELECT state FROM document_requests WHERE id = $1`, id) == "error"
+		return d.count(`SELECT count(*) FROM document_requests WHERE id = $1 AND state = 'error' AND NOT dispatch_pending`, id) == 1
 	})
 	if !lostArchive.Load() || !d.docuseal().Last().Archived || len(d.docuseal().CallsTo(http.MethodDelete, "/api/submissions/"+sub)) != 1 {
 		t.Fatal("saved intent did not archive the original submission once")
@@ -530,7 +552,10 @@ func TestCoreDocSigDispatchRecoversInvitationAndReminder(t *testing.T) {
 		t.Fatal("the signer advanced when the schedule could not be saved")
 	}
 	allowSchedule.Store(true)
-	waitRequestCondition(t, "initial invitation to reach Core", lost.Load)
+	waitRequestCondition(t, "initial invitation to reach Core", func() bool {
+		d.request(id)
+		return lost.Load()
+	})
 	if d.count(`SELECT count(*) FROM signer_invitations WHERE request_id = $1`, id) != 1 ||
 		d.count(`SELECT count(*) FROM reminder_schedule WHERE request_id = $1 AND every_days = 2 AND max_count = 3`, id) != 1 ||
 		d.count(`SELECT count(*) FROM signers WHERE request_id = $1 AND status = 'sent'`, id) != 1 {
@@ -538,6 +563,7 @@ func TestCoreDocSigDispatchRecoversInvitationAndReminder(t *testing.T) {
 	}
 	allowReplay.Store(true)
 	waitRequestCondition(t, "invitation receipt to settle", func() bool {
+		d.request(id)
 		return d.count(`SELECT count(*) FROM signer_invitations WHERE request_id = $1`, id) == 0
 	})
 	calls := d.tr.of(http.MethodPost, "/api/v1/mail/messages")
@@ -566,12 +592,13 @@ func TestCoreDocSigDispatchTimelineReplay(t *testing.T) {
 	}
 	id := first.str(t, "request_id")
 	waitRequestCondition(t, "dispatch to finish after event replay", func() bool {
+		d.request(id)
 		return d.count(`SELECT count(*) FROM document_request_dispatches WHERE request_id = $1`, id) == 0
 	})
 	calls := d.tr.of(http.MethodPost, "/api/v1/events")
 	if len(calls) != 2 || calls[0].Header.Get("Idempotency-Key") == "" ||
 		calls[0].Header.Get("Idempotency-Key") != calls[1].Header.Get("Idempotency-Key") ||
-		calls[0].Header.Get(coretest.ContextHeader) != token || calls[1].Header.Get(coretest.ContextHeader) != token {
+		calls[0].Header.Get(coretest.ContextHeader) != token || calls[1].Header.Get(coretest.ContextHeader) == "" {
 		t.Fatal("timeline replay did not preserve the sender and key")
 	}
 	n := 0
@@ -666,5 +693,300 @@ func waitRequestCondition(t *testing.T, milestone string, ready func() bool) {
 		case <-ctx.Done():
 			t.Fatalf("waiting for %s: %v", milestone, ctx.Err())
 		}
+	}
+}
+
+func TestCoreDocSigDispatchStartAcknowledgment(t *testing.T) {
+	ctx := requestTestContext(t)
+	var loseStart, blockCreate atomic.Bool
+	d := newDocEnv(t, docOpts{edition: "pro",
+		wrapDB: func(db *sql.DB) *sql.DB {
+			return withRequestDBFault(t, ctx, db, requestDBFault{afterExec: func(q string) error {
+				if strings.HasPrefix(q, "UPDATE document_request_dispatches SET started = true") && loseStart.Swap(false) {
+					return errors.New("synthetic lost dispatch start acknowledgment")
+				}
+				return nil
+			}})
+		},
+		lockConnector: func(db *sql.DB) driver.Connector {
+			return requestFaults(t, ctx, db, requestDBFault{beforeStatement: func(q string) error {
+				if strings.Contains(q, "SET create_attempted = true") && blockCreate.Load() {
+					return errors.New("synthetic interruption between dispatch start and POST")
+				}
+				return nil
+			}})
+		},
+	})
+	body := d.requestBody()
+	raw := requestJSON(t, body)
+	token := d.ctxFor(coretest.Staff)
+	loseStart.Store(true)
+	first := d.postRequest(token, "synthetic-lost-start-"+randHex(), raw)
+	if loseStart.Load() || first.status != http.StatusCreated || first.str(t, "state") != "sent" ||
+		len(d.docuseal().Submissions()) != 1 {
+		t.Fatalf("send after the lost start reply: %d %s", first.status, first.body)
+	}
+
+	for _, action := range []string{"resume", "void"} {
+		t.Run(action, func(t *testing.T) {
+			blockCreate.Store(true)
+			key := "synthetic-started-" + randHex()
+			first := d.postRequest(token, key, raw)
+			if first.status != http.StatusServiceUnavailable {
+				t.Fatalf("interrupted send: %d %s", first.status, first.body)
+			}
+			id := first.str(t, "request_id")
+			waitRequestCondition(t, "DocuSeal to confirm the submission is absent", func() bool {
+				return d.count(`SELECT count(*) FROM document_requests WHERE id = $1 AND state = 'error' AND dispatch_pending AND dispatch_unconfirmed`, id) == 1
+			})
+			if d.count(`SELECT count(*) FROM document_request_dispatches WHERE request_id = $1 AND started AND NOT create_attempted AND create_payload IS NOT NULL`, id) != 1 {
+				t.Fatal("the saved dispatch lost its original POST")
+			}
+			before := len(d.docuseal().Submissions())
+			blockCreate.Store(false)
+			if action == "void" {
+				waitRequestCondition(t, "staff to void the pending send", func() bool {
+					r := d.api(http.MethodPost, "/api/requests/"+id+"/void", coretest.Staff, map[string]string{"reason": "Send cancelled"})
+					return r.status == http.StatusOK && r.str(t, "state") == "voided"
+				})
+				if len(d.docuseal().Submissions()) != before {
+					t.Fatal("voiding the pending send posted a new submission")
+				}
+				return
+			}
+			if _, err := d.mdb.Exec(`UPDATE document_requests SET title = 'Changed local title' WHERE id = $1`, id); err != nil {
+				t.Fatal(err)
+			}
+			waitRequestCondition(t, "the sender to retry the saved POST", func() bool {
+				r := d.postRequest(token, key, raw)
+				return r.status == http.StatusCreated && r.str(t, "id") == id && r.str(t, "state") == "sent"
+			})
+			last := d.docuseal().Last()
+			if len(d.docuseal().Submissions()) != before+1 || last.Name != body["title"] || string(last.File) != sigPDF ||
+				last.Submitters[0].ExternalID != modID+":"+id {
+				t.Fatalf("recovery posted a different document: %+v", last)
+			}
+		})
+	}
+}
+
+func TestCoreDocSigDispatchReconcilesEarlySigners(t *testing.T) {
+	for _, outcome := range []string{"partially_signed", "declined", "executed"} {
+		t.Run(outcome, func(t *testing.T) {
+			var allowLookup, lostPublication atomic.Bool
+			d := newDocEnv(t, docOpts{edition: "pro", afterCoreCall: func(r *http.Request, res *http.Response) error {
+				if outcome == "executed" && r.Method == http.MethodPost && r.URL.Path == "/api/v1/files" &&
+					res.StatusCode == http.StatusCreated && lostPublication.CompareAndSwap(false, true) {
+					return errors.New("synthetic lost executed publication response")
+				}
+				return nil
+			}, afterDocuSealCall: func(r *http.Request, res *http.Response) error {
+				if r.URL.Path == docuSealPDFCreate && r.Method == http.MethodPost {
+					return errors.New("synthetic lost create response")
+				}
+				if r.URL.Path == "/api/submitters" && !allowLookup.Load() {
+					emptyDispatchLookup(res)
+				}
+				return nil
+			}})
+			body := d.requestBody()
+			switch outcome {
+			case "partially_signed":
+				body["order"] = "in_order"
+				body["signers"] = []map[string]any{{"role": "Client", "contact_id": d.avery, "order": 1},
+					{"role": "Other", "contact_id": d.taylor, "order": 2}}
+				body["fields"] = []map[string]any{placed("s1", "signature", 1, 0.1, 0.7), placed("s2", "signature", 1, 0.1, 0.8)}
+			case "executed":
+				body["signers"] = []map[string]any{{"contact_id": d.avery, "deliver_by": []string{"email", "portal"}}}
+			}
+			first := d.postRequest(d.ctxFor(coretest.Staff), "", requestJSON(t, body))
+			if first.status != http.StatusBadGateway {
+				t.Fatalf("lost send reply: %d %s", first.status, first.body)
+			}
+			id, sub := first.str(t, "request_id"), d.docuseal().Last().ID
+			at := d.clock.Now()
+			if outcome == "declined" {
+				d.hook(d.docuseal().Decline(sub, "Client", at))
+			} else {
+				d.hook(d.docuseal().Sign(sub, "Client", at))
+			}
+			if d.count(`SELECT count(*) FROM document_requests WHERE id = $1 AND docuseal_submission_id IS NULL`, id) != 1 {
+				t.Fatal("the webhook arrived after the submission was linked")
+			}
+			allowLookup.Store(true)
+			if outcome == "executed" {
+				waitRequestCondition(t, "Core to publish the executed copy before losing the response", lostPublication.Load)
+				d.sweep()
+			}
+			waitRequestCondition(t, "the recovered submission to reach "+outcome, func() bool {
+				if outcome == "partially_signed" {
+					return d.request(id)["status"] == outcome && d.mailsWith(d.taylor, "Sign here:") == 1
+				}
+				return d.text(`SELECT state FROM document_requests WHERE id = $1`, id) == outcome
+			})
+			if d.mailsWith(d.avery, "Sign here:") != 0 || len(d.docuseal().Submissions()) != 1 {
+				t.Fatal("recovery sent an invitation to the finished signer or made another submission")
+			}
+			switch outcome {
+			case "partially_signed":
+				if got := signer(t, d.request(id), "Client")["signed_at"]; got != at.UTC().Format(time.RFC3339) {
+					t.Fatalf("recovered signing time = %s, want %s", got, at)
+				}
+			case "declined":
+				if got := signer(t, d.request(id), "Client")["status"]; got != "declined" || len(d.tr.of(http.MethodPost, "/api/v1/mail/messages")) != 0 {
+					t.Fatalf("declined request invited a signer or lost their decline: %v", got)
+				}
+			case "executed":
+				g := d.request(id)
+				f := d.c.Admin.Must(http.StatusOK, http.MethodGet, "/api/v1/files/"+jsonStr(t, g, "executed_file_id"), nil)
+				if g["sent_file_id"] != nil || f.JSON["shared_with_client"] != true {
+					t.Fatalf("executed copy was not shared independently of the unsigned copy: %+v, %+v", g, f.JSON)
+				}
+				var publications []coreCall
+				for _, call := range d.tr.of(http.MethodPost, "/api/v1/files") {
+					if call.Path == "/api/v1/files" {
+						publications = append(publications, call)
+					}
+				}
+				if files, uploads := len(d.files(d.matter)), len(d.tr.of(http.MethodPost, "/api/v1/file-uploads")); files != 3 || uploads != 4 ||
+					len(publications) != 3 || publications[0].Header.Get("Idempotency-Key") != publications[1].Header.Get("Idempotency-Key") {
+					t.Fatalf("publication retry produced %d matter files, %d upload calls and %d publication calls", files, uploads, len(publications))
+				}
+			}
+		})
+	}
+}
+
+func TestCoreDocSigContractAdoptsLegacyCreateAndChecksReplayAccess(t *testing.T) {
+	var deny atomic.Bool
+	d := newDocEnv(t, docOpts{edition: "pro", consumer: true, afterCoreCall: func(r *http.Request, res *http.Response) error {
+		if deny.Load() && r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/matters/") {
+			_ = res.Body.Close()
+			res.StatusCode = http.StatusNotFound
+			res.Body = io.NopCloser(strings.NewReader(`{"code":"not_found","message":"Matter not found"}`))
+		}
+		return nil
+	}})
+	file := d.upload(d.c.Staff, d.matter, "Tagged.pdf", "application/pdf", []byte(taggedPDF))
+	in := map[string]any{"matter_id": d.matter, "file_id": file, "title": "Original",
+		"signers": []map[string]any{{"role": "client", "contact_id": d.avery}}}
+	rid := "synthetic-legacy-" + randHex()
+	first := d.contractCallID("create", rid, coretest.Staff, d.matter, in)
+	if first["ok"] != true {
+		t.Fatalf("original create: %+v", first)
+	}
+	id := d.text(`SELECT id FROM document_requests WHERE consumer_module = $1 AND consumer_request_id = $2`, consumerID, rid)
+	if _, err := d.mdb.Exec(`UPDATE contract_requests SET document_request_id = NULL, response = 'null'::jsonb, created_at = $2 WHERE request_id = $1`,
+		rid, d.clock.Now().Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	replay := d.contractCallID("create", rid, coretest.Staff, d.matter, in)
+	if !reflect.DeepEqual(first, replay) || len(d.docuseal().Submissions()) != 1 ||
+		d.text(`SELECT document_request_id FROM contract_requests WHERE request_id = $1`, rid) != id {
+		t.Fatalf("replay did not adopt the legacy request: %+v", replay)
+	}
+	deny.Store(true)
+	for _, key := range []string{rid, "synthetic-new-denied-" + randHex()} {
+		got := d.contractCallID("create", key, coretest.Staff, d.matter, in)
+		if want := (map[string]any{"ok": false, "error": map[string]any{"code": "not_allowed", "message": "That matter isn't open to this user."}}); !reflect.DeepEqual(got, want) {
+			t.Fatalf("matter access lost: %+v, want %+v", got, want)
+		}
+	}
+}
+
+func TestCoreDocSigDispatchSurvivesRefusedVoid(t *testing.T) {
+	ctx := requestTestContext(t)
+	var blockSchedule, watch atomic.Bool
+	var sweeps atomic.Int32
+	d := newDocEnv(t, docOpts{edition: "pro", failArchive: true, wrapDB: func(db *sql.DB) *sql.DB {
+		return withRequestDBFault(t, ctx, db, requestDBFault{beforeStatement: func(q string) error {
+			if strings.Contains(q, "INSERT INTO reminder_schedule") && blockSchedule.Load() {
+				return errors.New("synthetic unavailable invitation schedule")
+			}
+			if watch.Load() && strings.HasPrefix(q, "SELECT EXISTS (SELECT 1 FROM document_request_dispatches") {
+				sweeps.Add(1)
+			}
+			return nil
+		}})
+	}})
+	blockSchedule.Store(true)
+	token := d.ctxFor(coretest.Staff)
+	first := d.postRequest(token, "", requestJSON(t, d.requestBody()))
+	if first.status != http.StatusServiceUnavailable {
+		t.Fatalf("send with unavailable invitation schedule: %d %s", first.status, first.body)
+	}
+	id := first.str(t, "request_id")
+	entered, hold, release := requestGate(ctx)
+	defer release()
+	d.setHold(func(r *http.Request) {
+		if r.Method == http.MethodDelete {
+			hold()
+		}
+	})
+	done := make(chan resp, 1)
+	go func() {
+		done <- d.send(http.MethodPost, d.modURL()+"/api/requests/"+id+"/void",
+			map[string]string{coretest.ContextHeader: token, "Content-Type": "application/json"}, []byte(`{"reason":"Cancelled"}`))
+	}()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	watch.Store(true)
+	waitRequestCondition(t, "dispatch recovery to run while DocuSeal decides the void", func() bool { return sweeps.Load() >= 2 })
+	if d.count(`SELECT count(*) FROM document_request_dispatches WHERE request_id = $1`, id) != 1 {
+		t.Fatal("recovery lost the pending invitations while the request was voiding")
+	}
+	release()
+	select {
+	case r := <-done:
+		if r.status != http.StatusBadGateway || d.text(`SELECT state FROM document_requests WHERE id = $1`, id) != "sent" {
+			t.Fatalf("refused void: %d %s", r.status, r.body)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	blockSchedule.Store(false)
+	waitRequestCondition(t, "the original invitations to resume", func() bool {
+		d.request(id)
+		return d.mailsWith(d.avery, "Sign here:") == 1 &&
+			d.count(`SELECT count(*) FROM document_request_dispatches WHERE request_id = $1`, id) == 0
+	})
+	if len(d.docuseal().Submissions()) != 1 {
+		t.Fatal("recovery made another submission after the archive refusal")
+	}
+}
+
+func TestCoreDocSigDispatchVoidsLateSubmission(t *testing.T) {
+	var visible atomic.Bool
+	d := newDocEnv(t, docOpts{edition: "pro", afterDocuSealCall: func(r *http.Request, res *http.Response) error {
+		if r.Method == http.MethodPost && r.URL.Path == docuSealPDFCreate {
+			return errors.New("synthetic lost create response")
+		}
+		if r.URL.Path == "/api/submitters" && !visible.Load() {
+			emptyDispatchLookup(res)
+		}
+		return nil
+	}})
+	first := d.postRequest(d.ctxFor(coretest.Staff), "", requestJSON(t, d.requestBody()))
+	if first.status != http.StatusBadGateway {
+		t.Fatalf("lost send reply: %d %s", first.status, first.body)
+	}
+	id := first.str(t, "request_id")
+	waitRequestCondition(t, "an empty lookup after the lost reply", func() bool {
+		return d.count(`SELECT count(*) FROM document_requests WHERE id = $1 AND state = 'error' AND dispatch_pending AND dispatch_unconfirmed`, id) == 1
+	})
+	waitRequestCondition(t, "staff to void the missing submission", func() bool {
+		r := d.api(http.MethodPost, "/api/requests/"+id+"/void", coretest.Staff, map[string]string{"reason": "Cancelled"})
+		return r.status == http.StatusOK && r.str(t, "state") == "voided"
+	})
+	visible.Store(true)
+	waitRequestCondition(t, "recovery to archive the late submission", func() bool {
+		return d.docuseal().Last().Archived && d.count(`SELECT count(*) FROM document_request_dispatches WHERE request_id = $1`, id) == 0
+	})
+	if len(d.docuseal().Submissions()) != 1 || d.mailsWith(d.avery, "Sign here:") != 0 ||
+		d.text(`SELECT state FROM document_requests WHERE id = $1`, id) != "voided" {
+		t.Fatal("late submission revived the voided request or sent an invitation")
 	}
 }

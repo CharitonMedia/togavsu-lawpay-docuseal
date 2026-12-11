@@ -734,7 +734,7 @@
    "post": {
     "operationId": "sendRequest",
     "summary": "Send a document or a mapped template for signature",
-    "description": "A same-key retry can recover preparation interrupted by a module restart. A converted PDF can remain on the matter when it cannot be safely removed. Once a request is saved, a retry returns it even if cleanup is pending. An unconfirmed dispatch stays in sending while the module checks for the original DocuSeal submission in the background.",
+    "description": "A same-key retry can recover preparation interrupted by a module restart. A converted PDF can remain on the matter when it cannot be safely removed. Once a request is saved, a retry returns it even if cleanup is pending. The module checks for the original DocuSeal submission in the background. If delivery needs viewer access, the sender can open the request or repeat the send with the same key.",
     "parameters": [
      {
       "name": "Idempotency-Key",
@@ -807,7 +807,7 @@
       }
      },
      "502": {
-      "description": "If the response includes request_id, check GET /api/requests/{id}. For a keyed call, you can also retry with the same key, body and matter to read the saved request. After a lost response, use the same key if you supplied one. A sending request is still pending. After a confirmed failure shown as error, use a new key to start a new send.",
+      "description": "If the response includes request_id, check GET /api/requests/{id}. For a keyed call, you can also retry with the same key, body and matter to read the saved request. After a lost response, use the same key if you supplied one. A pending request is still being recovered. After a confirmed failure shown as error, use a new key to start a new send.",
       "content": {
        "application/json": {
         "schema": {
@@ -1336,6 +1336,7 @@
       "type": "string",
       "enum": [
        "sending",
+       "pending",
        "sent",
        "partially_signed",
        "completed",

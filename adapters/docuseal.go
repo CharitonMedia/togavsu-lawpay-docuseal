@@ -39,10 +39,11 @@ type DocuSeal interface {
 
 // Template is a DocuSeal template: its roles (DocuSeal's submitters) and fields.
 type Template struct {
-	ID     int64           `json:"id"`
-	Name   string          `json:"name"`
-	Roles  []string        `json:"roles"`
-	Fields []TemplateField `json:"fields"`
+	ID        int64           `json:"id"`
+	Name      string          `json:"name"`
+	Roles     []string        `json:"roles"`
+	Fields    []TemplateField `json:"fields"`
+	UpdatedAt string          `json:"-"`
 }
 
 // TemplateField is one field on a template and the role that fills it.
@@ -123,6 +124,7 @@ type Submission struct {
 // Submitter is one signer on a submission. SigningURL is DocuSeal's signing page for them.
 type Submitter struct {
 	ID, Role, Status, SigningURL string
+	CompletedAt                  time.Time
 }
 
 // Completed reports whether DocuSeal shows the submission completed: its own status, or
@@ -317,6 +319,7 @@ type dsSubmitter struct {
 	EmbedSrc     string      `json:"embed_src"`
 	Slug         string      `json:"slug"`
 	ExternalID   string      `json:"external_id"`
+	CompletedAt  string      `json:"completed_at"`
 }
 
 type dsSubmission struct {
@@ -339,7 +342,9 @@ func (s dsSubmission) submission() Submission {
 		out.ExpireAt = t
 	}
 	for _, sub := range s.Submitters {
-		out.Submitters = append(out.Submitters, Submitter{ID: sub.ID.String(), Role: sub.Role, Status: sub.Status, SigningURL: sub.EmbedSrc})
+		completed, _ := time.Parse(time.RFC3339Nano, sub.CompletedAt)
+		out.Submitters = append(out.Submitters, Submitter{ID: sub.ID.String(), Role: sub.Role, Status: sub.Status,
+			SigningURL: sub.EmbedSrc, CompletedAt: completed.UTC()})
 	}
 	return out
 }
@@ -501,6 +506,7 @@ func (d *DocuSealHTTP) Template(ctx context.Context, id int64) error {
 type dsTemplate struct {
 	ID         json.Number `json:"id"`
 	Name       string      `json:"name"`
+	UpdatedAt  string      `json:"updated_at"`
 	Submitters []struct {
 		Name string `json:"name"`
 		UUID string `json:"uuid"`
@@ -514,7 +520,7 @@ type dsTemplate struct {
 
 func (t dsTemplate) template() Template {
 	id, _ := strconv.ParseInt(t.ID.String(), decimalBase, sixtyFour)
-	out := Template{ID: id, Name: t.Name, Roles: []string{}, Fields: []TemplateField{}}
+	out := Template{ID: id, Name: t.Name, Roles: []string{}, Fields: []TemplateField{}, UpdatedAt: t.UpdatedAt}
 	roles := map[string]string{}
 	for _, s := range t.Submitters {
 		out.Roles = append(out.Roles, s.Name)

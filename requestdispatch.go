@@ -21,13 +21,22 @@ type requestDispatch struct {
 	sentAt                                time.Time
 	expires                               sql.NullTime
 	every, most                           int
-	started, missing                      bool
+	started, attempted                    bool
+	payload                               dispatchPayload
 	lock                                  *sql.Conn
+}
+
+// The prepared document and recipients survive a process restart before the POST.
+type dispatchPayload struct {
+	Template          *adapters.SubmissionRequest
+	TemplateUpdatedAt string
+	PDF               *adapters.PDFRequest
 }
 
 type sentRequestOutcome struct {
 	SubmissionID, AuditURL, SentFileID string
 	Signers                            []sentRequestSigner
+	ShareExecuted                      bool
 }
 
 type sentRequestSigner struct {
@@ -37,9 +46,13 @@ type sentRequestSigner struct {
 func (d *requestDispatch) externalID() string { return ID + ":" + d.id }
 
 func (d *requestDispatch) insert(ctx context.Context, tx *sql.Tx) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO document_request_dispatches
-		(request_id, docuseal_base_url, sent_at, expires_at, reminder_every, reminder_max)
-		VALUES ($1, $2, $3, $4, $5, $6)`, d.id, d.base, d.sentAt, d.expires, d.every, d.most)
+	raw, err := json.Marshal(d.payload)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO document_request_dispatches
+		(request_id, docuseal_base_url, sent_at, expires_at, reminder_every, reminder_max, create_payload, create_attempted)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, false)`, d.id, d.base, d.sentAt, d.expires, d.every, d.most, raw)
 	return err
 }
 
@@ -50,11 +63,44 @@ func (d *requestDispatch) start(ctx context.Context, db *sql.DB) (bool, error) {
 	res, err := db.ExecContext(ctx, `UPDATE document_request_dispatches SET started = true
 		WHERE request_id = $1 AND NOT started AND EXISTS (
 			SELECT 1 FROM document_requests WHERE id = $1 AND state = 'sending')`, d.id)
-	if err != nil {
-		return false, err
+	if err == nil {
+		var n int64
+		n, err = res.RowsAffected()
+		if err == nil {
+			return n == oneRow, nil
+		}
 	}
-	n, err := res.RowsAffected()
-	return n == oneRow, err
+	// Read on the advisory lock's connection. A committed marker lets the
+	// original worker continue even if the UPDATE's reply was lost.
+	var allowed bool
+	readErr := d.lock.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM document_request_dispatches d
+		JOIN document_requests r ON r.id = d.request_id
+		WHERE d.request_id = $1 AND d.started AND NOT d.create_attempted AND r.state = 'sending')`, d.id).Scan(&allowed)
+	return allowed, readErr
+}
+
+// DocuSeal's external ID lets us find a create whose response was lost. An
+// empty lookup alone cannot establish that an attempted POST will never land.
+func (d *requestDispatch) markCreateAttempted(ctx context.Context) error {
+	var id string
+	return d.lock.QueryRowContext(ctx, `UPDATE document_request_dispatches
+		SET create_attempted = true, create_payload = NULL
+		WHERE request_id = $1 AND started AND NOT create_attempted AND create_payload IS NOT NULL
+		AND EXISTS (SELECT 1 FROM document_requests WHERE id = $1 AND `+dispatchCanSettle+`)
+		RETURNING request_id`, d.id).Scan(&id)
+}
+
+func (d *requestDispatch) create(ctx context.Context, ds adapters.DocuSeal) (adapters.Submission, error) {
+	if d.payload.Template != nil {
+		return ds.CreateSubmission(ctx, *d.payload.Template)
+	}
+	return ds.CreateFromPDF(ctx, *d.payload.PDF)
+}
+
+func (s *Server) markDispatchPending(ctx context.Context, id string) error {
+	_, err := s.c.DB.ExecContext(ctx, `UPDATE document_requests SET dispatch_pending = true, state = 'error', updated_at = $2
+		WHERE id = $1 AND (state = 'sending' OR (state = 'error' AND dispatch_unconfirmed AND NOT dispatch_pending))`, id, s.now())
+	return err
 }
 
 func (s *Server) tryLockDispatch(ctx context.Context, id string) (*sql.Conn, error) {
@@ -114,7 +160,8 @@ func (s *Server) finishDispatch(ctx context.Context, auth coreapi.Auth, st Setti
 	}
 	if d.submissionID == "" {
 		save := func(ctx context.Context) error {
-			_, err := s.c.DB.ExecContext(ctx, `UPDATE document_request_dispatches SET submission_id = $2 WHERE request_id = $1`, d.id, sub.ID)
+			_, err := s.c.DB.ExecContext(ctx, `UPDATE document_request_dispatches SET submission_id = $2, create_payload = NULL
+				WHERE request_id = $1`, d.id, sub.ID)
 			return err
 		}
 		if err := save(ctx); err != nil {
@@ -123,27 +170,40 @@ func (s *Server) finishDispatch(ctx context.Context, auth coreapi.Auth, st Setti
 		}
 		d.submissionID = sub.ID
 	}
+	if err := d.lock.PingContext(ctx); err != nil {
+		return Request{}, err
+	}
 	if strings.EqualFold(sub.Status, "expired") {
 		return s.requestViewAfterExpiry(ctx, d, g, sub)
 	}
 	out := sentRequestOutcome{SubmissionID: sub.ID, AuditURL: sub.AuditURL, SentFileID: g.SentFileID}
-	portal := false
+	ended := sub.Completed() || submissionDeclined(sub)
 	for _, signer := range g.Signers {
+		out.ShareExecuted = out.ShareExecuted || sharesWithSigner(signer.ContactID, signer.Kind, signer.DeliverBy)
 		submitter, ok := sub.Submitter(signer.Role)
 		if !ok || submitter.ID == "" {
+			if ended {
+				continue
+			}
 			return undo("DocuSeal didn't return the " + signer.Role + " signer.")
 		}
-		if submitter.SigningURL == "" {
+		if submitter.SigningURL == "" && !ended && !strings.EqualFold(submitter.Status, "completed") {
 			return undo("DocuSeal didn't return a signing link for the " + signer.Role + " signer.")
 		}
-		sealed, err := s.sealLink(signer.ID, submitter.SigningURL)
-		if err != nil {
-			return undo("The signing link couldn't be stored safely.")
+		var sealed string
+		if submitter.SigningURL != "" {
+			var err error
+			sealed, err = s.sealLink(signer.ID, submitter.SigningURL)
+			if err != nil {
+				return undo("The signing link couldn't be stored safely.")
+			}
 		}
 		out.Signers = append(out.Signers, sentRequestSigner{signer.ID, submitter.ID, sealed})
-		portal = portal || (signer.ContactID != "" && signer.Kind == kindClient && signsInPortal(signer.DeliverBy))
 	}
-	if portal && out.SentFileID == "" && !sub.Completed() {
+	if out.ShareExecuted && out.SentFileID == "" && !ended {
+		if auth.Context == "" {
+			return Request{}, errDispatchNeedsSender
+		}
 		file, err := s.publishDispatchPDF(ctx, auth, st, d, g, sub)
 		if err != nil {
 			if coreapi.Is(err, http.StatusBadRequest) || coreapi.Is(err, http.StatusUnprocessableEntity) {
@@ -155,14 +215,14 @@ func (s *Server) finishDispatch(ctx context.Context, auth coreapi.Auth, st Setti
 	}
 
 	id := d.id
+	var saved []byte
 	save := func(ctx context.Context) error {
 		raw, err := json.Marshal(out)
 		if err != nil {
 			return err
 		}
-		var saved string
 		return s.c.DB.QueryRowContext(ctx, `UPDATE document_request_dispatches SET sent_outcome = COALESCE(sent_outcome, $2)
-			WHERE request_id = $1 AND archive_reason = '' RETURNING request_id`, id, raw).Scan(&saved)
+			WHERE request_id = $1 AND archive_reason = '' RETURNING sent_outcome`, id, raw).Scan(&saved)
 	}
 	if err := s.retryRequestWrite(ctx, "saving DocuSeal send outcome", id, save); err != nil {
 		if !errors.Is(err, errNoRows) {
@@ -174,6 +234,9 @@ func (s *Server) finishDispatch(ctx context.Context, auth coreapi.Auth, st Setti
 				return err
 			})
 		}
+		return Request{}, err
+	}
+	if err := json.Unmarshal(saved, &out); err != nil {
 		return Request{}, err
 	}
 	if err := s.applySentOutcome(ctx, auth, st, d, out, sub); err != nil {
@@ -231,7 +294,7 @@ func (s *Server) requestViewAfterExpiry(ctx context.Context, d *requestDispatch,
 	if _, err := s.expireDocumentRequest(ctx, g, sub.ID, true); err != nil {
 		return Request{}, err
 	}
-	s.deleteDispatch(ctx, d.id)
+	s.deleteDispatch(ctx, d.id, false)
 	return s.requestView(ctx, d.id)
 }
 
@@ -285,7 +348,7 @@ func (s *Server) finishDispatchFailure(ctx context.Context, d *requestDispatch, 
 	if err := s.retryRequestWrite(ctx, "recording failed request", d.id, func(ctx context.Context) error {
 		return s.applyDispatchFailure(ctx, d.id, reason, clearSubmission)
 	}); err == nil {
-		s.deleteDispatch(ctx, d.id)
+		s.deleteDispatch(ctx, d.id, false)
 		return
 	}
 	id := d.id
@@ -301,18 +364,17 @@ func (s *Server) finishDispatchFailure(ctx context.Context, d *requestDispatch, 
 
 func (s *Server) applyDispatchFailure(ctx context.Context, id, reason string, clearSubmission bool) error {
 	_, err := s.c.DB.ExecContext(ctx, `UPDATE document_requests SET state = 'error', last_error = $3,
-		docuseal_submission_id = CASE WHEN $4 THEN NULL ELSE docuseal_submission_id END, updated_at = $2, dispatch_unconfirmed = false
+		docuseal_submission_id = CASE WHEN $4 THEN NULL ELSE docuseal_submission_id END, updated_at = $2, dispatch_unconfirmed = false, dispatch_pending = false
 		WHERE id = $1 AND (`+dispatchCanSettle+` OR (state = 'sent'
 			AND EXISTS (SELECT 1 FROM document_request_dispatches WHERE request_id = $1)))`, id, s.now(), reason, clearSubmission)
 	return err
 }
 
-// A session can disappear while the original process still holds a DocuSeal
-// answer in memory. Only an error based on a missing submission can be revised
-// by a later answer. Staff actions and confirmed failures stay terminal.
-const dispatchWasMissing = `state = 'error' AND dispatch_unconfirmed`
+// Keep interrupted work recoverable within the existing state constraint.
+// dispatch_unconfirmed also recognizes pending rows left by older versions.
+const dispatchIsPending = `state = 'error' AND (dispatch_pending OR dispatch_unconfirmed)`
 
-const dispatchCanSettle = `(state = 'sending' OR (` + dispatchWasMissing + `))`
+const dispatchCanSettle = `(state = 'sending' OR (` + dispatchIsPending + `))`
 
 func (s *Server) reportMissingSubmission(ctx context.Context, d requestDispatch, reason string) error {
 	tx, err := s.c.DB.BeginTx(ctx, nil)
@@ -329,8 +391,9 @@ func (s *Server) reportMissingSubmission(ctx context.Context, d requestDispatch,
 	if err != nil || saved {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE document_requests SET state = 'sending', last_error = $2, updated_at = $3, dispatch_unconfirmed = true
-		WHERE id = $1 AND `+dispatchCanSettle+` AND (state = 'error' OR NOT dispatch_unconfirmed OR last_error <> $2)
+	if _, err := tx.ExecContext(ctx, `UPDATE document_requests SET dispatch_pending = true, state = 'error', last_error = $2, updated_at = $3,
+		dispatch_unconfirmed = true
+		WHERE id = $1 AND `+dispatchCanSettle+` AND (NOT dispatch_pending OR NOT dispatch_unconfirmed OR last_error <> $2)
 		AND NOT EXISTS (SELECT 1 FROM document_request_failures WHERE request_id = $1)`, d.id, reason, s.now()); err != nil {
 		return err
 	}
@@ -346,30 +409,45 @@ func (s *Server) applySentOutcome(ctx context.Context, auth coreapi.Auth, st Set
 	if err != nil {
 		return err
 	}
+	invitationsSettled := false
 	if state == "sent" {
 		g, found, err := s.requestByID(ctx, d.id)
 		if err != nil {
 			return err
 		}
 		if found && g.State == "sent" {
-			if sub.Completed() {
-				if err := s.complete(ctx, st, g.ID, s.now()); err != nil {
+			// Read after linking so events that arrived before the submission
+			// could be routed are reflected before we queue an invitation.
+			if !sub.Completed() && !submissionDeclined(sub) {
+				sub, err = s.docuseal(st).Submission(ctx, out.SubmissionID)
+				if err != nil {
 					return err
 				}
-				s.deleteDispatch(ctx, d.id)
-				return nil
+				if sub.ID != out.SubmissionID {
+					return errors.New("DocuSeal returned a different submission")
+				}
 			}
-			eventAuth := auth
-			eventAuth.Idempotency = "lpds-signature-sent-" + g.ID
-			if err := s.core.Event(ctx, eventAuth, "signature.sent", "signature_request", g.ID, g.MatterID, g.Title+" sent for signature", false); err != nil {
+			ended, err := s.reconcileDispatchSigners(ctx, st, g, sub)
+			if err != nil {
 				return err
 			}
-			if err := s.sendNext(ctx, auth, st, g); err != nil {
-				return err
+			if !ended {
+				if auth.Context == "" {
+					return errDispatchNeedsSender
+				}
+				eventAuth := auth
+				eventAuth.Idempotency = "lpds-signature-sent-" + g.ID
+				if err := s.core.Event(ctx, eventAuth, "signature.sent", "signature_request", g.ID, g.MatterID, g.Title+" sent for signature", false); err != nil {
+					return err
+				}
+				if err := s.sendNext(ctx, auth, st, g); err != nil {
+					return err
+				}
+				invitationsSettled = true
 			}
 		}
 	}
-	s.deleteDispatch(ctx, d.id)
+	s.deleteDispatch(ctx, d.id, invitationsSettled)
 	return nil
 }
 
@@ -378,7 +456,7 @@ func (s *Server) markRequestSent(ctx context.Context, id string, sentAt time.Tim
 	readState := func(ctx context.Context) error {
 		state = ""
 		var current string
-		if err := s.c.DB.QueryRowContext(ctx, `SELECT CASE WHEN `+dispatchWasMissing+`
+		if err := s.c.DB.QueryRowContext(ctx, `SELECT CASE WHEN `+dispatchCanSettle+`
 			THEN 'sending' ELSE state END FROM document_requests WHERE id = $1`, id).Scan(&current); err != nil {
 			return err
 		}
@@ -395,7 +473,7 @@ func (s *Server) markRequestSent(ctx context.Context, id string, sentAt time.Tim
 			}
 		}
 		res, err := s.c.DB.ExecContext(ctx, `UPDATE document_requests SET state = 'sent', sent_at = $3, expires_at = $4,
-			reminder_every = $5, reminder_max = $6, updated_at = $2, last_error = '', dispatch_unconfirmed = false
+			reminder_every = $5, reminder_max = $6, updated_at = $2, last_error = '', dispatch_unconfirmed = false, dispatch_pending = false
 			WHERE id = $1 AND `+dispatchCanSettle+`
 			AND NOT EXISTS (SELECT 1 FROM document_request_failures WHERE request_id = $1)`,
 			id, s.now(), sentAt, expiresAt, every, most)
@@ -428,8 +506,9 @@ func (s *Server) storeDispatchLinks(ctx context.Context, id string, out sentRequ
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	res, err := tx.ExecContext(ctx, `UPDATE document_requests SET docuseal_submission_id = $2, audit_url = $3, sent_file_id = NULLIF($4, '')
-		WHERE id = $1 AND `+dispatchCanSettle, id, out.SubmissionID, out.AuditURL, out.SentFileID)
+	res, err := tx.ExecContext(ctx, `UPDATE document_requests SET docuseal_submission_id = $2, audit_url = $3, sent_file_id = NULLIF($4, ''),
+		share_executed_with_client = share_executed_with_client OR $5
+		WHERE id = $1 AND `+dispatchCanSettle, id, out.SubmissionID, out.AuditURL, out.SentFileID, out.ShareExecuted)
 	if err != nil {
 		return err
 	}
@@ -445,8 +524,14 @@ func (s *Server) storeDispatchLinks(ctx context.Context, id string, out sentRequ
 	return tx.Commit()
 }
 
-func (s *Server) deleteDispatch(ctx context.Context, id string) {
-	if _, err := s.c.DB.ExecContext(ctx, `DELETE FROM document_request_dispatches WHERE request_id = $1`, id); err != nil {
+// A rejected void can restore sent while another worker is deciding whether
+// to clear the dispatch. Only a worker that settled the invitations can
+// remove it from an open request.
+func (s *Server) deleteDispatch(ctx context.Context, id string, invitationsSettled bool) {
+	if _, err := s.c.DB.ExecContext(ctx, `DELETE FROM document_request_dispatches d USING document_requests r
+		WHERE d.request_id = $1 AND r.id = d.request_id AND r.state <> 'voiding'
+		AND NOT `+dispatchCanSettle+` AND (r.state <> 'sent' OR $2)
+		AND NOT (r.state = 'voided' AND r.docuseal_submission_id IS NULL AND COALESCE(d.create_attempted, d.started))`, id, invitationsSettled); err != nil {
 		s.c.Logf("lawpay-docuseal: clearing dispatch for %s: %v", id, err)
 	}
 }
@@ -465,46 +550,53 @@ func (s *Server) reconcileRequestDispatch(ctx context.Context, id string, fresh 
 	d.lock = lock
 	defer d.close()
 
-	var state, failure, matter, sender, sealed string
-	var clearSubmission bool
-	var raw []byte
-	err = s.c.DB.QueryRowContext(ctx, `SELECT d.started, d.docuseal_base_url, d.sent_at, d.expires_at,
-		d.reminder_every, d.reminder_max, d.lookup_reason, d.archive_reason, r.dispatch_unconfirmed, d.sent_outcome, r.state,
-		COALESCE(f.reason, ''), COALESCE(f.clear_submission, false), d.submission_id, d.portal_upload_id,
-		r.matter_id, r.sent_by, COALESCE(r.sender_context_sealed, '')
+	var state, failure string
+	var pending, clearSubmission bool
+	var raw, payload []byte
+	err = s.c.DB.QueryRowContext(ctx, `SELECT d.started, COALESCE(d.create_attempted, d.started), d.create_payload, d.docuseal_base_url, d.sent_at, d.expires_at,
+		d.reminder_every, d.reminder_max, d.lookup_reason, d.archive_reason, d.sent_outcome, r.state, r.dispatch_pending OR r.dispatch_unconfirmed,
+		COALESCE(f.reason, ''), COALESCE(f.clear_submission, false), d.submission_id, d.portal_upload_id
 		FROM document_request_dispatches d JOIN document_requests r ON r.id = d.request_id
 		LEFT JOIN document_request_failures f ON f.request_id = d.request_id WHERE d.request_id = $1`, id).
-		Scan(&d.started, &d.base, &d.sentAt, &d.expires, &d.every, &d.most, &d.lookupReason, &d.archiveReason, &d.missing,
-			&raw, &state, &failure, &clearSubmission, &d.submissionID, &d.uploadID, &matter, &sender, &sealed)
+		Scan(&d.started, &d.attempted, &payload, &d.base, &d.sentAt, &d.expires, &d.every, &d.most, &d.lookupReason, &d.archiveReason,
+			&raw, &state, &pending, &failure, &clearSubmission, &d.submissionID, &d.uploadID)
 	if errors.Is(err, errNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
+	g, found, err := s.requestByID(ctx, id)
+	if err != nil || !found {
+		return err
+	}
 	switch {
-	case state != "sending" && state != "sent" && !(state == "error" && d.missing):
-		s.deleteDispatch(ctx, id)
+	case state == "voiding":
 		return nil
+	case state == "voided" && d.attempted && g.submissionID == "":
+		// A void can race with the arrival of an uncertain POST. Keep only
+		// the lookup until DocuSeal shows a submission we can archive.
 	case failure != "":
 		if err := s.applyDispatchFailure(ctx, id, failure, clearSubmission); err != nil {
 			return err
 		}
-		s.deleteDispatch(ctx, id)
+		s.deleteDispatch(ctx, id, false)
+		return nil
+	case docTerminal[state] && !pending, state == "processing_post_execution":
+		s.deleteDispatch(ctx, id, false)
 		return nil
 	case !d.started:
 		s.finishDispatchFailure(ctx, &d, "The request stopped before it could be sent.", false)
 		return nil
-	}
-	if state == "error" && d.missing {
-		// Earlier instances exposed a missing lookup as an error. Put it back into
-		// sending even if this worker cannot contact DocuSeal or authorize the sender.
-		if _, err := s.c.DB.ExecContext(ctx, `UPDATE document_requests SET state = 'sending', updated_at = $2
-			WHERE id = $1 AND `+dispatchWasMissing, id, s.now()); err != nil {
+	case state == "sending", state == "error":
+		if err := s.markDispatchPending(ctx, id); err != nil {
 			return err
 		}
 	}
-
+	var auth coreapi.Auth
+	if fresh.userID != "" && fresh.userID == g.SentBy && fresh.canEdit() {
+		auth = fresh.auth
+	}
 	var out sentRequestOutcome
 	if len(raw) > zero {
 		if err := json.Unmarshal(raw, &out); err != nil {
@@ -537,61 +629,66 @@ func (s *Server) reconcileRequestDispatch(ctx context.Context, id string, fresh 
 	if err != nil {
 		return err
 	}
+	if state == "voided" {
+		if sub.ID != "" {
+			if !sub.Archived {
+				if err := ds.Archive(ctx, sub.ID); err != nil && !adapters.DocuSealNotFound(err) {
+					return err
+				}
+			}
+			if err := s.setRequest(ctx, id, `docuseal_submission_id = $3`, sub.ID); err != nil {
+				return err
+			}
+			s.deleteDispatch(ctx, id, false)
+		}
+		return nil
+	}
 	if sub.ID == "" {
-		reason := firstNonEmpty(d.lookupReason, "Waiting for DocuSeal to confirm this request.")
-		return s.reportMissingSubmission(ctx, d, reason)
+		reason := firstNonEmpty(d.lookupReason, "No submission was found in DocuSeal.")
+		if err := s.reportMissingSubmission(ctx, d, reason); err != nil {
+			return err
+		}
+		if d.attempted || len(payload) == zero || auth.Context == "" {
+			return nil
+		}
+		if err := json.Unmarshal(payload, &d.payload); err != nil {
+			return err
+		}
+		if d.payload.Template != nil {
+			template, err := ds.TemplateDetail(ctx, d.payload.Template.TemplateID)
+			if err != nil {
+				return err
+			}
+			if d.payload.TemplateUpdatedAt == "" || template.UpdatedAt != d.payload.TemplateUpdatedAt {
+				return s.reportMissingSubmission(ctx, d, "The saved DocuSeal template version could not be confirmed. You can void this request and send it again.")
+			}
+		}
+		_, err := s.createDispatch(ctx, auth, st, &d, g, true, false)
+		return err
 	}
 	if sub.Archived {
 		s.finishDispatchFailure(ctx, &d, firstNonEmpty(d.archiveReason, "The DocuSeal submission was archived before the send finished."), false)
 		return nil
 	}
-
-	g := Request{ID: id, MatterID: matter, SentBy: sender}
 	if d.archiveReason != "" {
 		return s.archiveDispatch(ctx, st, &d, g, sub, d.archiveReason, true)
-	}
-	g, found, err := s.requestByID(ctx, id)
-	if err != nil || !found {
-		return err
 	}
 	if strings.EqualFold(sub.Status, "expired") {
 		_, err := s.requestViewAfterExpiry(ctx, &d, g, sub)
 		return err
 	}
-	auth, err := s.dispatchAuth(ctx, g, sealed, fresh)
-	if err != nil {
-		return err
-	}
 	if len(raw) > zero {
-		return s.applySentOutcome(ctx, auth, st, &d, out, sub)
+		err = s.applySentOutcome(ctx, auth, st, &d, out, sub)
+	} else {
+		_, err = s.finishDispatch(ctx, auth, st, &d, g, sub, true)
 	}
-	_, err = s.finishDispatch(ctx, auth, st, &d, g, sub, true)
+	if errors.Is(err, errDispatchNeedsSender) {
+		return nil
+	}
 	return err
 }
 
-func (s *Server) dispatchAuth(ctx context.Context, g Request, sealed string, fresh actor) (coreapi.Auth, error) {
-	if fresh.userID != "" && fresh.userID == g.SentBy && fresh.canEdit() && fresh.auth.Context != "" {
-		token, _ := s.openLink("sender context:"+g.ID, sealed)
-		if token != fresh.auth.Context {
-			sealed, err := s.sealLink("sender context:"+g.ID, fresh.auth.Context)
-			if err != nil {
-				return coreapi.Auth{}, err
-			}
-			if _, err := s.c.DB.ExecContext(ctx, `UPDATE document_requests SET sender_context_sealed = $2 WHERE id = $1`,
-				g.ID, sealed); err != nil {
-				return coreapi.Auth{}, err
-			}
-		}
-		return fresh.auth, nil
-	}
-	token, err := s.openLink("sender context:"+g.ID, sealed)
-	if err != nil || token == "" {
-		return coreapi.Auth{}, errors.New("the sender's authorization for this dispatch is unavailable")
-	}
-	auth := coreapi.Viewer(token)
-	_, err = s.core.GetMatter(ctx, auth, g.MatterID)
-	return auth, err
-}
+var errDispatchNeedsSender = errors.New("the sender's authorization for this dispatch is unavailable")
 
 func (s *Server) runRequestRecovery(ctx context.Context) {
 	for delay := requestWriteBackoff; ctx.Err() == nil; delay = min(delay*two, requestReleaseMaxBackoff) {

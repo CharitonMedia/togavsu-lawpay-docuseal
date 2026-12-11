@@ -23,9 +23,6 @@ CREATE TABLE document_request_failures (
 
 -- A request ID is also its dispatch attempt and identifies the first DocuSeal submitter.
 ALTER TABLE document_requests ADD COLUMN dispatch_unconfirmed BOOLEAN NOT NULL DEFAULT false;
--- Keep the viewer's context sealed so recovery can publish with the same principal.
-ALTER TABLE document_requests ADD COLUMN sender_context_sealed TEXT;
-
 ALTER TABLE contract_requests ADD COLUMN document_request_id TEXT;
 ALTER TABLE contract_requests ADD CONSTRAINT contract_requests_document_request_fk
   FOREIGN KEY (document_request_id) REFERENCES document_requests (id) ON DELETE RESTRICT;

@@ -506,7 +506,7 @@ func (s *Server) sendDocPost(ctx context.Context, v viewer, r *http.Request) (st
 		}
 		msg := "This was already sent. Nothing went out again."
 		switch g.State {
-		case "sending":
+		case "sending", "pending":
 			msg = "This send is still pending."
 		case "error":
 			msg = "This send failed. Open the request for details."
@@ -539,7 +539,7 @@ func (s *Server) sentResult(ctx context.Context, v viewer, g Request, msg string
 		lines = append(lines, line{Name: names[sg.ID], Role: sg.Role, Ways: waysLabel(sg.DeliverBy), Status: signerLabel(sg), Note: sg.DeliveryNote})
 	}
 	again := ""
-	if g.State != "sending" {
+	if g.State != "sending" && g.State != "pending" {
 		again = "sign" + q(v)
 	}
 	return "sent", data{"Title": "Send for signature", "Message": msg, "Request": g, "Lines": lines,
@@ -955,7 +955,7 @@ func dateOf(t *time.Time) string {
 // requestStatuses are the status filter's choices.
 var requestStatuses = []choice{{Value: "", Label: "Any status"}, {Value: "sent", Label: "Awaiting signatures"},
 	{Value: "partially_signed", Label: "Partly signed"}, {Value: "completed", Label: "Completed"}, {Value: "declined", Label: "Declined"},
-	{Value: "expired", Label: "Expired"}, {Value: "voided", Label: "Voided"}, {Value: "error", Label: "Error"}}
+	{Value: "pending", Label: "Send pending"}, {Value: "expired", Label: "Expired"}, {Value: "voided", Label: "Voided"}, {Value: "error", Label: "Error"}}
 
 func (s *Server) requestsPage(ctx context.Context, v viewer, r *http.Request) (string, data, error) {
 	if id := r.FormValue("request_id"); id != "" {
@@ -1041,7 +1041,7 @@ func (s *Server) requestScreen(ctx context.Context, v viewer, id, voidErr, reaso
 		}
 	}
 	return "request", data{"Title": g.Title, "Request": g, "MatterName": matterName, "Signers": signers, "Files": files,
-		"CanVoid": open, "VoidError": voidErr, "Reason": reason, "Sent": dateOf(g.SentAt), "Expires": dateOf(g.ExpiresAt),
+		"CanVoid": open || (g.Kind == "document" && g.State == "pending" && v.canEdit()), "VoidError": voidErr, "Reason": reason, "Sent": dateOf(g.SentAt), "Expires": dateOf(g.ExpiresAt),
 		"Completed": dateOf(g.CompletedAt), "Order": map[string]string{orderInOrder: "In order", orderAllAtOnce: "All at once"}[g.Order],
 		"FeeAgreement": g.Kind == "fee_agreement", "Back": "requests" + q(v)}, nil
 }

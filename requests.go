@@ -345,13 +345,37 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, claim *
 		}
 	}
 	now := s.now()
-	sealedContext, err := s.sealLink("sender context:"+id, a.auth.Context)
-	if err != nil {
-		return Request{}, err
-	}
 	dispatch := requestDispatch{id: id, base: strings.TrimRight(st.DocuSealBase, "/"), sentAt: now, every: every, most: most}
 	if expireDays > zero {
 		dispatch.expires = sql.NullTime{Time: now.AddDate(zero, zero, expireDays), Valid: true}
+	}
+	// DocuSeal enforces preserved order when each signer has a distinct turn.
+	dsOrder := "random"
+	if order == orderInOrder && distinctOrders(signers) {
+		dsOrder = "preserved"
+	}
+	sorted := append([]resolvedSigner(nil), signers...)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Order < sorted[j].Order })
+	var subs []adapters.SubmitterRequest
+	var shareExecuted bool
+	for _, sg := range sorted {
+		sr := adapters.SubmitterRequest{Role: sg.Role, Name: sg.name, Email: sg.email, Phone: sg.phone}
+		for _, fm := range tm.FieldMap {
+			if v, ok := values[fm.Token]; ok && v != "" && fieldRole(tpl, fm.Field, sorted) == sg.Role {
+				sr.Fields = append(sr.Fields, adapters.Field{Name: fm.Field, Value: v})
+			}
+		}
+		subs = append(subs, sr)
+		shareExecuted = shareExecuted || sharesWithSigner(sg.ContactID, sg.kind, sg.DeliverBy)
+	}
+	subs[zero].ExternalID = dispatch.externalID()
+	if source == "template" {
+		dispatch.payload.Template = &adapters.SubmissionRequest{TemplateID: tm.DocuSealTemplateID,
+			ExpireAt: dispatch.expires.Time, Submitters: subs, Order: dsOrder}
+		dispatch.payload.TemplateUpdatedAt = tpl.UpdatedAt
+	} else {
+		dispatch.payload.PDF = &adapters.PDFRequest{Name: title, File: pdf, Fields: placed,
+			Submitters: subs, ExpireAt: dispatch.expires.Time, Order: dsOrder}
 	}
 	dispatch.lock, err = s.tryLockDispatch(ctx, id)
 	if err != nil {
@@ -378,9 +402,9 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, claim *
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO document_requests (id, matter_id, state, title, file_id, file_version_id, source, docuseal_template_id,
-		order_mode, message_subject, message_body, sent_by, consumer_module, consumer_request_id, last_action_by, created_at, updated_at, sender_context_sealed)
+		order_mode, message_subject, message_body, sent_by, consumer_module, consumer_request_id, last_action_by, created_at, updated_at, share_executed_with_client)
 		VALUES ($1, $2, 'sending', $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $11, $14, $14, $15)`,
-		id, in.MatterID, title, nullable(file.ID), version, source, tplID, order, subject, body, a.userID, a.consumer, a.requestID, now, sealedContext); err != nil {
+		id, in.MatterID, title, nullable(file.ID), version, source, tplID, order, subject, body, a.userID, a.consumer, a.requestID, now, shareExecuted); err != nil {
 		return Request{}, err
 	}
 	requestSigners := make([]RequestSigner, len(signers))
@@ -440,41 +464,31 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, claim *
 	if fileLock != nil {
 		discardRequestConnection(fileLock)
 	}
-	// Only this attempt can acquire permission to issue the create. A retry or
-	// recovery only observes the external ID, even when the UPDATE's reply is lost.
 	allowed, err := dispatch.start(bg, s.c.DB)
 	if err != nil || !allowed {
+		_ = s.markDispatchPending(bg, id)
 		return Request{}, pendingRequest(id, claim != nil)
 	}
-	ds := s.docuseal(st)
-	// DocuSeal's preserved order makes each submitter wait for the one before; with two
-	// signers on the same turn the module's own link timing keeps the order instead.
-	dsOrder := "random"
-	if order == orderInOrder && distinctOrders(signers) {
-		dsOrder = "preserved"
-	}
-	// DocuSeal's preserved order is the submitters' order, so they go by signing order.
-	sorted := append([]resolvedSigner(nil), signers...)
-	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Order < sorted[j].Order })
-	var subs []adapters.SubmitterRequest
-	for _, sg := range sorted {
-		sr := adapters.SubmitterRequest{Role: sg.Role, Name: sg.name, Email: sg.email, Phone: sg.phone}
-		for _, fm := range tm.FieldMap {
-			if v, ok := values[fm.Token]; ok && v != "" && fieldRole(tpl, fm.Field, sorted) == sg.Role {
-				sr.Fields = append(sr.Fields, adapters.Field{Name: fm.Field, Value: v})
-			}
+	g := Request{ID: id, MatterID: in.MatterID, Title: title, SentBy: a.userID, Signers: requestSigners}
+	result, err := s.createDispatch(bg, a.auth, st, &dispatch, g, claim != nil || a.formKey != "" || a.consumer != "", claim != nil)
+	if err != nil {
+		_ = s.markDispatchPending(bg, id)
+		var ae *appError
+		if !errors.As(err, &ae) {
+			s.c.Logf("lawpay-docuseal: finishing request %s: %v", id, err)
+			return Request{}, pendingRequest(id, claim != nil)
 		}
-		subs = append(subs, sr)
 	}
-	subs[zero].ExternalID = dispatch.externalID()
-	var sub adapters.Submission
-	if source == "template" {
-		sub, err = ds.CreateSubmission(bg, adapters.SubmissionRequest{TemplateID: tm.DocuSealTemplateID,
-			ExpireAt: dispatch.expires.Time, Submitters: subs, Order: dsOrder})
-	} else {
-		sub, err = ds.CreateFromPDF(bg, adapters.PDFRequest{Name: title, File: pdf, Fields: placed,
-			Submitters: subs, ExpireAt: dispatch.expires.Time, Order: dsOrder})
+	return result, err
+}
+
+func (s *Server) createDispatch(ctx context.Context, auth coreapi.Auth, st Settings, dispatch *requestDispatch,
+	g Request, keepArchived, keyed bool) (Request, error) {
+	if err := dispatch.markCreateAttempted(ctx); err != nil {
+		return Request{}, err
 	}
+	sub, err := dispatch.create(ctx, s.docuseal(st))
+
 	if err != nil || sub.ID == "" {
 		if err == nil {
 			err = errors.New("DocuSeal returned no submission ID")
@@ -483,22 +497,16 @@ func (s *Server) sendRequest(ctx context.Context, a actor, in SendInput, claim *
 		var refusal *adapters.DocuSealError
 		if errors.As(err, &refusal) && refusal.HTTPStatus >= http.StatusBadRequest && refusal.HTTPStatus < http.StatusInternalServerError &&
 			refusal.HTTPStatus != http.StatusRequestTimeout && refusal.HTTPStatus != http.StatusTooManyRequests {
-			s.finishDispatchFailure(bg, &dispatch, "DocuSeal refused the request: "+message, false)
+			s.finishDispatchFailure(ctx, dispatch, "DocuSeal refused the request: "+message, false)
 		} else {
-			s.rememberDispatchLookupFailure(bg, &dispatch, "DocuSeal did not confirm the request: "+message)
-			pending := pendingRequest(id, claim != nil)
+			s.rememberDispatchLookupFailure(ctx, dispatch, "DocuSeal did not confirm the request: "+message)
+			pending := pendingRequest(dispatch.id, keyed)
 			pending.Status, pending.Code, pending.RetryAfter = http.StatusBadGateway, "docuseal_failed", ""
 			return Request{}, pending
 		}
 		return Request{}, fail(http.StatusBadGateway, "docuseal_failed", "DocuSeal couldn't create the signing: "+message)
 	}
-	g := Request{ID: id, MatterID: in.MatterID, Title: title, SentBy: a.userID, Signers: requestSigners}
-	result, err := s.finishDispatch(bg, a.auth, st, &dispatch, g, sub, claim != nil || a.formKey != "" || a.consumer != "")
-	if err != nil && asAppError(err).Code != "send_failed" {
-		s.c.Logf("lawpay-docuseal: finishing request %s: %v", id, err)
-		return Request{}, pendingRequest(id, claim != nil)
-	}
-	return result, err
+	return s.finishDispatch(ctx, auth, st, dispatch, g, sub, keepArchived)
 }
 
 func (a actor) linkRequest(ctx context.Context, tx *sql.Tx, id string) error {
@@ -609,7 +617,11 @@ func fill(text, document, firm string) string {
 // copy was shared for the portal. A request sent before texts opened in the portal may
 // have a text signer with no shared copy; that signer has no portal page.
 func portalSigner(g Request, sg RequestSigner) bool {
-	return sg.ContactID != "" && sg.Kind == kindClient && signsInPortal(sg.DeliverBy) && g.SentFileID != ""
+	return g.SentFileID != "" && sharesWithSigner(sg.ContactID, sg.Kind, sg.DeliverBy)
+}
+
+func sharesWithSigner(contact, kind string, ways []string) bool {
+	return contact != "" && kind == kindClient && signsInPortal(ways)
 }
 
 // signsInPortal reports whether a contact signer with these ways signs in the client
@@ -1366,6 +1378,7 @@ type Request struct {
 
 	submissionID, subject, body, consumer string
 	reminderEvery, reminderMax            int
+	dispatchUnconfirmed                   bool
 }
 
 // RequestSigner is one signer of a request.
@@ -1391,14 +1404,17 @@ type RequestSigner struct {
 }
 
 const requestCols = `g.id, g.kind, g.title, g.matter_id, COALESCE(g.file_id, ''), COALESCE(g.fee_agreement_id, ''), g.source, g.docuseal_template_id,
-	g.order_mode, CASE WHEN f.request_id IS NOT NULL THEN 'error' ELSE g.state END,
+	g.order_mode, CASE WHEN f.request_id IS NOT NULL THEN 'error'
+		WHEN g.state = 'error' AND (d.dispatch_pending OR d.dispatch_unconfirmed) THEN 'pending' ELSE g.state END,
 	g.sent_at, g.expires_at, g.executed_at, COALESCE(g.executed_file_id, ''), COALESCE(g.audit_file_id, ''),
-	COALESCE(g.sent_file_id, ''), g.void_reason, COALESCE(f.reason, g.last_error), g.sent_by,
+	COALESCE(g.sent_file_id, ''), g.void_reason, COALESCE(f.reason, g.last_error), g.sent_by, COALESCE(d.dispatch_unconfirmed, false),
 	CASE WHEN f.clear_submission THEN '' ELSE COALESCE(g.docuseal_submission_id, '') END, g.message_subject,
 	g.message_body, g.consumer_module, g.reminder_every, g.reminder_max`
 
-const requestFrom = ` FROM all_requests g LEFT JOIN document_request_failures f
-	ON f.request_id = g.id AND g.kind = 'document' AND g.state IN ('sending', 'sent')`
+const requestFrom = ` FROM all_requests g LEFT JOIN document_requests d ON d.id = g.id AND g.kind = 'document'
+	LEFT JOIN document_request_failures f
+	ON f.request_id = g.id AND g.kind = 'document'
+	AND (g.state IN ('sending', 'sent') OR (g.state = 'error' AND (d.dispatch_pending OR d.dispatch_unconfirmed)))`
 
 func tp(n sql.NullTime) *time.Time {
 	if !n.Valid {
@@ -1413,7 +1429,7 @@ func scanRequest(r scanner) (Request, error) {
 	var tpl sql.NullInt64
 	var sent, exp, done sql.NullTime
 	err := r.Scan(&g.ID, &g.Kind, &g.Title, &g.MatterID, &g.FileID, &g.FeeAgreementID, &g.Source, &tpl, &g.Order, &g.State, &sent, &exp,
-		&done, &g.ExecutedFileID, &g.AuditFileID, &g.SentFileID, &g.VoidReason, &g.LastError, &g.SentBy, &g.submissionID, &g.subject,
+		&done, &g.ExecutedFileID, &g.AuditFileID, &g.SentFileID, &g.VoidReason, &g.LastError, &g.SentBy, &g.dispatchUnconfirmed, &g.submissionID, &g.subject,
 		&g.body, &g.consumer, &g.reminderEvery, &g.reminderMax)
 	if tpl.Valid {
 		g.DocuSealTemplateID = &tpl.Int64
@@ -1512,6 +1528,8 @@ func requestStatus(g Request) (string, string) {
 		return "voided", "Voided"
 	case "sending":
 		return "sending", "Sending"
+	case "pending":
+		return "pending", "Send pending"
 	case "error":
 		return "error", "Error"
 	case "client_signed":
@@ -1588,12 +1606,13 @@ func (s *Server) GetRequest(ctx context.Context, a actor, id string) (Request, e
 	if _, err := s.core.GetMatter(ctx, a.auth, g.MatterID); err != nil {
 		return Request{}, notFoundAs(err)
 	}
-	if g.Kind == "document" && (g.State == "sending" || g.State == "error" || g.State == "sent") {
+	if g.Kind == "document" && (g.State == "sending" || g.State == "pending" || g.State == "error" || g.State == "sent") {
 		if err := s.reconcileRequestDispatch(ctx, id, a); err != nil {
 			s.c.Logf("lawpay-docuseal: recovering request %s: %v", id, err)
-			return g, nil
 		}
-		return s.requestView(ctx, id)
+		if current, err := s.requestView(ctx, id); err == nil {
+			g = current
+		}
 	}
 	return g, nil
 }
@@ -1616,33 +1635,91 @@ func (s *Server) VoidRequest(ctx context.Context, a actor, id, reason string) (R
 	if reason == "" {
 		return Request{}, invalidInput("validation_failed", "Give a reason.", "reason")
 	}
-	g, err := s.GetRequest(ctx, a, id)
+	g, err := s.requestView(ctx, id)
 	if err != nil {
 		return Request{}, err
+	}
+	if _, err := s.core.GetMatter(ctx, a.auth, g.MatterID); err != nil {
+		return Request{}, notFoundAs(err)
 	}
 	if g.Kind != "document" {
 		return Request{}, fail(http.StatusConflict, "fee_agreement", "Void a fee agreement from its panel.")
 	}
+	busy := fail(http.StatusConflict, "not_voidable", "The request is being updated. Try voiding it again.")
+	// A pending dispatch can still create a submission. Hold its lock while
+	// checking for the submission and cancelling the create.
+	if g.State == "pending" {
+		lock, err := s.tryLockDispatch(ctx, id)
+		if err != nil {
+			return Request{}, err
+		}
+		if lock == nil {
+			return Request{}, busy
+		}
+		defer discardRequestConnection(lock)
+		g, err = s.requestView(ctx, id)
+		if err != nil {
+			return Request{}, err
+		}
+	}
 	if g.Status == "completed" {
 		return Request{}, fail(http.StatusConflict, "already_completed", "Everyone has signed, so it can't be voided.")
 	}
+	// An open request can be voided as soon as the sent update commits.
+	// Serialize with invitation delivery, including unfinished first links.
+	invitations, err := s.tryRequestLock(ctx, invitationLock, id)
+	if err != nil {
+		return Request{}, err
+	}
+	if invitations == nil {
+		return Request{}, busy
+	}
+	defer discardRequestConnection(invitations)
+	submission := g.submissionID
+	if g.State == "pending" {
+		var base string
+		err := s.c.DB.QueryRowContext(ctx, `SELECT submission_id, docuseal_base_url FROM document_request_dispatches WHERE request_id = $1`, id).
+			Scan(&submission, &base)
+		if err != nil {
+			return Request{}, err
+		}
+		if base != strings.TrimRight(st.DocuSealBase, "/") {
+			return Request{}, errNoDocuSeal
+		}
+		if submission == "" && g.dispatchUnconfirmed {
+			sub, err := s.docuseal(st).FindSubmission(ctx, ID+":"+id)
+			if err != nil {
+				return Request{}, err
+			}
+			if sub.Completed() {
+				return Request{}, fail(http.StatusConflict, "already_completed", "Everyone has signed, so it can't be voided.")
+			}
+			submission = sub.ID
+		}
+	}
 	res, err := s.c.DB.ExecContext(ctx, `UPDATE document_requests SET state = 'voiding', prior_state = state, void_reason = $2, last_action_by = $3, updated_at = $4
-		WHERE id = $1 AND state = 'sent' AND NOT EXISTS (SELECT 1 FROM document_request_failures WHERE request_id = $1)`,
-		id, reason, a.userID, s.now())
+		WHERE id = $1 AND (state = 'sent' OR ((`+dispatchIsPending+`) AND ($5 <> '' OR dispatch_unconfirmed)))
+		AND NOT EXISTS (SELECT 1 FROM document_request_failures WHERE request_id = $1)`,
+		id, reason, a.userID, s.now(), submission)
 	if err != nil {
 		return Request{}, err
 	}
 	if n, _ := res.RowsAffected(); n == noRows {
-		return Request{}, fail(http.StatusConflict, "not_voidable", "Only an open request can be voided.")
+		return Request{}, fail(http.StatusConflict, "not_voidable", "Only an open request or a confirmed pending send can be voided.")
 	}
 	bg := context.WithoutCancel(ctx)
-	if err := s.docuseal(st).Archive(bg, g.submissionID); err != nil && !adapters.DocuSealNotFound(err) {
-		_ = s.setRequest(bg, id, `state = prior_state, last_error = $3`, "DocuSeal couldn't archive the submission: "+docusealMessage(err))
-		return Request{}, fail(http.StatusBadGateway, "docuseal_failed", "DocuSeal couldn't void the request. Try again.")
+	if submission != "" {
+		if err := s.docuseal(st).Archive(bg, submission); err != nil && !adapters.DocuSealNotFound(err) {
+			_ = s.setRequest(bg, id, `state = prior_state, last_error = $3`, "DocuSeal couldn't archive the submission: "+docusealMessage(err))
+			return Request{}, fail(http.StatusBadGateway, "docuseal_failed", "DocuSeal couldn't void the request. Try again.")
+		}
 	}
-	if err := s.setRequest(bg, id, `state = 'voided', voided_at = $3`, s.now()); err != nil {
+	if err := s.setRequest(bg, id, `state = 'voided', voided_at = $3, last_error = '', dispatch_pending = false, dispatch_unconfirmed = false,
+		docuseal_submission_id = COALESCE(NULLIF($4, ''), docuseal_submission_id)`, s.now(), submission); err != nil {
 		return Request{}, err
 	}
+	s.deleteDispatch(bg, id, false)
+
 	s.stopSigners(bg, id, "voided")
 	s.event(bg, a.auth, "signature.voided", "signature_request", id, g.MatterID, g.Title+" voided: "+reason, false)
 	s.contractEvent(bg, g, "signature.voided", "", map[string]any{"reason": reason})

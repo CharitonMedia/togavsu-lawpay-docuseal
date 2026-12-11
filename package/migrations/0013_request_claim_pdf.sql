@@ -14,3 +14,20 @@ CREATE TABLE request_pdf_cleanups (
   contact_id TEXT NOT NULL,
   folder_id TEXT NOT NULL
 );
+
+-- Older dispatches may have used a viewer context. Clear it on upgrade.
+ALTER TABLE document_requests DROP COLUMN IF EXISTS sender_context_sealed;
+-- Keep a recoverable dispatch distinct from a final error using the existing states.
+ALTER TABLE document_requests ADD COLUMN dispatch_pending BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE document_requests ADD COLUMN share_executed_with_client BOOLEAN NOT NULL DEFAULT false;
+-- A publication retry must send the same upload ID to Core.
+ALTER TABLE document_requests ADD COLUMN executed_upload_id TEXT;
+ALTER TABLE document_requests ADD COLUMN audit_upload_id TEXT;
+
+-- A NULL marker belongs to the earlier schema. Started rows from that
+-- schema may already have made their POST.
+ALTER TABLE document_request_dispatches ADD COLUMN create_attempted BOOLEAN;
+ALTER TABLE document_request_dispatches ADD COLUMN create_payload JSONB;
+
+CREATE INDEX document_requests_contract_key ON document_requests (consumer_module, consumer_request_id)
+  WHERE consumer_module <> '';
