@@ -54,6 +54,7 @@ type Call struct {
 // ServerSubmitter is one submitter as the fake keeps it.
 type ServerSubmitter struct {
 	ID, Role, Name, Email, Phone, Status, Slug string
+	ExternalID                                 string
 	Values                                     map[string]string
 	CompletedAt                                time.Time
 }
@@ -178,6 +179,18 @@ func (f *DocuSealServer) serve(w http.ResponseWriter, r *http.Request) {
 		f.createFromTemplate(w, body, host)
 	case r.Method == http.MethodPost && r.URL.Path == "/api/submissions/pdf":
 		f.createFromPDF(w, body, host)
+	case r.Method == http.MethodGet && r.URL.Path == "/api/submitters":
+		out := []map[string]any{}
+		if externalID := r.URL.Query().Get("external_id"); externalID != "" {
+			for _, s := range f.subs {
+				for _, sub := range s.Submitters {
+					if sub.ExternalID == externalID {
+						out = append(out, s.submitterJSON(sub, host))
+					}
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"data": out})
 	case r.Method == http.MethodGet && len(parts) == three && parts[one] == "submissions":
 		s, ok := f.subs[parts[two]]
 		if !ok {
@@ -314,7 +327,7 @@ func (f *DocuSealServer) submitters(body map[string]any, roles []string) ([]*Ser
 		}
 		id := f.next()
 		sub := &ServerSubmitter{ID: id, Role: role, Name: str(m, "name"), Email: str(m, "email"), Phone: str(m, "phone"), Status: "awaiting",
-			Slug: "slug" + id, Values: map[string]string{}}
+			Slug: "slug" + id, ExternalID: str(m, "external_id"), Values: map[string]string{}}
 		fields, _ := m["fields"].([]any)
 		for _, fv := range fields {
 			fm, _ := fv.(map[string]any)
@@ -434,7 +447,7 @@ func (s *serverSub) docKind() string {
 
 func (s *serverSub) submitterJSON(sub *ServerSubmitter, host string) map[string]any {
 	out := map[string]any{"id": json.Number(sub.ID), "submission_id": json.Number(s.ID), "uuid": "uuid-" + sub.ID, "email": sub.Email,
-		"slug": sub.Slug, "status": sub.Status, "role": sub.Role, "name": sub.Name, "embed_src": host + "/s/" + sub.Slug}
+		"slug": sub.Slug, "status": sub.Status, "role": sub.Role, "name": sub.Name, "embed_src": host + "/s/" + sub.Slug, "external_id": sub.ExternalID}
 	if !sub.CompletedAt.IsZero() {
 		out["completed_at"] = sub.CompletedAt.UTC().Format(time.RFC3339)
 	}

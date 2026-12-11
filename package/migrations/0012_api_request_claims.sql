@@ -20,3 +20,19 @@ CREATE TABLE document_request_failures (
   reason TEXT NOT NULL,
   clear_submission BOOLEAN NOT NULL
 );
+
+-- A request ID is also its dispatch attempt and identifies the first DocuSeal submitter.
+ALTER TABLE document_requests ADD COLUMN dispatch_unconfirmed BOOLEAN NOT NULL DEFAULT false;
+
+CREATE TABLE document_request_dispatches (
+  request_id TEXT PRIMARY KEY REFERENCES document_requests (id) ON DELETE RESTRICT,
+  started BOOLEAN NOT NULL DEFAULT false,
+  docuseal_base_url TEXT NOT NULL,
+  sent_at TIMESTAMPTZ NOT NULL,
+  expires_at TIMESTAMPTZ,
+  reminder_every INTEGER NOT NULL,
+  reminder_max INTEGER NOT NULL,
+  lookup_reason TEXT NOT NULL DEFAULT '',
+  archive_reason TEXT NOT NULL DEFAULT '',
+  sent_outcome JSONB
+);

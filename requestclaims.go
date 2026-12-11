@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/CharitonMedia/togavsu-lawpay-docuseal/internal/coreapi"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 const requestOwnerLock = "lawpay-docuseal request owner"
@@ -28,8 +30,74 @@ func requestLockID(namespace, id string) int64 {
 
 // StartRequestClaims reserves the advisory lock before serving requests.
 func (s *Server) StartRequestClaims(ctx context.Context) error {
-	_, err := s.requestOwnerSession(ctx)
-	return err
+	if _, err := s.requestOwnerSession(ctx); err != nil {
+		return err
+	}
+	s.requestOwnerMu.Lock()
+	defer s.requestOwnerMu.Unlock()
+	if s.requestRecoveryCancel == nil {
+		recovery, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		s.requestRecoveryCancel, s.requestRecoveryDone = cancel, done
+		go func() {
+			defer close(done)
+			s.runRequestRecovery(recovery)
+		}()
+	}
+	return nil
+}
+
+// Advisory locks need session affinity without holding a connection in the request pool.
+func (s *Server) requestLockConnection(ctx context.Context) (*sql.Conn, error) {
+	pool, err := s.requestLockPool(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return pool.Conn(ctx)
+}
+
+func (s *Server) requestLockPool(ctx context.Context) (*sql.DB, error) {
+	s.requestLockMu.Lock()
+	defer s.requestLockMu.Unlock()
+	if s.requestLockDB == nil {
+		connector := s.c.RequestLockConnector
+		if connector == nil {
+			conn, err := s.c.DB.Conn(ctx)
+			if err != nil {
+				return nil, err
+			}
+			defer func() { _ = conn.Close() }()
+			if err := conn.Raw(func(raw any) error {
+				pg, ok := raw.(interface{ Conn() *pgx.Conn })
+				if !ok {
+					return errors.New("request locks require a pgx connection")
+				}
+				connector = stdlib.GetConnector(*pg.Conn().Config())
+				return nil
+			}); err != nil {
+				return nil, err
+			}
+		}
+		s.requestLockDB = sql.OpenDB(connector)
+		s.requestLockDB.SetMaxIdleConns(zero)
+	}
+	return s.requestLockDB, nil
+}
+
+func (s *Server) lockRequestFile(ctx context.Context, file string, shared bool) (*sql.Conn, error) {
+	conn, err := s.requestLockConnection(ctx)
+	if err != nil {
+		return nil, err
+	}
+	query := `SELECT pg_advisory_lock($1)`
+	if shared {
+		query = `SELECT pg_advisory_lock_shared($1)`
+	}
+	if _, err := conn.ExecContext(ctx, query, requestLockID("lawpay-docuseal request file", file)); err != nil {
+		discardRequestConnection(conn)
+		return nil, err
+	}
+	return conn, nil
 }
 
 func (s *Server) requestOwnerSession(ctx context.Context) (*requestClaimOwner, error) {
@@ -43,7 +111,7 @@ func (s *Server) requestOwnerSession(ctx context.Context) (*requestClaimOwner, e
 		s.requestOwner = nil
 	}
 
-	conn, err := s.c.DB.Conn(ctx)
+	conn, err := s.requestLockConnection(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -63,14 +131,24 @@ func (s *Server) requestOwnerSession(ctx context.Context) (*requestClaimOwner, e
 	return owner, nil
 }
 
-// CloseRequestClaims saves pending releases before giving up the advisory lock.
+// CloseRequestClaims saves pending writes before releasing the advisory lock.
 func (s *Server) CloseRequestClaims() {
+	if s.requestRecoveryCancel != nil {
+		s.requestRecoveryCancel()
+		<-s.requestRecoveryDone
+	}
+	s.requestWrites.Wait()
 	s.requestOwnerMu.Lock()
 	defer s.requestOwnerMu.Unlock()
-	s.requestReleases.Wait()
 	if s.requestOwner != nil {
 		discardRequestConnection(s.requestOwner.conn)
 		s.requestOwner = nil
+	}
+	s.requestLockMu.Lock()
+	defer s.requestLockMu.Unlock()
+	if s.requestLockDB != nil {
+		_ = s.requestLockDB.Close()
+		s.requestLockDB = nil
 	}
 }
 
@@ -121,7 +199,8 @@ type requestClaim struct {
 type requestClaimRow struct {
 	owner, id, requestID, fingerprint string
 	pdf                               requestPDF
-	reclaimable, hasPDFCleanup        bool
+	pdfAttempt                        string
+	reclaimable                       bool
 }
 
 type requestPDF struct {
@@ -144,7 +223,7 @@ var (
 
 func (s *Server) sendKeyedRequest(ctx context.Context, a actor, in SendInput, key apiRequestKey) (Request, error) {
 	linked, err := key.readLinked(ctx, s.c.DB.QueryRowContext)
-	if err == nil && (!linked.hasPDFCleanup || linked.fingerprint != key.fingerprint) {
+	if err == nil {
 		return s.replayRequest(ctx, a, key, linked)
 	}
 	if err != nil && !errors.Is(err, errNoRows) {
@@ -165,7 +244,7 @@ func (s *Server) sendKeyedRequest(ctx context.Context, a actor, in SendInput, ke
 	row, commitErr, err := s.acquireRequestClaim(ctx, &claim)
 	if commitErr != nil {
 		s.c.Logf("lawpay-docuseal: committing retry key claim: %v", commitErr)
-		// Reuse the attempt ID so its own committed claim can be recognized.
+		// Reuse the attempt ID so we can recognize a committed claim.
 		row, commitErr, err = s.acquireRequestClaim(cleanup, &claim)
 		if commitErr != nil {
 			s.c.Logf("lawpay-docuseal: retrying retry key claim commit: %v", commitErr)
@@ -190,19 +269,12 @@ func (s *Server) sendKeyedRequest(ctx context.Context, a actor, in SendInput, ke
 
 	if row.pdf.id != "" {
 		if err := s.cleanRequestPDF(cleanup, a, row.pdf); err != nil {
+			s.queueRequestPDFCleanup(cleanup, row.pdfAttempt, row.pdf)
 			return Request{}, err
 		}
-		if row.requestID == "" {
-			if err := s.recordRequestPDF(cleanup, &claim); err != nil {
-				return Request{}, err
-			}
+		if err := s.recordRequestPDF(cleanup, &claim); err != nil {
+			return Request{}, err
 		}
-	}
-	if row.requestID != "" {
-		if err := s.deleteRequestClaim(cleanup, &claim); err != nil {
-			s.c.Logf("lawpay-docuseal: deleting finished retry key claim: %v", err)
-		}
-		return s.replayRequest(ctx, a, key, row)
 	}
 	defer func() {
 		if !claim.ready {
@@ -249,15 +321,14 @@ func (claim *requestClaim) heldBy(row requestClaimRow) bool {
 
 func (key apiRequestKey) readLinked(ctx context.Context, query func(context.Context, string, ...any) *sql.Row) (requestClaimRow, error) {
 	var row requestClaimRow
-	err := query(ctx, `SELECT fingerprint, request_id, EXISTS (
-		SELECT 1 FROM api_request_claims WHERE user_id = $1 AND key_sha256 = $2 AND converted_document_id <> ''
-	) FROM api_request_keys WHERE user_id = $1 AND key_sha256 = $2`,
-		key.userID, key.digest).Scan(&row.fingerprint, &row.requestID, &row.hasPDFCleanup)
+	err := query(ctx, `SELECT fingerprint, request_id FROM api_request_keys WHERE user_id = $1 AND key_sha256 = $2`,
+		key.userID, key.digest).Scan(&row.fingerprint, &row.requestID)
 	return row, err
 }
 
 const requestPDFColumns = `COALESCE(converted_document_id, ''), COALESCE(converted_document_version_id, ''),
-	COALESCE(converted_document_matter_id, ''), COALESCE(converted_document_contact_id, ''), COALESCE(converted_document_folder_id, '')`
+	COALESCE(converted_document_matter_id, ''), COALESCE(converted_document_contact_id, ''), COALESCE(converted_document_folder_id, ''),
+	COALESCE(converted_document_attempt_id, claim_id)`
 
 func (key apiRequestKey) readClaim(ctx context.Context, tx *sql.Tx, lock bool) (requestClaimRow, error) {
 	query := `SELECT claim_owner, claim_id, fingerprint, reclaimable, ` + requestPDFColumns +
@@ -268,7 +339,7 @@ func (key apiRequestKey) readClaim(ctx context.Context, tx *sql.Tx, lock bool) (
 	var row requestClaimRow
 	err := tx.QueryRowContext(ctx, query, key.userID, key.digest).
 		Scan(&row.owner, &row.id, &row.fingerprint, &row.reclaimable,
-			&row.pdf.id, &row.pdf.version, &row.pdf.matter, &row.pdf.contact, &row.pdf.folder)
+			&row.pdf.id, &row.pdf.version, &row.pdf.matter, &row.pdf.contact, &row.pdf.folder, &row.pdfAttempt)
 	return row, err
 }
 
@@ -299,28 +370,16 @@ func (s *Server) acquireRequestClaimTx(ctx context.Context, claim *requestClaim,
 		// in one transaction, and an older version may write a key during preparation.
 		linked, err := key.readLinked(ctx, tx.QueryRowContext)
 		if !errors.Is(err, errNoRows) {
-			if err != nil || !linked.hasPDFCleanup || linked.fingerprint != key.fingerprint {
-				return linked, nil, err
-			}
-			if missing || row.pdf.id == "" {
-				// A cleanup record appeared between the two reads.
-				continue
-			}
+			return linked, nil, err
 		}
 		if !missing {
-			if linked.requestID == "" && row.fingerprint != key.fingerprint {
+			if row.fingerprint != key.fingerprint {
 				return row, nil, errRequestKeyReused
 			}
 			if claim.heldBy(row) && row.owner == owner.id {
-				if linked.requestID != "" {
-					row.requestID, row.fingerprint = linked.requestID, linked.fingerprint
-				}
 				return row, nil, nil
 			}
 			if pending, ok := s.requestAttempts.Load(row.id); ok && !row.reclaimable {
-				if linked.requestID != "" {
-					return linked, nil, nil
-				}
 				if pending.(bool) {
 					return row, nil, errRequestClaimUncertain
 				}
@@ -332,9 +391,6 @@ func (s *Server) acquireRequestClaimTx(ctx context.Context, claim *requestClaim,
 				return row, nil, s.requestOwnerFailed(owner, err)
 			}
 			if active {
-				if linked.requestID != "" {
-					return linked, nil, nil
-				}
 				return row, nil, nil
 			}
 		}
@@ -349,25 +405,18 @@ func (s *Server) acquireRequestClaimTx(ctx context.Context, claim *requestClaim,
 				VALUES ($1, $2, $3, $4, $5, $6, $6) ON CONFLICT DO NOTHING RETURNING claim_id`,
 				key.userID, key.digest, key.fingerprint, owner.id, claim.id, now).Scan(&row.id)
 		} else {
-			err = tx.QueryRowContext(ctx, `UPDATE api_request_claims SET claim_owner = $3, claim_id = $4, updated_at = $5, reclaimable = false
+			err = tx.QueryRowContext(ctx, `UPDATE api_request_claims SET claim_owner = $3, claim_id = $4, updated_at = $5, reclaimable = false,
+				converted_document_attempt_id = CASE WHEN converted_document_id IS NOT NULL THEN COALESCE(converted_document_attempt_id, claim_id) END
 				WHERE user_id = $1 AND key_sha256 = $2 AND claim_id = $6 AND claim_owner = $7
 				RETURNING `+requestPDFColumns,
 				key.userID, key.digest, owner.id, claim.id, now, row.id, row.owner).
-				Scan(&row.pdf.id, &row.pdf.version, &row.pdf.matter, &row.pdf.contact, &row.pdf.folder)
+				Scan(&row.pdf.id, &row.pdf.version, &row.pdf.matter, &row.pdf.contact, &row.pdf.folder, &row.pdfAttempt)
 		}
 		if err == nil {
 			// A concurrent send may have replaced its claim after both of our reads.
 			linked, err := key.readLinked(ctx, tx.QueryRowContext)
-			if err == nil {
-				if row.pdf.id == "" {
-					if _, err := tx.ExecContext(ctx, deleteRequestClaimSQL, key.userID, key.digest, owner.id, claim.id); err != nil {
-						return row, nil, err
-					}
-					return linked, tx.Commit(), nil
-				}
-				row.requestID, row.fingerprint = linked.requestID, linked.fingerprint
-			} else if !errors.Is(err, errNoRows) {
-				return row, nil, err
+			if !errors.Is(err, errNoRows) {
+				return linked, nil, err
 			}
 			claim.owner = owner.id
 			row.owner, row.id, row.reclaimable = owner.id, claim.id, false
@@ -407,7 +456,8 @@ func (s *Server) recordRequestPDF(ctx context.Context, claim *requestClaim) erro
 	pdf := claim.pdf
 	err := s.c.DB.QueryRowContext(ctx, `UPDATE api_request_claims SET converted_document_id = $5,
 		converted_document_version_id = $6, converted_document_matter_id = $7,
-		converted_document_contact_id = $8, converted_document_folder_id = $9, updated_at = $10
+		converted_document_contact_id = $8, converted_document_folder_id = $9, updated_at = $10,
+		converted_document_attempt_id = CASE WHEN $5::text IS NOT NULL THEN claim_id END
 		WHERE user_id = $1 AND key_sha256 = $2 AND claim_owner = $3 AND claim_id = $4 AND NOT reclaimable RETURNING claim_id`,
 		claim.key.userID, claim.key.digest, claim.owner, claim.id, nullable(pdf.id),
 		nullable(pdf.version), nullable(pdf.matter), nullable(pdf.contact), nullable(pdf.folder), s.now()).Scan(&id)
@@ -420,30 +470,23 @@ func (s *Server) recordRequestPDF(ctx context.Context, claim *requestClaim) erro
 }
 
 func (s *Server) cleanRequestPDF(ctx context.Context, a actor, pdf requestPDF) error {
+	lock, err := s.lockRequestFile(ctx, pdf.id, false)
+	if err != nil {
+		return err
+	}
+	defer discardRequestConnection(lock)
 	// The converted file may have been selected as the source of another request.
 	var used bool
-	err := s.c.DB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM document_requests WHERE file_id = $1)`, pdf.id).Scan(&used)
+	err = s.c.DB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM document_requests
+		WHERE file_id = $1 OR file_version_id = NULLIF($2, ''))`, pdf.id, pdf.version).Scan(&used)
 	if err != nil || used {
 		return err
 	}
-	f, err := s.core.GetFileInfo(ctx, a.auth, pdf.id)
+	_, err = s.core.GetFileInfo(ctx, a.auth, pdf.id)
 	if err == nil {
-		// Older claims have no conversion snapshot. Leave their files in place.
-		if f.TrashedAt != nil || pdf.version == "" || convertedRequestPDF(f) != pdf {
-			return nil
-		}
-		err = s.core.TrashFile(ctx, a.auth, pdf.id)
-		if !coreapi.Is(err, http.StatusNotFound) {
-			return err
-		}
-		// The file may have been purged or become inaccessible since the first read.
-		f, err = s.core.GetFileInfo(ctx, a.auth, pdf.id)
-		if err == nil {
-			if f.TrashedAt != nil || convertedRequestPDF(f) != pdf {
-				return nil
-			}
-			return errRequestPDFUnavailable
-		}
+		// Core's trash endpoint cannot require the checked version and placement.
+		// A Core edit can race this check, so leave the file in the matter.
+		return nil
 	}
 	var problem *coreapi.Error
 	if errors.As(err, &problem) && (problem.Status == http.StatusGone ||
@@ -458,19 +501,15 @@ func (s *Server) cleanRequestPDF(ctx context.Context, a actor, pdf requestPDF) e
 
 func (s *Server) cleanupRequestClaim(ctx context.Context, a actor, claim *requestClaim) {
 	if claim.lost {
-		if claim.pdf.id != "" && !claim.pdfRecorded {
-			s.tryCleanRequestPDF(ctx, a, claim.pdf)
-		}
+		s.cleanDisplacedRequestPDF(ctx, a, claim)
 		return
 	}
 	row, err := s.rereadRequestClaim(ctx, claim.key)
 	if err != nil && !errors.Is(err, errNoRows) {
 		s.c.Logf("lawpay-docuseal: checking retry key before cleanup: %v", err)
 		// A failed write of the newly converted PDF stopped preparation before commit.
-		if claim.pdf.id != "" && !claim.pdfRecorded {
-			if s.tryCleanRequestPDF(ctx, a, claim.pdf) {
-				claim.pdf = requestPDF{}
-			}
+		if claim.pdf.id != "" && !claim.pdfRecorded && s.tryCleanRequestPDF(ctx, a, claim.pdf) {
+			claim.pdf = requestPDF{}
 		}
 		return
 	}
@@ -478,16 +517,19 @@ func (s *Server) cleanupRequestClaim(ctx context.Context, a actor, claim *reques
 		return
 	}
 	if err == nil && !claim.heldBy(row) {
-		if claim.pdf.id != "" && !claim.pdfRecorded && row.pdf.id != claim.pdf.id {
-			s.tryCleanRequestPDF(ctx, a, claim.pdf)
+		if row.pdf.id != claim.pdf.id {
+			s.cleanDisplacedRequestPDF(ctx, a, claim)
 		}
 		return
 	}
 	pdf := row.pdf
+	attempt := row.pdfAttempt
 	if pdf.id == "" {
 		pdf = claim.pdf
+		attempt = claim.id
 	}
 	if pdf.id != "" && !s.tryCleanRequestPDF(ctx, a, pdf) {
+		s.queueRequestPDFCleanup(ctx, attempt, pdf)
 		return
 	}
 	if errors.Is(err, errNoRows) {
@@ -534,34 +576,34 @@ func (s *Server) releaseRequestClaim(ctx context.Context, claim requestClaim) {
 		return
 	}
 
-	s.requestOwnerMu.Lock()
-	defer s.requestOwnerMu.Unlock()
 	s.requestAttempts.Store(claim.id, true)
-	s.requestReleases.Go(func() { s.retryRequestRelease(claim) })
-}
-
-func (s *Server) retryRequestRelease(claim requestClaim) {
-	defer s.requestAttempts.Delete(claim.id)
-	for delay := requestWriteBackoff; ; delay = min(delay*two, requestReleaseMaxBackoff) {
-		time.Sleep(delay)
-		if err := s.saveRequestRelease(context.Background(), claim); err == nil {
-			return
-		}
-	}
+	s.requestWrites.Go(func() {
+		defer s.requestAttempts.Delete(claim.id)
+		s.retryPendingRequestWrite(func(ctx context.Context) error { return s.saveRequestRelease(ctx, claim) })
+	})
 }
 
 func (s *Server) saveRequestRelease(ctx context.Context, claim requestClaim) error {
 	pdf := claim.pdf
-	_, err := s.c.DB.ExecContext(ctx, `UPDATE api_request_claims SET reclaimable = true,
+	res, err := s.c.DB.ExecContext(ctx, `UPDATE api_request_claims SET reclaimable = true,
 		converted_document_id = COALESCE(converted_document_id, $5),
 		converted_document_version_id = CASE WHEN converted_document_id IS NULL THEN $6 ELSE converted_document_version_id END,
 		converted_document_matter_id = CASE WHEN converted_document_id IS NULL THEN $7 ELSE converted_document_matter_id END,
 		converted_document_contact_id = CASE WHEN converted_document_id IS NULL THEN $8 ELSE converted_document_contact_id END,
 		converted_document_folder_id = CASE WHEN converted_document_id IS NULL THEN $9 ELSE converted_document_folder_id END,
+		converted_document_attempt_id = CASE WHEN converted_document_id IS NULL AND $5::text IS NOT NULL
+			THEN claim_id ELSE converted_document_attempt_id END,
 		updated_at = $10 WHERE user_id = $1 AND key_sha256 = $2 AND claim_owner = $3 AND claim_id = $4`,
 		claim.key.userID, claim.key.digest, claim.owner, claim.id, nullable(pdf.id),
 		nullable(pdf.version), nullable(pdf.matter), nullable(pdf.contact), nullable(pdf.folder), s.now())
-	return err
+	if err != nil || pdf.id == "" {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n != noRows {
+		return err
+	}
+	return s.saveRequestPDFCleanup(ctx, claim.id, pdf)
 }
 
 func (s *Server) markRequestReady(ctx context.Context, tx *sql.Tx, claim *requestClaim) error {

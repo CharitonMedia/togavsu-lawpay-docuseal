@@ -734,7 +734,7 @@
    "post": {
     "operationId": "sendRequest",
     "summary": "Send a document or a mapped template for signature",
-    "description": "A same-key retry can recover preparation interrupted by a module restart and clean up a converted PDF whose file ID the module saved. If the core's conversion response is lost before the module receives a file ID, an extra PDF can remain on the matter. If the send is interrupted during the DocuSeal call, a same-key retry returns the saved request in its current state. Recovery of that send is outside the scope of a retry.",
+    "description": "A same-key retry can recover preparation interrupted by a module restart. A converted PDF can remain on the matter when it cannot be safely removed. Once a request is saved, a retry returns it even if cleanup is pending. If dispatch was interrupted, the module looks for the original DocuSeal submission and recovers the request without creating another submission.",
     "parameters": [
      {
       "name": "Idempotency-Key",

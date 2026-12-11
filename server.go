@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
@@ -56,10 +57,13 @@ type Config struct {
 	Token         string
 	WebhookSecret string
 	DB            *sql.DB
-	HTTP          *http.Client
-	DocuSeal      adapters.DocuSeal
-	Clock         Clock
-	IDs           IDs
+	// RequestLockConnector opens advisory-lock sessions outside DB. A nil connector
+	// uses the configuration of DB's pgx connections.
+	RequestLockConnector driver.Connector
+	HTTP                 *http.Client
+	DocuSeal             adapters.DocuSeal
+	Clock                Clock
+	IDs                  IDs
 	// SkewSeconds is how far a core webhook timestamp may be from the module's clock.
 	SkewSeconds int
 	// Logf receives operational log lines; nil logs to the standard logger. No line carries
@@ -73,10 +77,14 @@ type Server struct {
 	core  *coreapi.Client
 	pages pageCache
 
-	requestOwnerMu  sync.Mutex
-	requestOwner    *requestClaimOwner
-	requestAttempts sync.Map // Attempt ID to bool. True means a release is pending.
-	requestReleases sync.WaitGroup
+	requestOwnerMu        sync.Mutex
+	requestOwner          *requestClaimOwner
+	requestLockMu         sync.Mutex
+	requestLockDB         *sql.DB
+	requestAttempts       sync.Map // Attempt ID to bool. True means a release is pending.
+	requestWrites         sync.WaitGroup
+	requestRecoveryCancel context.CancelFunc
+	requestRecoveryDone   chan struct{}
 
 	// test hooks for fault injection; nil in production.
 	failStoreIDs func() error

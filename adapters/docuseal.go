@@ -20,6 +20,7 @@ import (
 type DocuSeal interface {
 	CreateSubmission(ctx context.Context, r SubmissionRequest) (Submission, error)
 	Submission(ctx context.Context, id string) (Submission, error)
+	FindSubmission(ctx context.Context, externalID string) (Submission, error)
 	CurrentPDF(ctx context.Context, id string) ([]byte, error) // the agreement as sent, before signing
 	CompletedPDF(ctx context.Context, id string) ([]byte, error)
 	Archive(ctx context.Context, id string) error
@@ -97,6 +98,7 @@ type SubmissionRequest struct {
 // SubmitterRequest is one signer and the fields filled for them. Phone is optional.
 type SubmitterRequest struct {
 	Role, Name, Email, Phone string
+	ExternalID               string
 	SendEmail                bool
 	Fields                   []Field
 }
@@ -115,6 +117,7 @@ type Submission struct {
 	AuditURL            string
 	CombinedDocumentURL string
 	ExpireAt            time.Time
+	Archived            bool
 }
 
 // Submitter is one signer on a submission. SigningURL is DocuSeal's signing page for them.
@@ -222,6 +225,7 @@ func (d *DocuSealHTTP) checkDownloadURL(target *url.URL) error {
 }
 
 func (d *DocuSealHTTP) request(ctx context.Context, method, target string, body any, downloading bool) ([]byte, error) {
+	create := method == http.MethodPost && (target == "/api/submissions" || target == "/api/submissions/pdf")
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -239,6 +243,10 @@ func (d *DocuSealHTTP) request(ctx context.Context, method, target string, body 
 			return nil, d.refuseDownload("invalid document URL")
 		}
 		return nil, err
+	}
+	if create {
+		// Never replay a submission body at a redirect or after a transport failure.
+		req.GetBody = nil
 	}
 	if downloading {
 		if err := d.checkDownloadURL(req.URL); err != nil {
@@ -261,6 +269,9 @@ func (d *DocuSealHTTP) request(ctx context.Context, method, target string, body 
 	// limits and caller redirect policy are preserved without mutating it.
 	client := *d.HTTP
 	client.CheckRedirect = func(r *http.Request, via []*http.Request) error {
+		if create {
+			return http.ErrUseLastResponse
+		}
 		if downloading {
 			if err := d.checkDownloadURL(r.URL); err != nil {
 				return err
@@ -305,6 +316,7 @@ type dsSubmitter struct {
 	Status       string      `json:"status"`
 	EmbedSrc     string      `json:"embed_src"`
 	Slug         string      `json:"slug"`
+	ExternalID   string      `json:"external_id"`
 }
 
 type dsSubmission struct {
@@ -314,13 +326,15 @@ type dsSubmission struct {
 	AuditLogURL         string        `json:"audit_log_url"`
 	CombinedDocumentURL string        `json:"combined_document_url"`
 	ExpireAt            string        `json:"expire_at"`
+	ArchivedAt          string        `json:"archived_at"`
 	Documents           []struct {
 		URL string `json:"url"`
 	} `json:"documents"`
 }
 
 func (s dsSubmission) submission() Submission {
-	out := Submission{ID: s.ID.String(), Status: s.Status, AuditURL: s.AuditLogURL, CombinedDocumentURL: s.CombinedDocumentURL}
+	out := Submission{ID: s.ID.String(), Status: s.Status, AuditURL: s.AuditLogURL, CombinedDocumentURL: s.CombinedDocumentURL,
+		Archived: s.ArchivedAt != ""}
 	if t, err := time.Parse(time.RFC3339, s.ExpireAt); err == nil {
 		out.ExpireAt = t
 	}
@@ -339,12 +353,13 @@ func (d *DocuSealHTTP) CreateSubmission(ctx context.Context, r SubmissionRequest
 		ReadOnly bool   `json:"readonly"`
 	}
 	type submitter struct {
-		Role      string  `json:"role"`
-		Name      string  `json:"name"`
-		Email     string  `json:"email"`
-		Phone     string  `json:"phone,omitempty"`
-		SendEmail bool    `json:"send_email"`
-		Fields    []field `json:"fields,omitempty"`
+		Role       string  `json:"role"`
+		Name       string  `json:"name"`
+		Email      string  `json:"email"`
+		Phone      string  `json:"phone,omitempty"`
+		ExternalID string  `json:"external_id,omitempty"`
+		SendEmail  bool    `json:"send_email"`
+		Fields     []field `json:"fields,omitempty"`
 	}
 	body := map[string]any{"template_id": r.TemplateID, "send_email": false}
 	if !r.ExpireAt.IsZero() {
@@ -355,7 +370,7 @@ func (d *DocuSealHTTP) CreateSubmission(ctx context.Context, r SubmissionRequest
 	}
 	var subs []submitter
 	for _, s := range r.Submitters {
-		sub := submitter{Role: s.Role, Name: s.Name, Email: s.Email, Phone: s.Phone, SendEmail: s.SendEmail}
+		sub := submitter{Role: s.Role, Name: s.Name, Email: s.Email, Phone: s.Phone, SendEmail: s.SendEmail, ExternalID: s.ExternalID}
 		for _, f := range s.Fields {
 			sub.Fields = append(sub.Fields, field{Name: f.Name, Value: f.Value, ReadOnly: f.ReadOnly})
 		}
@@ -399,6 +414,40 @@ func (d *DocuSealHTTP) Submission(ctx context.Context, id string) (Submission, e
 		return Submission{}, err
 	}
 	return s.submission(), nil
+}
+
+// FindSubmission resolves the external ID carried by the first submitter at creation.
+// A successful lookup with no matching submitter returns an empty submission.
+func (d *DocuSealHTTP) FindSubmission(ctx context.Context, externalID string) (Submission, error) {
+	q := url.Values{"external_id": {externalID}}
+	raw, err := d.raw(ctx, http.MethodGet, "/api/submitters?"+q.Encode(), nil)
+	if err != nil {
+		return Submission{}, err
+	}
+	var page struct {
+		Data []dsSubmitter `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &page); err != nil {
+		return Submission{}, err
+	}
+	if page.Data == nil {
+		return Submission{}, errors.New("docuseal: invalid submitter list")
+	}
+	var id string
+	for _, sub := range page.Data {
+		if sub.ExternalID != externalID || sub.SubmissionID == "" || (id != "" && sub.SubmissionID.String() != id) {
+			return Submission{}, errors.New("docuseal: inconsistent external ID lookup")
+		}
+		id = sub.SubmissionID.String()
+	}
+	if id == "" {
+		return Submission{}, nil
+	}
+	sub, err := d.Submission(ctx, id)
+	if err == nil && sub.ID != id {
+		return Submission{}, errors.New("docuseal: lookup returned a different submission")
+	}
+	return sub, err
 }
 
 // CurrentPDF downloads the first document of the submission as it stands.
@@ -547,11 +596,12 @@ func (d *DocuSealHTTP) CreateFromPDF(ctx context.Context, r PDFRequest) (Submiss
 		Fields []field `json:"fields,omitempty"`
 	}
 	type submitter struct {
-		Role      string `json:"role"`
-		Name      string `json:"name"`
-		Email     string `json:"email"`
-		Phone     string `json:"phone,omitempty"`
-		SendEmail bool   `json:"send_email"`
+		Role       string `json:"role"`
+		Name       string `json:"name"`
+		Email      string `json:"email"`
+		Phone      string `json:"phone,omitempty"`
+		ExternalID string `json:"external_id,omitempty"`
+		SendEmail  bool   `json:"send_email"`
 	}
 	doc := document{Name: r.Name, File: base64.StdEncoding.EncodeToString(r.File)}
 	for _, f := range r.Fields {
@@ -563,7 +613,7 @@ func (d *DocuSealHTTP) CreateFromPDF(ctx context.Context, r PDFRequest) (Submiss
 	}
 	var subs []submitter
 	for _, s := range r.Submitters {
-		subs = append(subs, submitter{Role: s.Role, Name: s.Name, Email: s.Email, Phone: s.Phone, SendEmail: false})
+		subs = append(subs, submitter{Role: s.Role, Name: s.Name, Email: s.Email, Phone: s.Phone, ExternalID: s.ExternalID, SendEmail: false})
 	}
 	body := map[string]any{"name": r.Name, "documents": []document{doc}, "submitters": subs, "send_email": false}
 	if r.Order != "" {

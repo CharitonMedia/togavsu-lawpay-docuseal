@@ -3,6 +3,7 @@ package acceptance
 import (
 	"crypto/ed25519"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,14 +37,16 @@ const (
 )
 
 type docOpts struct {
-	edition       string
-	declineEditor bool
-	texting       bool
-	consumer      bool
-	maxOpenConns  int
-	afterCoreCall func(*http.Request, *http.Response) error
-	wrapDB        func(*sql.DB) *sql.DB
-	failArchive   bool
+	edition           string
+	declineEditor     bool
+	texting           bool
+	consumer          bool
+	maxOpenConns      int
+	afterCoreCall     func(*http.Request, *http.Response) error
+	afterDocuSealCall func(*http.Request, *http.Response) error
+	lockConnector     func(*sql.DB) driver.Connector
+	wrapDB            func(*sql.DB) *sql.DB
+	failArchive       bool
 }
 
 // textCall is one sms.send.v1 call the texting fixture took.
@@ -114,7 +117,14 @@ func (r routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return nil, errors.New("synthetic DocuSeal archive failure")
 		}
 		if ds := r.d.docuseal(); ds != nil {
-			return ds.Transport().RoundTrip(req)
+			response, err := ds.Transport().RoundTrip(req)
+			if err == nil && r.d.opts.afterDocuSealCall != nil {
+				if err := r.d.opts.afterDocuSealCall(req, response); err != nil {
+					_ = response.Body.Close()
+					return nil, err
+				}
+			}
+			return response, err
 		}
 	}
 	if req.Body != nil {
@@ -167,11 +177,15 @@ func newDocEnv(t *testing.T, o docOpts) *docEnv {
 			db = o.wrapDB(db)
 		}
 		if o.maxOpenConns > 0 {
-			// The process lock also reserves one session for the server lifetime.
-			db.SetMaxOpenConns(o.maxOpenConns + 1)
+			db.SetMaxOpenConns(o.maxOpenConns)
 		}
 		cfg := lawpaydocuseal.Config{Core: m.CoreURL, Token: m.Token, WebhookSecret: m.WebhookSecret, DB: db,
 			HTTP: &http.Client{Transport: routeTransport{d}}, Clock: e.clock, SkewSeconds: 300, Logf: e.logs.Logf}
+		if o.lockConnector != nil {
+			cfg.RequestLockConnector = o.lockConnector(m.DB)
+		} else if o.wrapDB != nil {
+			cfg.RequestLockConnector = requestFaults(t, t.Context(), m.DB, requestDBFault{})
+		}
 		srv := lawpaydocuseal.New(cfg)
 		if err := srv.StartRequestClaims(requestTestContext(t)); err != nil {
 			t.Fatal(err)
