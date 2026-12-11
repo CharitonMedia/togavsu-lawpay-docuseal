@@ -893,7 +893,13 @@ func (s *Server) sendNext(ctx context.Context, a coreapi.Auth, st Settings, g Re
 
 // deliver sends one signer the link by every way ticked, records each try, and keeps a
 // note the sender sees when one didn't go. A text that can't go never stops the email.
-func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Request, sg RequestSigner, purpose string) []string {
+// It reports whether any way went.
+//
+// A text-only signer on a request sent before texted links opened in the portal (the
+// signer migration 0010 marked, or a request with no shared copy) gets the DocuSeal link
+// by email instead, as a contract request does for a text it drops; with no email on the
+// contact, the sender is told in app.
+func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Request, sg RequestSigner, purpose string) ([]string, bool) {
 	// A text carries the portal's signing page, so it goes only when that page can open
 	// for this signer; a request sent before texts opened in the portal may have no page.
 	textOK, textNote := true, ""
@@ -909,9 +915,12 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 	// the portal ticked gets the DocuSeal link by email and the portal isn't counted sent.
 	portalOK := has(sg.DeliverBy, byPortal) && portalSigner(g, sg)
 	viaPortal := sg.UserID == "" && (portalOK || (has(sg.DeliverBy, byText) && textOK))
+	// emailInstead: the text can't go and nothing else ticked reaches the signer.
+	emailInstead := sg.UserID == "" && has(sg.DeliverBy, byText) && !textOK && textNote == noteTextBeforePortal &&
+		!has(sg.DeliverBy, byEmail) && !portalOK
 	var url string
 	var linkErr error
-	needsLink := has(sg.DeliverBy, byEmail) && !viaPortal
+	needsLink := (has(sg.DeliverBy, byEmail) && !viaPortal) || emailInstead
 	if needsLink {
 		url, linkErr = s.signingLink(ctx, st, g, sg)
 		if linkErr != nil {
@@ -937,11 +946,45 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 		subject = string([]rune(subject)[:maxSubjectRunes])
 	}
 	var notes []string
+	delivered := false
 	record := func(channel, status, code, detail string) {
 		_, _ = s.c.DB.ExecContext(ctx, `INSERT INTO signer_deliveries (id, signer_id, request_id, channel, purpose, status, code, detail, at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, s.id(), sg.ID, g.ID, channel, purpose, status, code, detail, s.now())
-		if status != "sent" {
+		if status == "sent" {
+			delivered = true
+		} else {
 			notes = append(notes, detail)
+		}
+	}
+	// email sends the link by email and records it; lead goes before a failure's note.
+	email := func(lead string) {
+		var res []coreapi.MailResult
+		var err error
+		if needsLink && url == "" {
+			record(byEmail, "failed", "no_link", lead+"The email didn't go out: DocuSeal didn't give the signing link. Use Resend.")
+			return
+		}
+		if sg.UserID != "" {
+			res, err = s.core.MailUsers(ctx, a, g.MatterID, []string{sg.UserID}, subject, body+"\n\nSign here: "+url, "")
+		} else if viaPortal {
+			res, err = s.core.Mail(ctx, a, g.MatterID, []string{sg.ContactID}, subject,
+				body+"\n\nSign in to the client portal to review and sign it.", signLink(g.ID))
+		} else {
+			res, err = s.core.Mail(ctx, a, g.MatterID, []string{sg.ContactID}, subject, body+"\n\nSign here: "+url, "")
+		}
+		switch {
+		case err != nil:
+			record(byEmail, "failed", asAppError(err).Code, lead+"The email didn't go out. Use Resend.")
+		case len(res) > zero && res[zero].Status == mailSkipped && strings.Contains(res[zero].Error, "no current primary email"):
+			record(byEmail, "failed", "no_email", lead+"The email didn't go out: this signer has no email.")
+		case len(res) == zero || res[zero].Status != "sent":
+			why := ""
+			if len(res) > zero && res[zero].Error != "" {
+				why = " (" + res[zero].Error + ")"
+			}
+			record(byEmail, "failed", "not_sent", lead+"The email didn't go out"+why+". Use Resend.")
+		default:
+			record(byEmail, "sent", "", "")
 		}
 	}
 	for _, way := range sg.DeliverBy {
@@ -953,33 +996,13 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 			}
 			record(byPortal, "sent", "", "")
 		case byEmail:
-			var res []coreapi.MailResult
-			var err error
-			if needsLink && url == "" {
-				record(byEmail, "failed", "no_link", "The email didn't go out: DocuSeal didn't give the signing link. Use Resend.")
+			email("")
+		case byText:
+			if !textOK && emailInstead {
+				record(byText, "refused", "no_portal_access", textNote+noteEmailInstead)
+				email("")
 				continue
 			}
-			if sg.UserID != "" {
-				res, err = s.core.MailUsers(ctx, a, g.MatterID, []string{sg.UserID}, subject, body+"\n\nSign here: "+url, "")
-			} else if viaPortal {
-				res, err = s.core.Mail(ctx, a, g.MatterID, []string{sg.ContactID}, subject,
-					body+"\n\nSign in to the client portal to review and sign it.", signLink(g.ID))
-			} else {
-				res, err = s.core.Mail(ctx, a, g.MatterID, []string{sg.ContactID}, subject, body+"\n\nSign here: "+url, "")
-			}
-			switch {
-			case err != nil:
-				record(byEmail, "failed", asAppError(err).Code, "The email didn't go out. Use Resend.")
-			case len(res) == zero || res[zero].Status != "sent":
-				why := ""
-				if len(res) > zero && res[zero].Error != "" {
-					why = " (" + res[zero].Error + ")"
-				}
-				record(byEmail, "failed", "not_sent", "The email didn't go out"+why+". Use Resend.")
-			default:
-				record(byEmail, "sent", "", "")
-			}
-		case byText:
 			if !textOK {
 				record(byText, "refused", "no_portal_access", textNote+emailStill(sg))
 				continue
@@ -1034,7 +1057,17 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 		notes = append([]string{dropped}, notes...)
 	}
 	_, _ = s.c.DB.ExecContext(ctx, `UPDATE signers SET delivery_note = $2 WHERE id = $1`, sg.ID, strings.Join(notes, " "))
-	return notes
+	if emailInstead && !delivered && g.SentBy != "" {
+		// Nothing reached the signer: tell the sender, as for a declined or expired request.
+		title := sg.Role + " didn't get the signing link for " + g.Title
+		if len([]rune(title)) > maxSubjectRunes {
+			title = string([]rune(title)[:maxSubjectRunes])
+		}
+		if err := s.core.NotifyUser(ctx, coreapi.Service, "signing", title, requestLink(g.ID), g.SentBy, g.MatterID); err != nil {
+			s.c.Logf("lawpay-docuseal: notice for signer %s of request %s failed: %v", sg.ID, g.ID, err)
+		}
+	}
+	return notes, delivered
 }
 
 // Delivery notes for a text that can't open the portal's signing page.
@@ -1049,6 +1082,10 @@ const (
 		"on a request whose copy was shared for the portal."
 	noteTextBeforePortal = "The text wasn't sent: this request was sent before signing links by text opened in the client portal. " +
 		"Send it by email, or give this person client portal access and send it again."
+	// noteEmailInstead follows the note when a text-only signer's link goes by email.
+	noteEmailInstead = " The DocuSeal link goes by email instead."
+	// mailSkipped is the core mail's status for a recipient it didn't send to.
+	mailSkipped = "skipped"
 )
 
 // textReady reports whether a signing text can go to sg: the request has the shared

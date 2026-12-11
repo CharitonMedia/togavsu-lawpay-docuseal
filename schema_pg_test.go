@@ -2,6 +2,7 @@ package lawpaydocuseal
 
 import (
 	"errors"
+	"fmt"
 	"regexp"
 	"strings"
 	"testing"
@@ -94,12 +95,55 @@ func TestPGDropPayments(t *testing.T) {
 var statementRe = regexp.MustCompile(`(?s)^((CREATE TABLE|CREATE INDEX|CREATE UNIQUE INDEX|CREATE VIEW|ALTER TABLE \w+ ADD CONSTRAINT \w+\s+FOREIGN KEY)\s|(ALTER TABLE \w+ DROP (CONSTRAINT|COLUMN) IF EXISTS|DROP (TABLE|VIEW|INDEX) IF EXISTS) \w+$|` +
 	`ALTER TABLE \w+ ADD COLUMN \w+ [A-Z]+ NOT NULL DEFAULT \w+$|ALTER TABLE \w+ ALTER COLUMN \w+ TYPE [A-Z]+\s+USING \([^;]*\)$)`)
 
+// addColumnRe and usingRe name the table and column of an ADD COLUMN and of an ALTER
+// COLUMN ... USING.
+var (
+	addColumnRe = regexp.MustCompile(`^ALTER TABLE (\w+) ADD COLUMN (\w+) `)
+	usingRe     = regexp.MustCompile(`^ALTER TABLE (\w+) ALTER COLUMN (\w+) TYPE `)
+)
+
+// migrationProblems checks one migration file's statements and gives each one not
+// allowed. An ALTER COLUMN ... USING may fill only a column an ADD COLUMN added earlier
+// in the same file, never one on signings: rewriting an existing column's rows is a
+// row write by another name.
+func migrationProblems(name, text string) []string {
+	var lines []string
+	for _, l := range strings.Split(text, "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(l), "--") {
+			lines = append(lines, l)
+		}
+	}
+	var out []string
+	added := map[string]bool{}
+	for _, stmt := range strings.Split(strings.Join(lines, "\n"), ";") {
+		stmt = strings.TrimSpace(stmt)
+		if stmt == "" {
+			continue
+		}
+		if !statementRe.MatchString(stmt) {
+			out = append(out, fmt.Sprintf("%s: statement not allowed: %.60s", name, stmt))
+			continue
+		}
+		if m := addColumnRe.FindStringSubmatch(stmt); m != nil {
+			added[m[1]+"."+m[2]] = true
+		}
+		if m := usingRe.FindStringSubmatch(stmt); m != nil && (m[1] == "signings" || !added[m[1]+"."+m[2]]) {
+			out = append(out, fmt.Sprintf("%s: USING may fill only a column this file added, never on signings: %.60s", name, stmt))
+		}
+		if strings.Contains(stmt, "REFERENCES core.") && strings.Count(stmt, "REFERENCES") != strings.Count(stmt, "ON DELETE RESTRICT") {
+			out = append(out, fmt.Sprintf("%s: a foreign key without ON DELETE RESTRICT in %.60s", name, stmt))
+		}
+	}
+	return out
+}
+
 // Migrations hold only CREATE TABLE, INDEX and VIEW statements, the foreign keys to
 // core records that wait on a core item, added in their own trailing migration
 // (package/pending.yaml), the drop of such a key the core can't back yet, the plain
 // drops (no CASCADE, no row writes) that take the payment half out in 0007, and a
 // column with a plain default that a USING clause fills from each row's own columns
-// (0010's mark on signers; the core's install check refuses INSERT and UPDATE).
+// (0010's mark on signers; the core's install check refuses INSERT and UPDATE). The
+// USING clause is allowed only on a column the same file added.
 func TestMigrationsOnlyCreate(t *testing.T) {
 	files, err := Files()
 	if err != nil {
@@ -110,27 +154,38 @@ func TestMigrationsOnlyCreate(t *testing.T) {
 		if !strings.HasPrefix(name, "migrations/") {
 			continue
 		}
-		var lines []string
-		for _, l := range strings.Split(string(b), "\n") {
-			if !strings.HasPrefix(strings.TrimSpace(l), "--") {
-				lines = append(lines, l)
-			}
-		}
-		for _, stmt := range strings.Split(strings.Join(lines, "\n"), ";") {
-			stmt = strings.TrimSpace(stmt)
-			if stmt == "" {
-				continue
-			}
-			n++
-			if !statementRe.MatchString(stmt) {
-				t.Errorf("%s: statement not allowed: %.60s", name, stmt)
-			}
-			if strings.Contains(stmt, "REFERENCES core.") && strings.Count(stmt, "REFERENCES") != strings.Count(stmt, "ON DELETE RESTRICT") {
-				t.Errorf("%s: a foreign key without ON DELETE RESTRICT in %.60s", name, stmt)
-			}
+		n++
+		for _, p := range migrationProblems(name, string(b)) {
+			t.Error(p)
 		}
 	}
 	if n == 0 {
 		t.Fatal("no migrations")
+	}
+}
+
+// The checker refuses a USING clause that rewrites an existing column, one that fills a
+// column added in another file or later in the same file, and any on signings.
+func TestMigrationCheckerRefusesUsing(t *testing.T) {
+	good := "ALTER TABLE signers ADD COLUMN mark BOOLEAN NOT NULL DEFAULT false;\n" +
+		"ALTER TABLE signers ALTER COLUMN mark TYPE BOOLEAN USING (status = 'sent');"
+	if p := migrationProblems("good.sql", good); len(p) != 0 {
+		t.Fatalf("a USING on a column the file added: %v", p)
+	}
+	for name, text := range map[string]string{
+		"existing column": "ALTER TABLE signers ALTER COLUMN status TYPE TEXT USING ('signed');",
+		"other table":     "ALTER TABLE signers ADD COLUMN mark BOOLEAN NOT NULL DEFAULT false;\nALTER TABLE signer_deliveries ALTER COLUMN mark TYPE BOOLEAN USING (true);",
+		"added after":     "ALTER TABLE signers ALTER COLUMN mark TYPE BOOLEAN USING (true);\nALTER TABLE signers ADD COLUMN mark BOOLEAN NOT NULL DEFAULT false;",
+		"signings":        "ALTER TABLE signings ADD COLUMN mark BOOLEAN NOT NULL DEFAULT false;\nALTER TABLE signings ALTER COLUMN mark TYPE BOOLEAN USING (true);",
+		"signings column": "ALTER TABLE signings ALTER COLUMN state TYPE TEXT USING ('executed');",
+	} {
+		if p := migrationProblems(name+".sql", text); len(p) == 0 {
+			t.Errorf("%s: the checker let it through", name)
+		}
+	}
+	// A column added in one file doesn't open a USING in the next.
+	_ = migrationProblems("first.sql", "ALTER TABLE signers ADD COLUMN mark BOOLEAN NOT NULL DEFAULT false;")
+	if p := migrationProblems("second.sql", "ALTER TABLE signers ALTER COLUMN mark TYPE BOOLEAN USING (true);"); len(p) == 0 {
+		t.Error("a USING on a column another file added was let through")
 	}
 }
