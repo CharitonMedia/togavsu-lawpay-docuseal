@@ -90,30 +90,12 @@ func (s *Server) contractHook(w http.ResponseWriter, r *http.Request) {
 	// sending the document a second time. A claim left by a call that never finished is
 	// taken over once it is older than contractClaimStale.
 	now := s.now()
-	claim, err := s.c.DB.ExecContext(ctx, `INSERT INTO contract_requests (consumer, operation, request_id, response, created_at)
-		VALUES ($1, $2, $3, 'null'::jsonb, $4) ON CONFLICT DO NOTHING`, sender, op, env.RequestID, now)
+	claimed, err := s.claimContractRequest(ctx, sender, op, env.RequestID, now)
 	if err != nil {
 		writeJSON(w, http.StatusOK, contractAnswer{Error: &contractError{Code: "unavailable", Message: "Try again."}})
 		return
 	}
-	n, _ := claim.RowsAffected()
-	if op == "create" {
-		// Upgrade an older create whose document committed before its answer
-		// was cached. Even a missing claim must adopt that document.
-		res, err := s.c.DB.ExecContext(ctx, `UPDATE contract_requests SET document_request_id = (
-			SELECT id FROM document_requests WHERE consumer_module = $1 AND consumer_request_id = $2
-			ORDER BY created_at, id LIMIT 1
-		) WHERE consumer = $1 AND operation = 'create' AND request_id = $2 AND document_request_id IS NULL
-		AND EXISTS (SELECT 1 FROM document_requests WHERE consumer_module = $1 AND consumer_request_id = $2)`, sender, env.RequestID)
-		if err != nil {
-			writeJSON(w, http.StatusOK, contractAnswer{Error: &contractError{Code: "unavailable", Message: "Try again."}})
-			return
-		}
-		if adopted, _ := res.RowsAffected(); adopted != noRows {
-			n = noRows
-		}
-	}
-	if n == noRows {
+	if !claimed {
 		var stored []byte
 		var at time.Time
 		var linked string
@@ -131,6 +113,11 @@ func (s *Server) contractHook(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusOK, contractAnswer{Error: contractErr(err)})
 				return
 			}
+			if strings.TrimSpace(string(stored)) != "null" {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(stored)
+				return
+			}
 			g, err := s.requestView(ctx, linked)
 			if err != nil {
 				writeJSON(w, http.StatusOK, contractAnswer{Error: contractErr(err)})
@@ -140,16 +127,11 @@ func (s *Server) contractHook(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusOK, contractAnswer{Error: &contractError{Code: "unavailable", Message: g.LastError}})
 				return
 			}
-			if strings.TrimSpace(string(stored)) == "null" {
-				if g.State == "sending" {
-					writeJSON(w, http.StatusOK, contractAnswer{Error: &contractError{Code: "unavailable", Message: "This request is still being handled. Try again shortly."}})
-					return
-				}
-				writeJSON(w, http.StatusOK, contractAnswer{OK: true, Result: contractCreated(linked)})
+			if g.State == "sending" {
+				writeJSON(w, http.StatusOK, contractAnswer{Error: &contractError{Code: "unavailable", Message: "This request is still being handled. Try again shortly."}})
 				return
 			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write(stored)
+			writeJSON(w, http.StatusOK, contractAnswer{OK: true, Result: contractCreated(linked)})
 			return
 		case strings.TrimSpace(string(stored)) != "null":
 			w.Header().Set("Content-Type", "application/json")
@@ -212,6 +194,46 @@ func (s *Server) contractHook(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write(raw)
+}
+
+func (s *Server) claimContractRequest(ctx context.Context, consumer, op, requestID string, now time.Time) (bool, error) {
+	const insert = `INSERT INTO contract_requests (consumer, operation, request_id, response, created_at)
+		VALUES ($1, $2, $3, 'null'::jsonb, $4) ON CONFLICT DO NOTHING`
+	if op != "create" {
+		res, err := s.c.DB.ExecContext(ctx, insert, consumer, op, requestID, now)
+		if err != nil {
+			return false, err
+		}
+		n, err := res.RowsAffected()
+		return n == oneRow, err
+	}
+
+	tx, err := s.c.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	claim, err := tx.ExecContext(ctx, insert, consumer, op, requestID, now)
+	if err != nil {
+		return false, err
+	}
+	inserted, err := claim.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	// An older create may have committed its document before saving a response.
+	adoption, err := tx.ExecContext(ctx, `UPDATE contract_requests c SET document_request_id = d.id
+		FROM (SELECT id FROM document_requests WHERE consumer_module = $1 AND consumer_request_id = $2
+			ORDER BY created_at, id LIMIT 1) d
+		WHERE c.consumer = $1 AND c.operation = 'create' AND c.request_id = $2 AND c.document_request_id IS NULL`, consumer, requestID)
+	if err != nil {
+		return false, err
+	}
+	adopted, err := adoption.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return inserted == oneRow && adopted == noRows, tx.Commit()
 }
 
 func (s *Server) authorizeCreateReplay(ctx context.Context, r *http.Request, consumer, requestID, linked string) error {
@@ -421,7 +443,11 @@ func (s *Server) contractStatus(ctx context.Context, a actor, id string) (any, e
 		signers = append(signers, map[string]any{"role": sg.Kind, "contact_id": nullable(sg.ContactID), "user_id": nullable(sg.UserID),
 			"signed_at": sg.SignedAt})
 	}
-	return map[string]any{"status": contractStatusOf(g), "signers": signers, "signed_file_id": nullable(g.ExecutedFileID)}, nil
+	result := map[string]any{"status": contractStatusOf(g), "signers": signers, "signed_file_id": nullable(g.ExecutedFileID)}
+	if g.State == "error" && g.LastError != "" {
+		result["last_error"] = g.LastError
+	}
+	return result, nil
 }
 
 func (s *Server) contractVoid(ctx context.Context, a actor, in contractCreate) (any, error) {
@@ -442,7 +468,7 @@ func (s *Server) contractVoid(ctx context.Context, a actor, in contractCreate) (
 }
 
 func (s *Server) contractResend(ctx context.Context, a actor, id string) (any, error) {
-	g, err := s.contractRequest(ctx, a, id)
+	g, err := s.contractOwnedRequest(ctx, a, id)
 	if err != nil {
 		return nil, err
 	}

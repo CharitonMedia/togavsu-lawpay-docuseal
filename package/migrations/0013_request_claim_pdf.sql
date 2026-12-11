@@ -38,3 +38,8 @@ CREATE INDEX document_requests_voiding ON document_requests (id) WHERE state = '
 
 CREATE INDEX document_requests_contract_key ON document_requests (consumer_module, consumer_request_id)
   WHERE consumer_module <> '';
+
+-- Core scopes mail retry keys to the caller and matches the message body.
+-- Existing invitations inherit the caller from use_sender.
+ALTER TABLE signer_invitations ADD COLUMN mail_attempt_by TEXT;
+ALTER TABLE signer_invitations ADD COLUMN mail_via_portal BOOLEAN;

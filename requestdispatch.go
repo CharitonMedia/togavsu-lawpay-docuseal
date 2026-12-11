@@ -689,7 +689,8 @@ func (s *Server) storeDispatchLinks(ctx context.Context, id string, out sentRequ
 func (s *Server) deleteDispatch(ctx context.Context, id string, invitationsSettled bool) {
 	if _, err := s.c.DB.ExecContext(ctx, `DELETE FROM document_request_dispatches d USING document_requests r
 		WHERE d.request_id = $1 AND r.id = d.request_id AND r.state <> 'voiding'
-		AND NOT `+dispatchCanSettle+` AND (r.state <> 'sent' OR $2)
+		AND NOT `+dispatchCanSettle+` AND (r.state <> 'sent' OR ($2 AND NOT EXISTS (
+			SELECT 1 FROM signer_invitations WHERE request_id = d.request_id)))
 		AND NOT (r.state = 'voided' AND r.docuseal_submission_id IS NULL AND COALESCE(d.create_attempted, d.started))`, id, invitationsSettled); err != nil {
 		s.c.Logf("lawpay-docuseal: clearing dispatch for %s: %v", id, err)
 	}

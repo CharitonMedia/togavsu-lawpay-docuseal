@@ -32,39 +32,58 @@ func (s *Server) sendNext(ctx context.Context, auth coreapi.Auth, st Settings, g
 	if err != nil || !found || g.State != "sent" {
 		return err
 	}
-	rows, err := s.c.DB.QueryContext(ctx, `SELECT signer_id FROM signer_invitations WHERE request_id = $1 AND use_sender = $2`, g.ID, useSender)
-	if err != nil {
-		return err
-	}
-	pending := map[string]bool{}
-	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return err
-		}
-		pending[id] = true
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
+	sender := actor{auth: auth}
+	if useSender {
+		sender.userID = g.SentBy
 	}
 	var retry error
 	for _, sg := range g.Signers {
-		if !pending[sg.ID] {
+		if !sg.invitationPending || sg.invitationUseSender != useSender {
 			continue
 		}
-		if sg.Status == "sent" {
-			if _, err := s.deliverWithReceipts(ctx, auth, st, g, sg, "link", true); err != nil {
-				retry = errors.Join(retry, err)
-				continue
-			}
-		}
-		if _, err := s.c.DB.ExecContext(ctx, `DELETE FROM signer_invitations WHERE signer_id = $1`, sg.ID); err != nil {
+		if err := s.deliverInvitation(ctx, sender, st, g, sg); err != nil {
 			retry = errors.Join(retry, err)
 		}
 	}
 	return retry
+}
+
+// deliverInvitation settles a queued invitation while the caller holds the invitation lock.
+func (s *Server) deliverInvitation(ctx context.Context, sender actor, st Settings, g Request, sg RequestSigner) error {
+	if sg.Status == "sent" {
+		if _, err := s.deliverWithReceipts(ctx, sender, st, g, sg, "link", true); err != nil {
+			return err
+		}
+	}
+	_, err := s.c.DB.ExecContext(ctx, `DELETE FROM signer_invitations WHERE signer_id = $1`, sg.ID)
+	return err
+}
+
+var errInvitationNeedsSender = fail(http.StatusConflict, "not_sent", "The staff user who started the first email needs to retry it.")
+
+// invitationMailAuth preserves the Core caller and link type across retries.
+func (s *Server) invitationMailAuth(ctx context.Context, sg RequestSigner, user string, auth coreapi.Auth, viaPortal bool) (coreapi.Auth, error) {
+	if sg.invitationMailBy != nil {
+		switch *sg.invitationMailBy {
+		case "":
+			user = ""
+			auth = coreapi.Auth{Idempotency: auth.Idempotency}
+		case user:
+		default:
+			return coreapi.Auth{}, errInvitationNeedsSender
+		}
+	}
+	if sg.invitationViaPortal == nil {
+		res, err := s.c.DB.ExecContext(ctx, `UPDATE signer_invitations SET mail_attempt_by = $2, mail_via_portal = $3
+			WHERE signer_id = $1 AND mail_via_portal IS NULL`, sg.ID, user, viaPortal)
+		if err != nil {
+			return coreapi.Auth{}, err
+		}
+		if n, err := res.RowsAffected(); err != nil || n != oneRow {
+			return coreapi.Auth{}, errors.New("the invitation changed before its email could be sent")
+		}
+	}
+	return auth, nil
 }
 
 func (s *Server) queueInvitations(ctx context.Context, id string, useSender bool) error {
@@ -89,8 +108,8 @@ func (s *Server) queueInvitations(ctx context.Context, id string, useSender bool
 			SELECT min(sign_order) FROM signers WHERE request_id = $1 AND status IN ('waiting', 'sent'))
 		RETURNING id
 	), work AS (
-		INSERT INTO signer_invitations (signer_id, request_id, use_sender)
-		SELECT id, $1, $3 FROM invited
+		INSERT INTO signer_invitations (signer_id, request_id, use_sender, mail_attempt_by)
+		SELECT id, $1, $3, 'unattempted' FROM invited
 	)
 	INSERT INTO reminder_schedule (signer_id, request_id, every_days, max_count, next_at)
 	SELECT id, $1, $4, $5, $6 FROM invited WHERE $4 > 0 AND $5 > 0

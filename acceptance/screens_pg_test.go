@@ -530,7 +530,7 @@ func TestCoreModSig02Screens(t *testing.T) {
 	}
 
 	// The same form pressed again is the same send.
-	twice := sf.submit().must(http.StatusOK, "This was already sent. Nothing went out again.")
+	twice := sf.submit().must(http.StatusOK, "The existing request was reused.")
 	if n := len(d.docuseal().CallsTo(http.MethodPost, "/api/submissions/pdf")); n != 1 {
 		t.Fatalf("a second press sent again: %d submissions", n)
 	}
@@ -550,6 +550,41 @@ func selected(c *control, value string) bool {
 		}
 	}
 	return false
+}
+
+func TestCoreDocSigScreenRetriesRefusedSendWithFreshKey(t *testing.T) {
+	d := newDocEnv(t, docOpts{edition: "pro"})
+	file := d.upload(d.c.Staff, d.matter, "Letter.pdf", "application/pdf", []byte(taggedPDF))
+	p := d.openItem(coretest.Staff, "send-for-signature", d.matter)
+	p.get(p.path + "&" + url.Values{"file_id": {file}, "as_is": {"true"}}.Encode())
+	form := p.form("sign", "Send for signature").set("title", "Original title")
+	key := form.field("idempotency_key").value
+	d.setHold(func(r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == docuSealPDFCreate {
+			r.Header.Del("X-Auth-Token")
+		}
+	})
+	first := form.submit()
+	id := d.text(`SELECT request_id FROM form_sends WHERE idempotency_key = $1`, key)
+	reason := d.text(`SELECT last_error FROM document_requests WHERE id = $1 AND state = 'error'`, id)
+	if !strings.Contains(reason, "DocuSeal refused the request") {
+		t.Fatalf("saved failure = %q", reason)
+	}
+	retry := first.must(http.StatusOK, reason).form("sign", "Send for signature")
+	retryKey := retry.field("idempotency_key").value
+	if retryKey == "" || retryKey == key || retry.field("title").value != "Original title" {
+		t.Fatal("the failure form did not keep the posted title and replace the key")
+	}
+	d.setHold(nil)
+	old := form.submit().must(http.StatusOK, reason).form("sign", "Send for signature")
+	if old.field("idempotency_key").value == key || len(d.docuseal().CallsTo(http.MethodPost, docuSealPDFCreate)) != 1 {
+		t.Fatal("the original key retried the failed request")
+	}
+	retry.set("title", "Corrected title").submit().must(http.StatusOK, "Sent for signature.")
+	if d.count(`SELECT count(*) FROM document_requests WHERE id <> $1 AND state = 'sent' AND file_id = $2 AND title = 'Corrected title'`, id, file) != 1 ||
+		len(d.docuseal().Submissions()) != 1 || d.mailsWith(d.avery, "Sign here:") != 1 {
+		t.Fatal("the corrected form did not send a new request with the selected file")
+	}
 }
 
 // MOD-SIG-01 and 11.3 (screens): an admin maps a DocuSeal template on the mapping screen;

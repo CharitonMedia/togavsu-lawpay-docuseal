@@ -544,41 +544,48 @@ func (s *Server) sweepReminders(ctx context.Context, st Settings) error {
 		return err
 	}
 	for _, d := range all {
-		g, found, err := s.requestByID(ctx, d.signing)
-		if err != nil {
+		if err := s.sendDueReminder(ctx, st, d.signer, d.signing, d.at, now); err != nil {
 			return err
 		}
-		var sg *RequestSigner
-		for i := range g.Signers {
-			if g.Signers[i].ID == d.signer {
-				sg = &g.Signers[i]
-			}
+	}
+	return nil
+}
+
+func (s *Server) sendDueReminder(ctx context.Context, st Settings, signer, request string, at, now time.Time) error {
+	lock, err := s.tryRequestLock(ctx, invitationLock, request)
+	if err != nil || lock == nil {
+		return err
+	}
+	defer discardRequestConnection(lock)
+	g, found, err := s.requestByID(ctx, request)
+	if err != nil || !found || g.State == "voiding" {
+		return err
+	}
+	for _, sg := range g.Signers {
+		if sg.ID != signer || sg.invitationPending {
+			continue
 		}
 		switch {
-		case !found || sg == nil:
-			continue
 		case g.State != "sent":
-			s.stopReminder(ctx, d.signer, g.State)
-			continue
+			s.stopReminder(ctx, signer, g.State)
 		case sg.Status != "sent":
-			s.stopReminder(ctx, d.signer, sg.Status)
-			continue
+			s.stopReminder(ctx, signer, sg.Status)
 		case g.ExpiresAt != nil && !now.Before(*g.ExpiresAt):
-			s.stopReminder(ctx, d.signer, "expired")
-			continue
+			s.stopReminder(ctx, signer, "expired")
+		default:
+			res, err := s.c.DB.ExecContext(ctx, `UPDATE reminder_schedule SET sent_count = sent_count + 1,
+				next_at = next_at + every_days * interval '1 day',
+				stopped_at = CASE WHEN sent_count + 1 >= max_count THEN $3::timestamptz END,
+				stop_reason = CASE WHEN sent_count + 1 >= max_count THEN 'max' ELSE '' END
+				WHERE signer_id = $1 AND next_at = $2 AND stopped_at IS NULL`, signer, at, now)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n == oneRow {
+				s.deliver(ctx, coreapi.Service, st, g, sg, "reminder")
+			}
 		}
-		res, err := s.c.DB.ExecContext(ctx, `UPDATE reminder_schedule SET sent_count = sent_count + 1,
-			next_at = next_at + every_days * interval '1 day',
-			stopped_at = CASE WHEN sent_count + 1 >= max_count THEN $3::timestamptz END,
-			stop_reason = CASE WHEN sent_count + 1 >= max_count THEN 'max' ELSE '' END
-			WHERE signer_id = $1 AND next_at = $2 AND stopped_at IS NULL`, d.signer, d.at, now)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n != oneRow {
-			continue
-		}
-		s.deliver(ctx, coreapi.Service, st, g, *sg, "reminder")
+		break
 	}
 	return nil
 }

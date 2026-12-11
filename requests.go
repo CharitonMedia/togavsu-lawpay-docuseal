@@ -997,11 +997,12 @@ func fieldRole(tpl adapters.Template, field string, signers []resolvedSigner) st
 // by email instead, as a contract request does for a text it drops; with no email on the
 // contact, the sender is told in app, once for each signer.
 func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Request, sg RequestSigner, purpose string) []string {
-	notes, _ := s.deliverWithReceipts(ctx, a, st, g, sg, purpose, false)
+	notes, _ := s.deliverWithReceipts(ctx, actor{auth: a}, st, g, sg, purpose, false)
 	return notes
 }
 
-func (s *Server) deliverWithReceipts(ctx context.Context, a coreapi.Auth, st Settings, g Request, sg RequestSigner, purpose string, durable bool) ([]string, error) {
+func (s *Server) deliverWithReceipts(ctx context.Context, sender actor, st Settings, g Request, sg RequestSigner, purpose string, durable bool) ([]string, error) {
+	a := sender.auth
 	var notes []string
 	var retry error
 	delivered := false
@@ -1045,6 +1046,9 @@ func (s *Server) deliverWithReceipts(ctx context.Context, a coreapi.Auth, st Set
 	// the portal ticked gets the DocuSeal link by email and the portal isn't counted sent.
 	portalOK := has(sg.DeliverBy, byPortal) && portalSigner(g, sg)
 	viaPortal := sg.UserID == "" && (portalOK || (has(sg.DeliverBy, byText) && textOK))
+	if durable && sg.invitationViaPortal != nil {
+		viaPortal = *sg.invitationViaPortal
+	}
 	// emailInstead: the text can't go and nothing else ticked reaches the signer.
 	emailInstead := sg.UserID == "" && has(sg.DeliverBy, byText) && !textOK && textNote == noteTextBeforePortal &&
 		!has(sg.DeliverBy, byEmail) && !portalOK
@@ -1109,13 +1113,21 @@ func (s *Server) deliverWithReceipts(ctx context.Context, a coreapi.Auth, st Set
 			record(byEmail, "failed", "no_link", lead+"The email didn't go out: DocuSeal didn't give the signing link. Use Resend.")
 			return
 		}
+		mailAuth := a
+		if durable {
+			mailAuth, err = s.invitationMailAuth(ctx, sg, sender.userID, a, viaPortal)
+			if err != nil {
+				retry = errors.Join(retry, err)
+				return
+			}
+		}
 		if sg.UserID != "" {
-			res, err = s.core.MailUsers(ctx, a, g.MatterID, []string{sg.UserID}, subject, body+"\n\nSign here: "+url, "")
+			res, err = s.core.MailUsers(ctx, mailAuth, g.MatterID, []string{sg.UserID}, subject, body+"\n\nSign here: "+url, "")
 		} else if viaPortal {
-			res, err = s.core.Mail(ctx, a, g.MatterID, []string{sg.ContactID}, subject,
+			res, err = s.core.Mail(ctx, mailAuth, g.MatterID, []string{sg.ContactID}, subject,
 				body+"\n\nSign in to the client portal to review and sign it.", signLink(g.ID))
 		} else {
-			res, err = s.core.Mail(ctx, a, g.MatterID, []string{sg.ContactID}, subject, body+"\n\nSign here: "+url, "")
+			res, err = s.core.Mail(ctx, mailAuth, g.MatterID, []string{sg.ContactID}, subject, body+"\n\nSign here: "+url, "")
 		}
 		switch {
 		case durable && retryInvitation(err):
@@ -1246,7 +1258,7 @@ func retryInvitation(err error) bool {
 	var ce *coreapi.Error
 	return !errors.As(err, &ce) || ce.Status >= http.StatusInternalServerError ||
 		ce.Status == http.StatusRequestTimeout || ce.Status == http.StatusTooManyRequests ||
-		ce.Status == http.StatusUnauthorized || ce.Status == http.StatusForbidden
+		ce.Status == http.StatusUnauthorized
 }
 
 // Delivery notes for a text that can't open the portal's signing page.
@@ -1400,9 +1412,12 @@ type RequestSigner struct {
 	RemindersSent int        `json:"reminders_sent"`
 	NextReminder  *time.Time `json:"next_reminder_at,omitempty"`
 
-	submitterID       string
-	textTo            string
-	invitationPending bool
+	submitterID         string
+	textTo              string
+	invitationPending   bool
+	invitationUseSender bool
+	invitationMailBy    *string
+	invitationViaPortal *bool
 }
 
 const requestCols = `g.id, g.kind, g.title, g.matter_id, COALESCE(g.file_id, ''), COALESCE(g.fee_agreement_id, ''), g.source, g.docuseal_template_id,
@@ -1473,9 +1488,10 @@ func (s *Server) loadSigners(ctx context.Context, gs []*Request) error {
 	rows, err := s.c.DB.QueryContext(ctx, `SELECT r.request_id, r.signer_id, r.position, r.role_label, r.role_kind, COALESCE(r.contact_id, ''),
 		COALESCE(r.user_id, ''), array_to_string(r.deliver_by, ','), r.sign_order, r.status, r.docuseal_submitter_id, r.sent_at, r.signed_at, r.declined_at,
 		r.delivery_note, COALESCE(m.sent_count, 0), m.next_at, m.stopped_at, COALESCE(sg.text_to_e164, ''),
-		EXISTS (SELECT 1 FROM signer_invitations WHERE signer_id = r.signer_id)
+		i.signer_id IS NOT NULL, COALESCE(i.use_sender, false), i.mail_attempt_by, i.mail_via_portal
 		FROM request_signers r LEFT JOIN reminder_schedule m ON m.signer_id = r.signer_id
 		LEFT JOIN signers sg ON sg.request_id = r.request_id AND sg.id = r.signer_id
+		LEFT JOIN signer_invitations i ON i.signer_id = r.signer_id
 		WHERE r.request_id = ANY($1) ORDER BY r.request_id, r.position`, ids)
 	if err != nil {
 		return err
@@ -1487,7 +1503,8 @@ func (s *Server) loadSigners(ctx context.Context, gs []*Request) error {
 		var ways string
 		var sent, signed, declined, next, stopped sql.NullTime
 		if err := rows.Scan(&gid, &sg.ID, &sg.Position, &sg.Role, &sg.Kind, &sg.ContactID, &sg.UserID, &ways, &sg.Order, &sg.Status,
-			&sg.submitterID, &sent, &signed, &declined, &sg.DeliveryNote, &sg.RemindersSent, &next, &stopped, &sg.textTo, &sg.invitationPending); err != nil {
+			&sg.submitterID, &sent, &signed, &declined, &sg.DeliveryNote, &sg.RemindersSent, &next, &stopped,
+			&sg.textTo, &sg.invitationPending, &sg.invitationUseSender, &sg.invitationMailBy, &sg.invitationViaPortal); err != nil {
 			return err
 		}
 		sg.DeliverBy = strings.Split(ways, ",")
@@ -1496,6 +1513,16 @@ func (s *Server) loadSigners(ctx context.Context, gs []*Request) error {
 			sg.NextReminder = tp(next)
 		}
 		g := by[gid]
+		switch {
+		case sg.invitationMailBy != nil && *sg.invitationMailBy == "unattempted":
+			sg.invitationMailBy = nil
+		case sg.invitationPending && sg.invitationMailBy == nil:
+			sender := ""
+			if sg.invitationUseSender {
+				sender = g.SentBy
+			}
+			sg.invitationMailBy = &sender
+		}
 		g.Signers = append(g.Signers, sg)
 	}
 	if err := rows.Err(); err != nil {
@@ -1599,15 +1626,9 @@ func (s *Server) Requests(ctx context.Context, v viewer, matter, status string) 
 
 // GetRequest reads one request the viewer can see.
 func (s *Server) GetRequest(ctx context.Context, a actor, id string) (Request, error) {
-	g, found, err := s.requestByID(ctx, id)
+	g, err := s.visibleRequest(ctx, a, id)
 	if err != nil {
 		return Request{}, err
-	}
-	if !found {
-		return Request{}, errNotFound
-	}
-	if _, err := s.core.GetMatter(ctx, a.auth, g.MatterID); err != nil {
-		return Request{}, notFoundAs(err)
 	}
 	if g.Kind == "document" {
 		if err := s.reconcileRequestDispatch(ctx, id, a); err != nil {
@@ -1616,6 +1637,17 @@ func (s *Server) GetRequest(ctx context.Context, a actor, id string) (Request, e
 		if current, err := s.requestView(ctx, id); err == nil {
 			g = current
 		}
+	}
+	return g, nil
+}
+
+func (s *Server) visibleRequest(ctx context.Context, a actor, id string) (Request, error) {
+	g, err := s.requestView(ctx, id)
+	if err != nil {
+		return Request{}, err
+	}
+	if _, err := s.core.GetMatter(ctx, a.auth, g.MatterID); err != nil {
+		return Request{}, notFoundAs(err)
 	}
 	return g, nil
 }
@@ -1631,15 +1663,12 @@ func (s *Server) ResendSigner(ctx context.Context, a actor, id, signer string) (
 	if !a.canEdit() {
 		return Request{}, errForbidden
 	}
-	g, err := s.GetRequest(ctx, a, id)
+	g, err := s.visibleRequest(ctx, a, id)
 	if err != nil {
 		return Request{}, err
 	}
 	if g.Kind != "document" {
 		return Request{}, fail(http.StatusConflict, "fee_agreement", "Resend a fee agreement from its panel.")
-	}
-	if g.State != "sent" {
-		return Request{}, fail(http.StatusConflict, "not_sent", "Only an open request can be resent.")
 	}
 	lock, err := s.tryRequestLock(ctx, invitationLock, id)
 	if err != nil {
@@ -1649,26 +1678,50 @@ func (s *Server) ResendSigner(ctx context.Context, a actor, id, signer string) (
 		return Request{}, invitationPending()
 	}
 	defer discardRequestConnection(lock)
-	var pending bool
-	if err := s.c.DB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM signer_invitations i JOIN signers sg ON sg.id = i.signer_id
-		WHERE i.request_id = $1 AND ($2 = '' OR sg.id = $2) AND sg.status = 'sent')`, id, signer).Scan(&pending); err != nil {
+	current, err := s.requestView(ctx, id)
+	if err != nil {
 		return Request{}, err
 	}
-	if pending {
-		return Request{}, invitationPending()
+	if current.State != "sent" {
+		return Request{}, fail(http.StatusConflict, "not_sent", "Only an open request can be resent.")
 	}
-	sent := false
+	wasPending := map[string]bool{}
 	for _, sg := range g.Signers {
-		if (signer == "" || sg.ID == signer) && sg.Status == "sent" {
-			s.deliver(ctx, a.auth, st, g, sg, "resend")
-			sent = true
+		wasPending[sg.ID] = sg.invitationPending
+	}
+	sent, resumed := false, false
+	var retry error
+	for _, sg := range current.Signers {
+		if (signer != "" && sg.ID != signer) || sg.Status != "sent" {
+			continue
 		}
+		switch {
+		case sg.invitationPending:
+			if err := s.deliverInvitation(ctx, a, st, current, sg); err != nil {
+				retry = errors.Join(retry, err)
+			} else {
+				resumed = true
+			}
+		case !wasPending[sg.ID]:
+			s.deliver(ctx, a.auth, st, current, sg, "resend")
+		}
+		sent = true
+	}
+	if resumed {
+		s.deleteDispatch(ctx, id, true)
+	}
+	if retry != nil {
+		s.c.Logf("lawpay-docuseal: resuming invitations for request %s: %v", id, retry)
+		if errors.Is(retry, errInvitationNeedsSender) {
+			return Request{}, errInvitationNeedsSender
+		}
+		return Request{}, invitationPending()
 	}
 	if !sent {
 		if signer == "" {
 			return Request{}, fail(http.StatusConflict, "not_sent", "No signer is waiting for the link.")
 		}
-		for _, sg := range g.Signers {
+		for _, sg := range current.Signers {
 			if sg.ID == signer {
 				return Request{}, fail(http.StatusConflict, "not_sent", sg.Role+" isn't waiting for the link.")
 			}
