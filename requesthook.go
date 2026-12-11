@@ -428,16 +428,7 @@ func (s *Server) sweepReminders(ctx context.Context, st Settings) error {
 		if n, _ := res.RowsAffected(); n != oneRow {
 			continue
 		}
-		if _, ok := s.deliver(ctx, coreapi.Service, st, g, *sg, "reminder"); !ok {
-			// A reminder that reached no one isn't counted, and doesn't use up the last.
-			_, err := s.c.DB.ExecContext(ctx, `UPDATE reminder_schedule SET sent_count = sent_count - 1,
-				stopped_at = CASE WHEN stop_reason = 'max' THEN NULL ELSE stopped_at END,
-				stop_reason = CASE WHEN stop_reason = 'max' THEN '' ELSE stop_reason END
-				WHERE signer_id = $1 AND sent_count > 0`, d.signer)
-			if err != nil {
-				return err
-			}
-		}
+		s.deliver(ctx, coreapi.Service, st, g, *sg, "reminder")
 	}
 	return nil
 }

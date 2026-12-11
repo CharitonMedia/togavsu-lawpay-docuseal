@@ -105,7 +105,8 @@ var (
 // migrationProblems checks one migration file's statements and gives each one not
 // allowed. An ALTER COLUMN ... USING may fill only a column an ADD COLUMN added earlier
 // in the same file, never one on signings: rewriting an existing column's rows is a
-// row write by another name.
+// row write by another name. No ADD COLUMN on signings either: the rule allows no
+// ALTER of signings. Names are compared in lower case, as Postgres folds them.
 func migrationProblems(name, text string) []string {
 	var lines []string
 	for _, l := range strings.Split(text, "\n") {
@@ -124,11 +125,19 @@ func migrationProblems(name, text string) []string {
 			out = append(out, fmt.Sprintf("%s: statement not allowed: %.60s", name, stmt))
 			continue
 		}
+		// Postgres folds unquoted names to lower case, so Signings is signings.
 		if m := addColumnRe.FindStringSubmatch(stmt); m != nil {
-			added[m[1]+"."+m[2]] = true
+			tbl, col := strings.ToLower(m[1]), strings.ToLower(m[2])
+			if tbl == "signings" {
+				out = append(out, fmt.Sprintf("%s: no ADD COLUMN on signings: %.60s", name, stmt))
+			}
+			added[tbl+"."+col] = true
 		}
-		if m := usingRe.FindStringSubmatch(stmt); m != nil && (m[1] == "signings" || !added[m[1]+"."+m[2]]) {
-			out = append(out, fmt.Sprintf("%s: USING may fill only a column this file added, never on signings: %.60s", name, stmt))
+		if m := usingRe.FindStringSubmatch(stmt); m != nil {
+			tbl, col := strings.ToLower(m[1]), strings.ToLower(m[2])
+			if tbl == "signings" || !added[tbl+"."+col] {
+				out = append(out, fmt.Sprintf("%s: USING may fill only a column this file added, never on signings: %.60s", name, stmt))
+			}
 		}
 		if strings.Contains(stmt, "REFERENCES core.") && strings.Count(stmt, "REFERENCES") != strings.Count(stmt, "ON DELETE RESTRICT") {
 			out = append(out, fmt.Sprintf("%s: a foreign key without ON DELETE RESTRICT in %.60s", name, stmt))
@@ -165,12 +174,18 @@ func TestMigrationsOnlyCreate(t *testing.T) {
 }
 
 // The checker refuses a USING clause that rewrites an existing column, one that fills a
-// column added in another file or later in the same file, and any on signings.
+// column added in another file or later in the same file, any on signings in any case,
+// and an ADD COLUMN on signings.
 func TestMigrationCheckerRefusesUsing(t *testing.T) {
 	good := "ALTER TABLE signers ADD COLUMN mark BOOLEAN NOT NULL DEFAULT false;\n" +
 		"ALTER TABLE signers ALTER COLUMN mark TYPE BOOLEAN USING (status = 'sent');"
 	if p := migrationProblems("good.sql", good); len(p) != 0 {
 		t.Fatalf("a USING on a column the file added: %v", p)
+	}
+	mixed := "ALTER TABLE Signers ADD COLUMN Mark BOOLEAN NOT NULL DEFAULT false;\n" +
+		"ALTER TABLE signers ALTER COLUMN mark TYPE BOOLEAN USING (status = 'sent');"
+	if p := migrationProblems("mixed.sql", mixed); len(p) != 0 {
+		t.Fatalf("a USING on a column the file added in another case: %v", p)
 	}
 	for name, text := range map[string]string{
 		"existing column": "ALTER TABLE signers ALTER COLUMN status TYPE TEXT USING ('signed');",
@@ -178,6 +193,10 @@ func TestMigrationCheckerRefusesUsing(t *testing.T) {
 		"added after":     "ALTER TABLE signers ALTER COLUMN mark TYPE BOOLEAN USING (true);\nALTER TABLE signers ADD COLUMN mark BOOLEAN NOT NULL DEFAULT false;",
 		"signings":        "ALTER TABLE signings ADD COLUMN mark BOOLEAN NOT NULL DEFAULT false;\nALTER TABLE signings ALTER COLUMN mark TYPE BOOLEAN USING (true);",
 		"signings column": "ALTER TABLE signings ALTER COLUMN state TYPE TEXT USING ('executed');",
+		"mixed-case":      "ALTER TABLE Signings ADD COLUMN mark BOOLEAN NOT NULL DEFAULT false;\nALTER TABLE Signings ALTER COLUMN mark TYPE BOOLEAN USING (true);",
+		"mixed-case only": "ALTER TABLE SIGNINGS ALTER COLUMN State TYPE TEXT USING ('executed');",
+		"add on signings": "ALTER TABLE signings ADD COLUMN mark BOOLEAN NOT NULL DEFAULT false;",
+		"add mixed-case":  "ALTER TABLE Signings ADD COLUMN mark BOOLEAN NOT NULL DEFAULT false;",
 	} {
 		if p := migrationProblems(name+".sql", text); len(p) == 0 {
 			t.Errorf("%s: the checker let it through", name)

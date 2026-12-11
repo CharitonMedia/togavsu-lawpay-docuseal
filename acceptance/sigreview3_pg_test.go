@@ -11,7 +11,7 @@ import (
 // Third review of texted signing links (PR 14): a text-only signer on a request sent
 // before the upgrade gets the DocuSeal link by email instead on the automatic paths (the
 // next signer's link after a form.completed webhook, and reminders). With no email on
-// the contact, the sender is told in app and the reminder isn't counted.
+// the contact, the sender is told in app once; the reminder still counts toward the max.
 
 // noteEmailInstead follows the note when a text-only signer's link goes by email.
 const noteEmailInstead = " The DocuSeal link goes by email instead."
@@ -88,8 +88,8 @@ func TestCoreModSig05TextOnlyNextAfterUpgrade(t *testing.T) {
 }
 
 // Third review fix 1, reminder path: sent text-only signers marked by the upgrade. The
-// reminder to one with an email goes by email with the DocuSeal link and is counted; to
-// one with no email it delivers nothing, isn't counted, and the sender is told.
+// reminder to one with an email goes by email with the DocuSeal link; to one with no
+// email it delivers nothing and the sender is told, once. Both count toward the max.
 func TestCoreModSig05TextOnlyReminderAfterUpgrade(t *testing.T) {
 	d := newDocEnv(t, docOpts{edition: "pro", texting: true})
 	d.portalAccess(d.taylor)
@@ -116,17 +116,44 @@ func TestCoreModSig05TextOnlyReminderAfterUpgrade(t *testing.T) {
 		t.Fatalf("reminder to a text-only signer with an email: %d DocuSeal mails, count %d, note %q", d.mailsWith(d.taylor, docuseal),
 			d.remindersSent(tid), d.noteOf(id, "Co-client"))
 	}
-	if len(d.textsTo(jordan)) != 1 || d.remindersSent(jid) != 0 || d.noteOf(id, "Third") != noteBeforePortal+noteEmailInstead+" "+noEmailNote {
+	if len(d.textsTo(jordan)) != 1 || d.remindersSent(jid) != 1 || d.noteOf(id, "Third") != noteBeforePortal+noteEmailInstead+" "+noEmailNote {
 		t.Fatalf("reminder to a text-only signer with no email: count %d, note %q", d.remindersSent(jid), d.noteOf(id, "Third"))
 	}
 	if d.signingNotes() != notes+1 {
 		t.Fatalf("the sender got %d notices, want 1", d.signingNotes()-notes)
 	}
-	// The next reminder tries again: it still isn't counted, and the sender is told again.
+	// The next reminder tries again and counts; the sender isn't told a second time.
 	d.clock.Advance(3 * 24 * time.Hour)
 	d.sweep()
-	if d.remindersSent(tid) != 2 || d.remindersSent(jid) != 0 || d.signingNotes() != notes+2 ||
-		d.count(`SELECT count(*) FROM reminder_schedule WHERE signer_id = $1 AND stopped_at IS NULL`, jid) != 1 {
+	if d.remindersSent(tid) != 2 || d.remindersSent(jid) != 2 || d.signingNotes() != notes+1 {
 		t.Fatalf("second reminder: counts %d and %d, %d notices", d.remindersSent(tid), d.remindersSent(jid), d.signingNotes()-notes)
+	}
+}
+
+// Fourth review fix 1: a reminder that reaches no one still counts, so the schedule
+// stops at its max and the sender hears about the signer once.
+func TestCoreModSig05UndeliverableReminderStopsAtMax(t *testing.T) {
+	d := newDocEnv(t, docOpts{edition: "pro", texting: true})
+	jordan := d.noEmailClient("Jordan", "+12175550177")
+	pdf := d.upload(d.c.Staff, d.matter, "Letter.pdf", "application/pdf", []byte(sigPDF))
+	g := d.sendDoc(map[string]any{"file_id": pdf, "title": "Old letter", "order": "all_at_once", "signers": []map[string]any{
+		{"role": "Third", "contact_id": jordan, "deliver_by": []string{"text"}}},
+		"fields":    []map[string]any{placed("s1", "signature", 1, 0.1, 0.8)},
+		"reminders": map[string]any{"every_days": 3, "max": 2}})
+	jid := jsonStr(t, signer(t, g, "Third"), "id")
+	d.upgrade()
+	notes := d.signingNotes()
+	for range 4 {
+		d.clock.Advance(3 * 24 * time.Hour)
+		d.sweep()
+	}
+	if d.remindersSent(jid) != 2 || d.count(`SELECT count(*) FROM reminder_schedule WHERE signer_id = $1 AND stop_reason = 'max'`, jid) != 1 {
+		t.Fatalf("count %d; the schedule didn't stop at its max", d.remindersSent(jid))
+	}
+	if n := d.count(`SELECT count(*) FROM signer_deliveries WHERE signer_id = $1 AND purpose = 'reminder' AND channel = 'email'`, jid); n != 2 {
+		t.Fatalf("%d reminder emails tried, want 2", n)
+	}
+	if d.signingNotes() != notes+1 {
+		t.Fatalf("the sender got %d notices, want 1", d.signingNotes()-notes)
 	}
 }

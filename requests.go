@@ -893,13 +893,12 @@ func (s *Server) sendNext(ctx context.Context, a coreapi.Auth, st Settings, g Re
 
 // deliver sends one signer the link by every way ticked, records each try, and keeps a
 // note the sender sees when one didn't go. A text that can't go never stops the email.
-// It reports whether any way went.
 //
 // A text-only signer on a request sent before texted links opened in the portal (the
 // signer migration 0010 marked, or a request with no shared copy) gets the DocuSeal link
 // by email instead, as a contract request does for a text it drops; with no email on the
-// contact, the sender is told in app.
-func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Request, sg RequestSigner, purpose string) ([]string, bool) {
+// contact, the sender is told in app, once for each signer.
+func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Request, sg RequestSigner, purpose string) []string {
 	// A text carries the portal's signing page, so it goes only when that page can open
 	// for this signer; a request sent before texts opened in the portal may have no page.
 	textOK, textNote := true, ""
@@ -944,6 +943,13 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 	}
 	if len([]rune(subject)) > maxSubjectRunes {
 		subject = string([]rune(subject)[:maxSubjectRunes])
+	}
+	// told: the sender already heard that this signer's link didn't go by email instead.
+	// Such a signer has email unticked, so only an email-instead try records an email.
+	told := false
+	if emailInstead {
+		_ = s.c.DB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM signer_deliveries
+			WHERE signer_id = $1 AND channel = $2 AND status = 'failed')`, sg.ID, byEmail).Scan(&told)
 	}
 	var notes []string
 	delivered := false
@@ -1057,8 +1063,8 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 		notes = append([]string{dropped}, notes...)
 	}
 	_, _ = s.c.DB.ExecContext(ctx, `UPDATE signers SET delivery_note = $2 WHERE id = $1`, sg.ID, strings.Join(notes, " "))
-	if emailInstead && !delivered && g.SentBy != "" {
-		// Nothing reached the signer: tell the sender, as for a declined or expired request.
+	if emailInstead && !delivered && !told && g.SentBy != "" {
+		// Nothing reached the signer: tell the sender once, as for a declined or expired request.
 		title := sg.Role + " didn't get the signing link for " + g.Title
 		if len([]rune(title)) > maxSubjectRunes {
 			title = string([]rune(title)[:maxSubjectRunes])
@@ -1067,7 +1073,7 @@ func (s *Server) deliver(ctx context.Context, a coreapi.Auth, st Settings, g Req
 			s.c.Logf("lawpay-docuseal: notice for signer %s of request %s failed: %v", sg.ID, g.ID, err)
 		}
 	}
-	return notes, delivered
+	return notes
 }
 
 // Delivery notes for a text that can't open the portal's signing page.
