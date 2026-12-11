@@ -739,7 +739,7 @@
       "name": "Idempotency-Key",
       "in": "header",
       "required": false,
-      "description": "Optional key so a retried send answers with the first request instead of sending twice.",
+      "description": "A retry with the same key and body returns the request the first call made in its current state, without sending it again. To try again after a failed send, use a new key.",
       "schema": {
        "type": "string"
       }
@@ -767,7 +767,7 @@
       }
      },
      "409": {
-      "description": "The first send with this Idempotency-Key is still in progress (request_in_progress).",
+      "description": "DocuSeal isn't set up (not_configured), or another call with this Idempotency-Key just finished and its request was removed (request_in_progress). For request_in_progress, retry the same call.",
       "content": {
        "application/json": {
         "schema": {
@@ -787,7 +787,7 @@
       }
      },
      "422": {
-      "description": "The Idempotency-Key was already used with a different request body (idempotency_key_reused).",
+      "description": "The Idempotency-Key was already used with a different request body or matter (idempotency_key_reused), or the request failed validation (validation_failed).",
       "content": {
        "application/json": {
         "schema": {

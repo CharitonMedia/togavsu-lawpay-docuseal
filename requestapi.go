@@ -3,13 +3,10 @@ package lawpaydocuseal
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"errors"
 	"io"
 	"net/http"
-	"strings"
-	"time"
 )
 
 // requestRoutes are the JSON endpoints for signing any document (PRD 11.9): DocuSeal
@@ -57,76 +54,49 @@ func (s *Server) requestRoutes(m *http.ServeMux) {
 		return http.StatusOK, map[string]any{"data": gs}, err
 	}))
 	m.HandleFunc("POST /api/requests", s.api(func(ctx context.Context, v viewer, r *http.Request) (int, any, error) {
-		key := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 		body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+one))
 		if err != nil {
-			return 0, nil, err
+			return zero, nil, err
 		}
 		if len(body) > maxBody {
-			return 0, nil, fail(http.StatusRequestEntityTooLarge, "body_too_large", "The request body is too large.")
+			return zero, nil, fail(http.StatusRequestEntityTooLarge, "body_too_large", "The request body is too large.")
 		}
 		var in SendInput
 		if err := decodeBody(body, &in); err != nil {
-			return 0, nil, err
+			return zero, nil, err
 		}
 		if in.MatterID == "" {
 			in.MatterID = v.Matter()
 		}
+		key := r.Header.Get("Idempotency-Key")
 		if key == "" {
 			g, err := s.SendRequest(ctx, v.actor(), in)
 			return http.StatusCreated, g, err
 		}
-		// A replay must not hand back signing details to someone who may no longer send.
 		if !v.canEdit() {
-			return 0, nil, errForbidden
+			return zero, nil, errForbidden
 		}
-		// The fingerprint covers the matter the request lands on, so the same bytes sent
-		// from two matters don't match.
-		sum := sha256.Sum256(append([]byte(in.MatterID+"\x00"), body...))
-		fp := hex.EncodeToString(sum[:])
-		now := s.now()
-		res, err := s.c.DB.ExecContext(ctx, `INSERT INTO api_request_keys (user_id, idempotency_key, fingerprint, created_at)
-			VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`, v.UserID, key, fp, now)
-		if err != nil {
-			return 0, nil, err
+		digest := sha256.Sum256([]byte(key))
+		fingerprint := sha256.Sum256(append([]byte(in.MatterID+"\x00"), body...))
+		requestKey := apiRequestKey{
+			userID:      v.UserID,
+			digest:      hex.EncodeToString(digest[:]),
+			fingerprint: hex.EncodeToString(fingerprint[:]),
 		}
-		if n, _ := res.RowsAffected(); n != noRows {
-			return s.sendClaimed(ctx, v, key, in)
-		}
-		var reqID *string
-		var storedFP string
-		var createdAt time.Time
-		err = s.c.DB.QueryRowContext(ctx, `SELECT request_id, fingerprint, created_at FROM api_request_keys
-			WHERE user_id = $1 AND idempotency_key = $2`, v.UserID, key).Scan(&reqID, &storedFP, &createdAt)
-		if errors.Is(err, sql.ErrNoRows) {
-			// The first call released its claim between our insert and this read.
-			return 0, nil, errRequestInProgress
-		}
-		if err != nil {
-			return 0, nil, err
-		}
-		if storedFP != fp {
-			return 0, nil, fail(http.StatusUnprocessableEntity, "idempotency_key_reused",
-				"This Idempotency-Key was already used with a different request body. Use a new key.")
-		}
-		if reqID != nil {
-			g, err := s.GetRequest(ctx, v.actor(), *reqID)
+		g, found, err := s.replayRequest(ctx, v, requestKey)
+		if found || err != nil {
 			return http.StatusCreated, g, err
 		}
-		// A claim left with no request for 15 minutes is from a call that died between
-		// claiming and linking; one retry may take it over.
-		if now.Sub(createdAt) > 15*minute {
-			res, err := s.c.DB.ExecContext(ctx, `UPDATE api_request_keys SET created_at = $3
-				WHERE user_id = $1 AND idempotency_key = $2 AND request_id IS NULL AND created_at = $4`,
-				v.UserID, key, now, createdAt)
-			if err != nil {
-				return 0, nil, err
-			}
-			if n, _ := res.RowsAffected(); n != noRows {
-				return s.sendClaimed(ctx, v, key, in)
-			}
+		in.requestKey = &requestKey
+		g, err = s.SendRequest(ctx, v.actor(), in)
+		if !errors.Is(err, errKeyTaken) {
+			return http.StatusCreated, g, err
 		}
-		return 0, nil, errRequestInProgress
+		g, found, err = s.replayRequest(ctx, v, requestKey)
+		if !found && err == nil {
+			return zero, nil, fail(http.StatusConflict, "request_in_progress", "Another call with this key just finished. Send the call again.")
+		}
+		return http.StatusCreated, g, err
 	}))
 	m.HandleFunc("GET /api/requests/{id}", s.api(func(ctx context.Context, v viewer, r *http.Request) (int, any, error) {
 		if !v.staff() {
@@ -151,33 +121,20 @@ func (s *Server) requestRoutes(m *http.ServeMux) {
 	}))
 }
 
-var errRequestInProgress = fail(http.StatusConflict, "request_in_progress",
-	"This request is still going out. Check the signature requests in a moment.")
-
-// sendClaimed sends a request whose Idempotency-Key this call holds. A failure before
-// the signers' links go out releases the key so a retry can send; a later failure ties
-// the key to the request, so a retry gets that request back and nothing is sent twice.
-func (s *Server) sendClaimed(ctx context.Context, v viewer, key string, in SendInput) (int, any, error) {
-	bg := context.WithoutCancel(ctx)
-	g, err := s.SendRequest(ctx, v.actor(), in)
-	id := g.ID
-	if err != nil {
-		late, ok := IsSendLateError(err)
-		if !ok {
-			_, _ = s.c.DB.ExecContext(bg, `DELETE FROM api_request_keys WHERE user_id = $1 AND idempotency_key = $2 AND request_id IS NULL`, v.UserID, key)
-			return 0, nil, err
-		}
-		id = late
-	}
-	if _, lerr := s.c.DB.ExecContext(bg, `UPDATE api_request_keys SET request_id = $3 WHERE user_id = $1 AND idempotency_key = $2`,
-		v.UserID, key, id); lerr != nil {
-		s.c.Logf("lawpay-docuseal: send API key %s not linked to request %s: %v", key, id, lerr)
-		if err == nil {
-			err = lerr
-		}
+func (s *Server) replayRequest(ctx context.Context, v viewer, key apiRequestKey) (Request, bool, error) {
+	var fingerprint, id string
+	err := s.c.DB.QueryRowContext(ctx, `SELECT fingerprint, request_id FROM api_request_keys
+		WHERE user_id = $1 AND key_sha256 = $2`, key.userID, key.digest).Scan(&fingerprint, &id)
+	if errors.Is(err, errNoRows) {
+		return Request{}, false, nil
 	}
 	if err != nil {
-		return 0, nil, err
+		return Request{}, false, err
 	}
-	return http.StatusCreated, g, nil
+	if fingerprint != key.fingerprint {
+		return Request{}, true, fail(http.StatusUnprocessableEntity, "idempotency_key_reused",
+			"This Idempotency-Key was already used with a different request body or matter. Use a new key.")
+	}
+	g, err := s.GetRequest(ctx, v.actor(), id)
+	return g, true, err
 }

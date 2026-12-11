@@ -5,251 +5,227 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
+	"strings"
+	"sync"
 	"testing"
-	"time"
 
 	"github.com/CharitonMedia/togavsu/pkg/modulekit/coretest"
 )
 
-// apiWithHeader calls the module API as who with extra headers.
-func (e *coreEnv) apiWithHeader(method, path, who string, header map[string]string, body any) resp {
-	e.t.Helper()
-	var raw []byte
-	if body != nil {
-		raw, _ = json.Marshal(body)
+func (d *docEnv) postRequest(token, key string, body []byte) resp {
+	d.t.Helper()
+	headers := map[string]string{coretest.ContextHeader: token, "Content-Type": "application/json"}
+	if key != "" {
+		headers["Idempotency-Key"] = key
 	}
-	h := map[string]string{coretest.ContextHeader: e.ctxFor(who), "Content-Type": "application/json"}
-	for k, v := range header {
-		h[k] = v
-	}
-	return e.send(method, e.modURL()+path, h, raw)
+	return d.send(http.MethodPost, d.modURL()+"/api/requests", headers, body)
 }
 
-// A retried POST /api/requests with an Idempotency-Key sends the document once and
-// answers with the first request; a different body under the same key is refused; a
-// second user with the same key sends separately; no header still sends each time.
+func (d *docEnv) requestBody() map[string]any {
+	d.t.Helper()
+	pdf := d.upload(d.c.Staff, d.matter, "Letter.pdf", "application/pdf", []byte(sigPDF))
+	return map[string]any{
+		"matter_id": d.matter, "file_id": pdf, "title": "Letter",
+		"signers": []map[string]any{{"contact_id": d.avery}},
+		"fields":  []map[string]any{placed("s1", "signature", 1, 0.1, 0.8)},
+	}
+}
+
+func requestJSON(t *testing.T, body map[string]any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
 func TestCoreDocSigRequestIdempotency(t *testing.T) {
 	d := newDocEnv(t, docOpts{edition: "pro"})
-	pdf := d.upload(d.c.Staff, d.matter, "Letter.pdf", "application/pdf", []byte(sigPDF))
-	body := map[string]any{"matter_id": d.matter, "file_id": pdf, "title": "Retried letter",
-		"signers": []map[string]any{{"contact_id": d.avery}}, "fields": []map[string]any{placed("s1", "signature", 1, 0.1, 0.8)}}
-	key := "synthetic-api-retry-" + randHex()
+	body := d.requestBody()
+	raw := requestJSON(t, body)
+	staff := d.ctxFor(coretest.Staff)
+	// A raw key this long is too large for a Postgres index entry.
+	key := strings.Repeat("k", 4096) + randHex()
+	sum := sha256.Sum256([]byte(key))
+	digest := hex.EncodeToString(sum[:])
 
-	first := d.apiWithHeader(http.MethodPost, "/api/requests", coretest.Staff, map[string]string{"Idempotency-Key": key}, body)
+	const sentLinks = `SELECT count(*) FROM signer_deliveries WHERE purpose = 'link' AND status = 'sent'`
+	beforeSubmissions := len(d.docuseal().Submissions())
+	beforeLinks := d.count(sentLinks)
+	first := d.postRequest(staff, key, raw)
 	if first.status != http.StatusCreated {
 		t.Fatalf("first send: %d %s", first.status, first.body)
 	}
 	id := first.str(t, "id")
-	sent := len(d.docuseal().Submissions())
-	links := d.count(`SELECT count(*) FROM signer_deliveries sd JOIN signers sg ON sg.id = sd.signer_id
-		WHERE sg.request_id = $1 AND sd.purpose = 'link' AND sd.status = 'sent'`, id)
-	if links < 1 {
-		t.Fatalf("first send delivered %d links", links)
+	if got := len(d.docuseal().Submissions()); got != beforeSubmissions+1 {
+		t.Fatalf("first send made %d submissions, want 1", got-beforeSubmissions)
 	}
-	again := d.apiWithHeader(http.MethodPost, "/api/requests", coretest.Staff, map[string]string{"Idempotency-Key": key}, body)
+	if got := d.count(sentLinks); got != beforeLinks+1 {
+		t.Fatalf("first send delivered %d links, want 1", got-beforeLinks)
+	}
+	again := d.postRequest(staff, key, raw)
 	if again.status != http.StatusCreated || again.str(t, "id") != id {
 		t.Fatalf("repeat send: %d %s, want 201 for %s", again.status, again.body, id)
 	}
-	if got := len(d.docuseal().Submissions()); got != sent {
-		t.Fatalf("repeat send made %d submissions, want %d", got, sent)
+	if got := len(d.docuseal().Submissions()); got != beforeSubmissions+1 {
+		t.Fatalf("first send and retry made %d submissions, want 1", got-beforeSubmissions)
 	}
-	if got := d.count(`SELECT count(*) FROM signer_deliveries sd JOIN signers sg ON sg.id = sd.signer_id
-		WHERE sg.request_id = $1 AND sd.purpose = 'link' AND sd.status = 'sent'`, id); got != links {
-		t.Fatalf("repeat send delivered %d links, want %d", got, links)
+	if got := d.count(sentLinks); got != beforeLinks+1 {
+		t.Fatalf("first send and retry delivered %d links, want 1", got-beforeLinks)
 	}
-	if d.count(`SELECT count(*) FROM api_request_keys WHERE user_id = $1 AND idempotency_key = $2 AND request_id = $3 AND fingerprint IS NOT NULL`, d.c.Staff, key, id) != 1 {
-		t.Fatal("the key is not linked to the request with its fingerprint")
-	}
-
-	// Different body under same key -> 422 idempotency_key_reused.
-	changed := map[string]any{"matter_id": d.matter, "file_id": pdf, "title": "Different letter",
-		"signers": []map[string]any{{"contact_id": d.avery}}, "fields": []map[string]any{placed("s1", "signature", 1, 0.1, 0.8)}}
-	reused := d.apiWithHeader(http.MethodPost, "/api/requests", coretest.Staff, map[string]string{"Idempotency-Key": key}, changed)
-	if reused.status != http.StatusUnprocessableEntity || reused.str(t, "code") != "idempotency_key_reused" {
-		t.Fatalf("different body: %d %s", reused.status, reused.body)
-	}
-	if got := len(d.docuseal().Submissions()); got != sent {
-		t.Fatalf("a different body sent the document: %d submissions, want %d", got, sent)
+	if n := d.count(`SELECT count(*) FROM api_request_keys WHERE user_id = $1 AND key_sha256 = $2 AND request_id = $3`, d.c.Staff.ID, digest, id); n != 1 {
+		t.Fatalf("staff key links to %d requests, want 1", n)
 	}
 
-	// Second user with same key sends separately (keys are per user).
-	body2 := map[string]any{"matter_id": d.matter, "file_id": pdf, "title": "Other user letter",
-		"signers": []map[string]any{{"contact_id": d.avery}}, "fields": []map[string]any{placed("s1", "signature", 1, 0.1, 0.8)}}
-	otherKey := key
-	other := d.apiWithHeader(http.MethodPost, "/api/requests", coretest.Attorney, map[string]string{"Idempotency-Key": otherKey}, body2)
-	if other.status != http.StatusCreated {
-		t.Fatalf("other user send: %d %s", other.status, other.body)
+	body["title"] = "Different letter"
+	changed := d.postRequest(staff, key, requestJSON(t, body))
+	if changed.status != http.StatusUnprocessableEntity || changed.str(t, "code") != "idempotency_key_reused" {
+		t.Fatalf("different body: %d %s", changed.status, changed.body)
 	}
-	otherID := other.str(t, "id")
-	if otherID == id {
-		t.Fatalf("other user got same request id")
-	}
-	if got := len(d.docuseal().Submissions()); got != sent+1 {
-		t.Fatalf("other user send didn't create submission: %d want %d", got, sent+1)
-	}
-	if d.count(`SELECT count(*) FROM api_request_keys WHERE user_id = $1 AND idempotency_key = $2 AND request_id = $3`, d.c.Attorney, otherKey, otherID) != 1 {
-		t.Fatal("other user key not linked")
+	if got := len(d.docuseal().Submissions()); got != beforeSubmissions+1 {
+		t.Fatalf("different body made a submission: %d total, want %d", got, beforeSubmissions+1)
 	}
 
-	// Same key, different user (staff again but different key) - already covered above.
-	// Now test same user, same key but different matter (fingerprint includes matter_id).
-	// Create another matter for the same user.
-	matter2 := d.clientMatter("Second matter")
-	pdf2 := d.upload(d.c.Staff, matter2, "Letter2.pdf", "application/pdf", []byte(sigPDF))
-	body3 := map[string]any{"matter_id": matter2, "file_id": pdf2, "title": "Different matter",
-		"signers": []map[string]any{{"contact_id": d.avery}}, "fields": []map[string]any{placed("s1", "signature", 1, 0.1, 0.8)}}
-	key3 := "synthetic-api-retry-" + randHex()
-	third := d.apiWithHeader(http.MethodPost, "/api/requests", coretest.Staff, map[string]string{"Idempotency-Key": key3}, body3)
-	if third.status != http.StatusCreated {
-		t.Fatalf("third send: %d %s", third.status, third.body)
+	other := d.postRequest(d.ctxFor(coretest.Attorney), key, raw)
+	if other.status != http.StatusCreated || other.str(t, "id") == id {
+		t.Fatalf("other user send: %d %s, want 201 and a new request", other.status, other.body)
 	}
-	// Replay with same key but different matter_id in body (should fail with 422).
-	replayDiffMatter := d.apiWithHeader(http.MethodPost, "/api/requests", coretest.Staff, map[string]string{"Idempotency-Key": key3}, body)
-	if replayDiffMatter.status != http.StatusUnprocessableEntity || replayDiffMatter.str(t, "code") != "idempotency_key_reused" {
-		t.Fatalf("different matter body: %d %s", replayDiffMatter.status, replayDiffMatter.body)
+	if got := len(d.docuseal().Submissions()); got != beforeSubmissions+2 {
+		t.Fatalf("two users made %d submissions, want 2", got-beforeSubmissions)
+	}
+	if n := d.count(`SELECT count(*) FROM api_request_keys WHERE user_id = $1 AND key_sha256 = $2 AND request_id = $3`, d.c.Attorney.ID, digest, other.str(t, "id")); n != 1 {
+		t.Fatalf("attorney key links to %d requests, want 1", n)
 	}
 
-	// No key still sends each time.
-	before := len(d.docuseal().Submissions())
-	one := d.api(http.MethodPost, "/api/requests", coretest.Staff, body)
-	two := d.api(http.MethodPost, "/api/requests", coretest.Staff, body)
+	one := d.postRequest(staff, "", raw)
+	two := d.postRequest(staff, "", raw)
 	if one.status != http.StatusCreated || two.status != http.StatusCreated || one.str(t, "id") == two.str(t, "id") {
 		t.Fatalf("no key: %d %s and %d %s", one.status, one.body, two.status, two.body)
 	}
-	if got := len(d.docuseal().Submissions()); got != before+2 {
-		t.Fatalf("no key sent %d submissions, want %d", got-before, 2)
+	if got := len(d.docuseal().Submissions()); got != beforeSubmissions+4 {
+		t.Fatalf("two unkeyed sends made %d submissions, want 2", got-beforeSubmissions-2)
 	}
 }
 
-// Oversized body returns 413 before hashing or sending.
+func TestCoreDocSigRequestIdempotencyViewerMatter(t *testing.T) {
+	d := newDocEnv(t, docOpts{edition: "pro"})
+	body := d.requestBody()
+	delete(body, "matter_id")
+	raw := requestJSON(t, body)
+	otherMatter := d.clientMatter("Second matter")
+	key := "synthetic-viewer-matter-" + randHex()
+
+	first := d.postRequest(d.c.ContextFor(coretest.Staff, modID, d.matter), key, raw)
+	if first.status != http.StatusCreated || first.str(t, "matter_id") != d.matter {
+		t.Fatalf("first viewer matter: %d %s", first.status, first.body)
+	}
+	other := d.postRequest(d.c.ContextFor(coretest.Staff, modID, otherMatter), key, raw)
+	if other.status != http.StatusUnprocessableEntity || other.str(t, "code") != "idempotency_key_reused" {
+		t.Fatalf("second viewer matter: %d %s", other.status, other.body)
+	}
+}
+
 func TestCoreDocSigRequestIdempotencyOversizedBody(t *testing.T) {
 	d := newDocEnv(t, docOpts{edition: "pro"})
-	pdf := d.upload(d.c.Staff, d.matter, "Letter.pdf", "application/pdf", []byte(sigPDF))
-	body := map[string]any{"matter_id": d.matter, "file_id": pdf, "title": "Big",
-		"signers": []map[string]any{{"contact_id": d.avery}}, "fields": []map[string]any{placed("s1", "signature", 1, 0.1, 0.8)}}
-	raw, _ := json.Marshal(body)
-	// Pad to exceed maxBody (1MB).
-	padding := make([]byte, 1<<20+100-len(raw))
-	bigBody := append(raw, padding...)
-	key := "synthetic-oversized-" + randHex()
-	h := map[string]string{coretest.ContextHeader: d.ctxFor(coretest.Staff), "Content-Type": "application/json", "Idempotency-Key": key}
-	r := d.send(http.MethodPost, d.modURL()+"/api/requests", h, bigBody)
+	const maxRequestBody = 1 << 20
+	raw := append([]byte("{}"), strings.Repeat(" ", maxRequestBody-1)...)
+	r := d.postRequest(d.ctxFor(coretest.Staff), "synthetic-oversized-"+randHex(), raw)
 	if r.status != http.StatusRequestEntityTooLarge || r.str(t, "code") != "body_too_large" {
-		t.Fatalf("oversized: %d %s", r.status, r.body)
+		t.Fatalf("oversized body: %d %s", r.status, r.body)
 	}
-	// No submission should have been created.
-	if len(d.docuseal().Submissions()) != 0 {
-		t.Fatalf("oversized body created submission")
-	}
-}
-
-// Same key, request in progress returns 409.
-func TestCoreDocSigRequestIdempotencyInProgress(t *testing.T) {
-	d := newDocEnv(t, docOpts{edition: "pro"})
-	pdf := d.upload(d.c.Staff, d.matter, "Letter.pdf", "application/pdf", []byte(sigPDF))
-	body := map[string]any{"matter_id": d.matter, "file_id": pdf, "title": "In progress",
-		"signers": []map[string]any{{"contact_id": d.avery}}, "fields": []map[string]any{placed("s1", "signature", 1, 0.1, 0.8)}}
-	key := "synthetic-inprogress-" + randHex()
-
-	// Insert a claim with no request_id and recent created_at.
-	now := time.Now().UTC()
-	_, err := d.mdb.Exec(`INSERT INTO api_request_keys (user_id, idempotency_key, fingerprint, created_at)
-		VALUES ($1, $2, $3, $4)`, d.c.Staff, key, "dummy-fingerprint", now)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Now call the API with the same key and a matching body (we need to match fingerprint).
-	// Since we can't easily compute the fingerprint here, we test the 409 path by
-	// inserting a row that will be found but has no request_id.
-	// The handler will return 409 request_in_progress.
-	reused := d.apiWithHeader(http.MethodPost, "/api/requests", coretest.Staff, map[string]string{"Idempotency-Key": key}, body)
-	if reused.status != http.StatusConflict || reused.str(t, "code") != "request_in_progress" {
-		t.Fatalf("in progress: %d %s", reused.status, reused.body)
+	if got := len(d.docuseal().Submissions()); got != 0 {
+		t.Fatalf("oversized body made %d submissions", got)
 	}
 }
 
-// Stale claim (older than 15 minutes, no request_id) can be taken over.
-func TestCoreDocSigRequestIdempotencyStaleClaim(t *testing.T) {
-	d := newDocEnv(t, docOpts{edition: "pro"})
-	pdf := d.upload(d.c.Staff, d.matter, "Letter.pdf", "application/pdf", []byte(sigPDF))
-	body := map[string]any{"matter_id": d.matter, "file_id": pdf, "title": "Stale claim",
-		"signers": []map[string]any{{"contact_id": d.avery}}, "fields": []map[string]any{placed("s1", "signature", 1, 0.1, 0.8)}}
-	raw, _ := json.Marshal(body)
-	fp := sha256.Sum256(append([]byte(d.matter), raw...))
-	fingerprint := hex.EncodeToString(fp[:])
-	key := "synthetic-stale-" + randHex()
-
-	// Insert a stale claim (older than 15 minutes).
-	stale := time.Now().UTC().Add(-20 * time.Minute)
-	_, err := d.mdb.Exec(`INSERT INTO api_request_keys (user_id, idempotency_key, fingerprint, created_at)
-		VALUES ($1, $2, $3, $4)`, d.c.Staff, key, fingerprint, stale)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Now call the API with the same key and body. Should take over and send.
-	send := d.apiWithHeader(http.MethodPost, "/api/requests", coretest.Staff, map[string]string{"Idempotency-Key": key}, body)
-	if send.status != http.StatusCreated {
-		t.Fatalf("stale claim takeover: %d %s", send.status, send.body)
-	}
-	id := send.str(t, "id")
-	if got := len(d.docuseal().Submissions()); got != 1 {
-		t.Fatalf("stale claim didn't send: %d submissions", got)
-	}
-	if d.count(`SELECT count(*) FROM api_request_keys WHERE user_id = $1 AND idempotency_key = $2 AND request_id = $3`, d.c.Staff, key, id) != 1 {
-		t.Fatal("stale claim not linked after takeover")
-	}
-}
-
-// Role check: user without send role cannot replay.
 func TestCoreDocSigRequestIdempotencyRoleCheck(t *testing.T) {
 	d := newDocEnv(t, docOpts{edition: "pro"})
-	pdf := d.upload(d.c.Staff, d.matter, "Letter.pdf", "application/pdf", []byte(sigPDF))
-	body := map[string]any{"matter_id": d.matter, "file_id": pdf, "title": "Role check",
-		"signers": []map[string]any{{"contact_id": d.avery}}, "fields": []map[string]any{placed("s1", "signature", 1, 0.1, 0.8)}}
+	raw := requestJSON(t, d.requestBody())
 	key := "synthetic-role-" + randHex()
 
-	// First send as staff (has role).
-	first := d.apiWithHeader(http.MethodPost, "/api/requests", coretest.Staff, map[string]string{"Idempotency-Key": key}, body)
+	first := d.postRequest(d.ctxFor(coretest.Staff), key, raw)
 	if first.status != http.StatusCreated {
 		t.Fatalf("first send: %d %s", first.status, first.body)
 	}
-	_ = first.str(t, "id")
-
-	// Now try replay as client (no send role). Should get 403 forbidden.
-	replay := d.apiWithHeader(http.MethodPost, "/api/requests", coretest.ClientRole, map[string]string{"Idempotency-Key": key}, body)
-	if replay.status != http.StatusForbidden {
-		t.Fatalf("client replay: %d %s, want 403", replay.status, replay.body)
+	d.c.Admin.Must(http.StatusOK, http.MethodPatch, "/api/v1/users/"+d.c.Staff.ID,
+		map[string]any{"roles": []string{coretest.Accountant}})
+	replay := d.postRequest(d.c.ContextFor(coretest.Staff, modID, ""), key, raw)
+	if replay.status != http.StatusForbidden || replay.str(t, "code") != "forbidden" {
+		t.Fatalf("replay after role change: %d %s, want 403", replay.status, replay.body)
 	}
-	// No new submission.
 	if got := len(d.docuseal().Submissions()); got != 1 {
-		t.Fatalf("client replay created submission: %d", got)
+		t.Fatalf("replay after role change: %d submissions, want 1", got)
 	}
 }
 
-// Lookup race: if the claiming insert conflicts but the lookup finds no row, return 409.
-func TestCoreDocSigRequestIdempotencyLookupRace(t *testing.T) {
+func TestCoreDocSigRequestIdempotencyCreateRefused(t *testing.T) {
 	d := newDocEnv(t, docOpts{edition: "pro"})
-	pdf := d.upload(d.c.Staff, d.matter, "Letter.pdf", "application/pdf", []byte(sigPDF))
-	body := map[string]any{"matter_id": d.matter, "file_id": pdf, "title": "Lookup race",
-		"signers": []map[string]any{{"contact_id": d.avery}}, "fields": []map[string]any{placed("s1", "signature", 1, 0.1, 0.8)}}
-	key := "synthetic-race-" + randHex()
+	raw := requestJSON(t, d.requestBody())
+	token := d.ctxFor(coretest.Staff)
+	key := "synthetic-refused-" + randHex()
+	const createPath = "/api/submissions/pdf"
 
-	// Insert and immediately delete to simulate a rolled-back claim.
-	_, err := d.mdb.Exec(`INSERT INTO api_request_keys (user_id, idempotency_key, fingerprint, created_at)
-		VALUES ($1, $2, $3, $4)`, d.c.Staff, key, "dummy", time.Now().UTC())
-	if err != nil {
-		t.Fatal(err)
+	d.setting("docuseal_api_key", "dsk_"+randHex())
+	first := d.postRequest(token, key, raw)
+	d.setting("docuseal_api_key", d.secrets["docuseal_api_key"])
+	if first.status != http.StatusBadGateway || first.str(t, "code") != "docuseal_failed" {
+		t.Fatalf("refused send: %d %s", first.status, first.body)
 	}
-	_, err = d.mdb.Exec(`DELETE FROM api_request_keys WHERE user_id = $1 AND idempotency_key = $2`, d.c.Staff, key)
-	if err != nil {
-		t.Fatal(err)
+	sum := sha256.Sum256([]byte(key))
+	id := d.text(`SELECT request_id FROM api_request_keys WHERE user_id = $1 AND key_sha256 = $2`, d.c.Staff.ID, hex.EncodeToString(sum[:]))
+	replay := d.postRequest(token, key, raw)
+	if replay.status != http.StatusCreated || replay.str(t, "id") != id || replay.str(t, "state") != "error" {
+		t.Fatalf("replay of refused send: %d %s, want 201 for failed request %s", replay.status, replay.body, id)
 	}
+	if got := len(d.docuseal().CallsTo(http.MethodPost, createPath)); got != 1 {
+		t.Fatalf("first send and retry made %d create calls, want 1", got)
+	}
+}
 
-	// Now call the API. The INSERT will conflict (row existed), but the lookup will find nothing -> 409.
-	reused := d.apiWithHeader(http.MethodPost, "/api/requests", coretest.Staff, map[string]string{"Idempotency-Key": key}, body)
-	if reused.status != http.StatusConflict || reused.str(t, "code") != "request_in_progress" {
-		t.Fatalf("lookup race: %d %s", reused.status, reused.body)
+func TestCoreDocSigRequestIdempotencyConcurrent(t *testing.T) {
+	d := newDocEnv(t, docOpts{edition: "pro"})
+	raw := requestJSON(t, d.requestBody())
+	token := d.ctxFor(coretest.Staff)
+	key := "synthetic-concurrent-" + randHex()
+
+	// Hold the first create until the other API call returns the request in sending state.
+	release := make(chan struct{})
+	var firstCreate sync.Once
+	d.setHold(func(r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/api/submissions/pdf" {
+			hold := false
+			firstCreate.Do(func() { hold = true })
+			if hold {
+				<-release
+			}
+		}
+	})
+	responses := make(chan resp, 2)
+	start := make(chan struct{})
+	for range 2 {
+		go func() {
+			var r resp
+			defer func() { responses <- r }()
+			<-start
+			r = d.postRequest(token, key, raw)
+		}()
+	}
+	close(start)
+	first := <-responses
+	close(release)
+	second := <-responses
+
+	if first.status != http.StatusCreated || second.status != http.StatusCreated || first.str(t, "id") != second.str(t, "id") {
+		t.Fatalf("concurrent sends: %d %s and %d %s, want 201 and the same request", first.status, first.body, second.status, second.body)
+	}
+	if first.str(t, "state") != "sending" || second.str(t, "state") != "sent" {
+		t.Fatalf("concurrent sends: first response %s, second response %s, want sending then sent", first.body, second.body)
+	}
+	if got := len(d.docuseal().Submissions()); got != 1 {
+		t.Fatalf("concurrent sends made %d submissions, want 1", got)
+	}
+	if got := d.count(`SELECT count(*) FROM document_requests`); got != 1 {
+		t.Fatalf("concurrent sends made %d requests, want 1", got)
 	}
 }
