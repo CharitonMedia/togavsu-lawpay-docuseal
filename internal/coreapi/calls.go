@@ -356,6 +356,11 @@ func (c *Client) StoreFile(ctx context.Context, a Auth, matter, name, mediaType 
 	return f, err
 }
 
+// UnshareFile removes a matter file from client access.
+func (c *Client) UnshareFile(ctx context.Context, a Auth, id string) error {
+	return c.Do(ctx, http.MethodPatch, Path("/api/v1/files", id), a, map[string]bool{"shared_with_client": false}, nil)
+}
+
 // FileGrant asks for a background publication grant on matter (delivered on
 // file.background_authorized).
 func (c *Client) FileGrant(ctx context.Context, matter string) error {

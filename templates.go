@@ -333,9 +333,13 @@ type Layout struct {
 }
 
 func (s *Server) layout(ctx context.Context, file string) (Layout, bool, error) {
+	return readLayout(ctx, s.c.DB, file)
+}
+
+func readLayout(ctx context.Context, db requestDB, file string) (Layout, bool, error) {
 	l := Layout{FileID: file}
 	var signers, fields []byte
-	err := s.c.DB.QueryRowContext(ctx, `SELECT version_id, signers, fields, updated_at FROM field_layouts WHERE file_id = $1`, file).
+	err := db.QueryRowContext(ctx, `SELECT version_id, signers, fields, updated_at FROM field_layouts WHERE file_id = $1`, file).
 		Scan(&l.VersionID, &signers, &fields, &l.UpdatedAt)
 	if errors.Is(err, errNoRows) {
 		return l, false, nil

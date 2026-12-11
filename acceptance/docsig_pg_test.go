@@ -35,10 +35,12 @@ const (
 )
 
 type docOpts struct {
-	edition       string
-	declineEditor bool
-	texting       bool
-	consumer      bool
+	edition        string
+	declineEditor  bool
+	texting        bool
+	consumer       bool
+	maxModuleConns int
+	afterCore      func(*http.Request, *http.Response)
 }
 
 // textCall is one sms.send.v1 call the texting fixture took.
@@ -51,11 +53,10 @@ type docEnv struct {
 	*coreEnv
 	opts docOpts
 
-	dsMu      sync.Mutex
-	dss       *fake.DocuSealServer
-	hold      func(*http.Request) // hold for DocuSeal calls
-	coreHold  func(*http.Request) // hold for core calls
-	coreCalls []*http.Request     // recorded core calls for assertions
+	dsMu     sync.Mutex
+	dss      *fake.DocuSealServer
+	hold     func(*http.Request) // hold for DocuSeal calls
+	coreHold func(*http.Request) // hold for core calls
 
 	smsMu    sync.Mutex
 	texts    []textCall
@@ -97,24 +98,6 @@ func (d *docEnv) coreHoldFor() func(*http.Request) {
 	return d.coreHold
 }
 
-func (d *docEnv) recordCoreCall(req *http.Request) {
-	d.dsMu.Lock()
-	defer d.dsMu.Unlock()
-	d.coreCalls = append(d.coreCalls, req)
-}
-
-func (d *docEnv) coreCallsTo(path string) []*http.Request {
-	d.dsMu.Lock()
-	defer d.dsMu.Unlock()
-	var out []*http.Request
-	for _, req := range d.coreCalls {
-		if req.URL.Path == path {
-			out = append(out, req)
-		}
-	}
-	return out
-}
-
 // routeTransport sends the module's calls to the core or the DocuSeal fake and refuses
 // every other host, so no test reaches the network.
 type routeTransport struct{ d *docEnv }
@@ -124,8 +107,11 @@ func (r routeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if hold := r.d.coreHoldFor(); hold != nil {
 			hold(req)
 		}
-		r.d.recordCoreCall(req)
-		return r.d.tr.RoundTrip(req)
+		res, err := r.d.tr.RoundTrip(req)
+		if err == nil && r.d.opts.afterCore != nil {
+			r.d.opts.afterCore(req, res)
+		}
+		return res, err
 	}
 	if req.URL.Hostname() == fake.Host {
 		if ds := r.d.docuseal(); ds != nil {
@@ -180,6 +166,9 @@ func newDocEnv(t *testing.T, o docOpts) *docEnv {
 		tr: &coreTransport{base: c.URL}, tokens: map[string]string{}, matter: c.Open, client: c.ClientContact}
 	d := &docEnv{coreEnv: e, opts: o, optedOut: map[string]bool{}}
 	c.Serve(modID, func(m coretest.Module) http.Handler {
+		if o.maxModuleConns > 0 {
+			m.DB.SetMaxOpenConns(o.maxModuleConns)
+		}
 		srv := lawpaydocuseal.New(lawpaydocuseal.Config{Core: m.CoreURL, Token: m.Token, WebhookSecret: m.WebhookSecret, DB: m.DB,
 			HTTP: &http.Client{Transport: routeTransport{d}}, Clock: e.clock, SkewSeconds: 300, Logf: e.logs.Logf})
 		e.mu.Lock()

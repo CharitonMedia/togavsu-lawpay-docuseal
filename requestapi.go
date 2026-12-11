@@ -3,12 +3,12 @@ package lawpaydocuseal
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"hash/fnv"
 	"io"
 	"net/http"
-	"time"
 )
 
 // requestRoutes are the JSON endpoints for signing any document (PRD 11.9): DocuSeal
@@ -86,49 +86,8 @@ func (s *Server) requestRoutes(m *http.ServeMux) {
 			fingerprint: hex.EncodeToString(fingerprint[:]),
 		}
 
-		// For file uploads (DOCX or PDF), take a per-key lock before reading the file
-		// so concurrent calls with the same key don't both convert the same DOCX.
-		// The lock is held through the replay check, file conversion, and key insert.
-		if in.FileID != "" {
-			lockKey := advisoryLockKey(requestKey.userID, requestKey.digest)
-			g, found, err := s.withAdvisoryLockResult(ctx, lockKey, func(ctx context.Context) (Request, bool, error) {
-				return s.replayRequest(ctx, v, requestKey)
-			})
-			if err != nil {
-				return zero, nil, err
-			}
-			if found {
-				return http.StatusCreated, g, nil
-			}
-			in.requestKey = &requestKey
-			g, err = s.SendRequest(ctx, v.actor(), in)
-			if !errors.Is(err, errKeyTaken) {
-				return http.StatusCreated, g, err
-			}
-			// Key was taken by a concurrent call; replay under the lock.
-			g, found, err = s.withAdvisoryLockResult(ctx, lockKey, func(ctx context.Context) (Request, bool, error) {
-				return s.replayRequest(ctx, v, requestKey)
-			})
-			if !found && err == nil {
-				return zero, nil, fail(http.StatusConflict, "request_in_progress", "Another call with this key just finished. Send the call again.")
-			}
-			return http.StatusCreated, g, err
-		}
-
-		// No file: replay without a lock (templates don't convert).
-		g, found, err := s.replayRequest(ctx, v, requestKey)
-		if found || err != nil {
-			return http.StatusCreated, g, err
-		}
 		in.requestKey = &requestKey
-		g, err = s.SendRequest(ctx, v.actor(), in)
-		if !errors.Is(err, errKeyTaken) {
-			return http.StatusCreated, g, err
-		}
-		g, found, err = s.replayRequest(ctx, v, requestKey)
-		if !found && err == nil {
-			return zero, nil, fail(http.StatusConflict, "request_in_progress", "Another call with this key just finished. Send the call again.")
-		}
+		g, err := s.sendKeyedRequest(ctx, v.actor(), in)
 		return http.StatusCreated, g, err
 	}))
 	m.HandleFunc("GET /api/requests/{id}", s.api(func(ctx context.Context, v viewer, r *http.Request) (int, any, error) {
@@ -154,9 +113,60 @@ func (s *Server) requestRoutes(m *http.ServeMux) {
 	}))
 }
 
-func (s *Server) replayRequest(ctx context.Context, v viewer, key apiRequestKey) (Request, bool, error) {
+// requestDB lets a file send use the key transaction for every database read.
+type requestDB interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func lockRequestKey(ctx context.Context, tx *sql.Tx, key apiRequestKey) error {
+	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, advisoryLockKey(key.userID, key.digest))
+	return err
+}
+
+func (s *Server) sendKeyedRequest(ctx context.Context, a actor, in SendInput) (Request, error) {
+	key := *in.requestKey
+	if in.FileID != "" {
+		// Keep the lock from the replay lookup through conversion and key insertion.
+		tx, err := s.c.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return Request{}, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := lockRequestKey(ctx, tx, key); err != nil {
+			return Request{}, err
+		}
+		g, found, err := s.replayRequest(ctx, tx, a, key)
+		if err != nil {
+			return Request{}, err
+		}
+		if found {
+			return g, tx.Commit()
+		}
+		return s.sendRequest(ctx, a, in, tx)
+	}
+
+	// Templates have no conversion side effect. They can prepare in parallel and
+	// contend at the key insert, which also takes the lock used by file sends.
+	g, found, err := s.replayRequest(ctx, s.c.DB, a, key)
+	if found || err != nil {
+		return g, err
+	}
+	g, err = s.SendRequest(ctx, a, in)
+	if !errors.Is(err, errKeyTaken) {
+		return g, err
+	}
+	g, found, err = s.replayRequest(ctx, s.c.DB, a, key)
+	if !found && err == nil {
+		err = fail(http.StatusConflict, "request_in_progress", "Another call with this key just finished. Send the call again.")
+	}
+	return g, err
+}
+
+func (s *Server) replayRequest(ctx context.Context, db requestDB, a actor, key apiRequestKey) (Request, bool, error) {
 	var fingerprint, id string
-	err := s.c.DB.QueryRowContext(ctx, `SELECT fingerprint, request_id FROM api_request_keys
+	err := db.QueryRowContext(ctx, `SELECT fingerprint, request_id FROM api_request_keys
 		WHERE user_id = $1 AND key_sha256 = $2`, key.userID, key.digest).Scan(&fingerprint, &id)
 	if errors.Is(err, errNoRows) {
 		return Request{}, false, nil
@@ -168,60 +178,24 @@ func (s *Server) replayRequest(ctx context.Context, v viewer, key apiRequestKey)
 		return Request{}, true, fail(http.StatusUnprocessableEntity, "idempotency_key_reused",
 			"This Idempotency-Key was already used with a different request body or matter. Use a new key.")
 	}
-	g, err := s.GetRequest(ctx, v.actor(), id)
-	// If the request is stuck in sending state past the timeout, mark it error.
-	// Use sending_at if set, otherwise fall back to created_at for requests created before migration 0012.
-	if err == nil && g.State == "sending" {
-		var since time.Time
-		if g.sendingAt != nil {
-			since = *g.sendingAt
-		} else {
-			since = g.CreatedAt
-		}
-		if s.now().Sub(since) > sendTimeoutLimit {
-			reason := "The send did not finish and may need checking in DocuSeal."
-			// Conditional update: only mark error if still in sending state.
-			res, err := s.c.DB.ExecContext(ctx, `UPDATE document_requests SET state = 'error', last_error = $2, updated_at = $3
-				WHERE id = $1 AND state = 'sending'`, id, reason, s.now())
-			if err != nil {
-				return Request{}, false, err
-			}
-			n, _ := res.RowsAffected()
-			if n == oneRow {
-				g.State = "error"
-				g.LastError = reason
-			} else {
-				// State changed concurrently; reload to get the current state.
-				g, err = s.GetRequest(ctx, v.actor(), id)
-				if err != nil {
-					return Request{}, false, err
-				}
-			}
-		}
+	g, err := s.getRequest(ctx, db, a, id)
+	if err != nil || g.State != "sending" {
+		return g, true, err
+	}
+	// A retry may recover a send only after its renewable lease has expired.
+	// NULL has no ownership information, as with requests from before the lease.
+	const reason = "The send did not finish and may need checking in DocuSeal."
+	_, err = db.ExecContext(ctx, `UPDATE document_requests SET state = 'error', last_error = $2, updated_at = $3
+		WHERE id = $1 AND state = 'sending' AND send_lease_until <= clock_timestamp()`, id, reason, s.now())
+	if err != nil {
+		return Request{}, true, err
+	}
+	// Use the current row even when a sender won the update race.
+	g, found, err := requestByID(ctx, db, id)
+	if err == nil && !found {
+		err = errNotFound
 	}
 	return g, true, err
-}
-
-// withAdvisoryLockResult runs fn inside a short transaction holding pg_advisory_xact_lock
-// and returns the result from fn.
-func (s *Server) withAdvisoryLockResult(ctx context.Context, key int64, fn func(context.Context) (Request, bool, error)) (Request, bool, error) {
-	tx, err := s.c.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return Request{}, false, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, key); err != nil {
-		return Request{}, false, err
-	}
-	// Use the transaction's context for the callback.
-	g, found, err := fn(ctx)
-	if err != nil {
-		return Request{}, false, err
-	}
-	if err := tx.Commit(); err != nil {
-		return Request{}, false, err
-	}
-	return g, found, nil
 }
 
 // advisoryLockKey computes a 64-bit hash for pg_advisory_xact_lock from user id and key digest.

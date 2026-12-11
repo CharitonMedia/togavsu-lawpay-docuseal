@@ -739,7 +739,7 @@
       "name": "Idempotency-Key",
       "in": "header",
       "required": false,
-      "description": "A retry with the same key and body returns the request the first call made in its current state, without sending it again. To try again after a failed send, use a new key.",
+      "description": "A retry by the same user with the same key, request body, and effective matter returns the original request in its current state, without sending it again. To try again after a failed send, use a new key.",
       "schema": {
        "type": "string"
       }
@@ -757,7 +757,7 @@
     },
     "responses": {
       "201": {
-       "description": "OK. If an Idempotency-Key is provided and a request with that key already exists, the existing request is returned in its current state (which may be sending, sent, error, etc.).",
+       "description": "The request was created. A replay by the same user with the same Idempotency-Key, request body, and effective matter returns the existing request in its current state.",
        "content": {
         "application/json": {
          "schema": {
@@ -767,7 +767,7 @@
        }
       },
       "409": {
-       "description": "DocuSeal isn't set up (not_configured), or an Idempotency-Key conflict occurred but the existing request could not be found on replay (request_in_progress). For request_in_progress, retry the same call.",
+       "description": "DocuSeal isn't set up (not_configured), the existing request could not be found after a key conflict (request_in_progress), or the sender lost its lease and the send stopped (send_aborted). For request_in_progress, retry the same call.",
        "content": {
         "application/json": {
          "schema": {

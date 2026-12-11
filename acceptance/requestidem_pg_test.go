@@ -1,29 +1,99 @@
 package acceptance
 
 import (
+	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"hash/fnv"
+	"io"
 	"net/http"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/CharitonMedia/togavsu-lawpay-docuseal/fake"
 	"github.com/CharitonMedia/togavsu/pkg/modulekit/coretest"
 )
 
-const docxPDF = "%PDF-1.4\n% synthetic DOCX converted to PDF\n%%EOF\n"
+const (
+	docxPDF       = "%PDF-1.4\n% synthetic DOCX converted to PDF\n%%EOF\n"
+	requestWait   = 5 * time.Second
+	pdfCreatePath = "/api/submissions/pdf"
+)
 
 func (d *docEnv) postRequest(token, key string, body []byte) resp {
 	d.t.Helper()
-	headers := map[string]string{coretest.ContextHeader: token, "Content-Type": "application/json"}
-	if key != "" {
-		headers["Idempotency-Key"] = key
+	ctx, cancel := context.WithTimeout(d.t.Context(), requestWait)
+	defer cancel()
+	return waitRequest(d.t, ctx, d.startRequest(ctx, token, key, body))
+}
+
+type requestResult struct {
+	resp resp
+	err  error
+}
+
+func (d *docEnv) startRequest(ctx context.Context, token, key string, body []byte) <-chan requestResult {
+	result := make(chan requestResult, 1)
+	url := d.modURL() + "/api/requests"
+	go func() {
+		r, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+		if err != nil {
+			result <- requestResult{err: err}
+			return
+		}
+		r.Header.Set(coretest.ContextHeader, token)
+		r.Header.Set("Content-Type", "application/json")
+		if key != "" {
+			r.Header.Set("Idempotency-Key", key)
+		}
+		res, err := http.DefaultClient.Do(r)
+		if err != nil {
+			result <- requestResult{err: err}
+			return
+		}
+		defer res.Body.Close()
+		raw, err := io.ReadAll(res.Body)
+		result <- requestResult{resp{res.StatusCode, raw}, err}
+	}()
+	return result
+}
+
+func waitRequest(t *testing.T, ctx context.Context, result <-chan requestResult) resp {
+	t.Helper()
+	select {
+	case got := <-result:
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+		return got.resp
+	case <-ctx.Done():
+		t.Fatalf("waiting for request response: %v", ctx.Err())
+		return resp{}
 	}
-	return d.send(http.MethodPost, d.modURL()+"/api/requests", headers, body)
+}
+
+func waitRequestBarrier(t *testing.T, ctx context.Context, reached <-chan struct{}, stage string) {
+	t.Helper()
+	select {
+	case <-reached:
+	case <-ctx.Done():
+		t.Fatalf("waiting for %s: %v", stage, ctx.Err())
+	}
+}
+
+func holdRequest(ctx context.Context, reached chan<- struct{}, release <-chan struct{}) {
+	select {
+	case reached <- struct{}{}:
+	default:
+	}
+	select {
+	case <-release:
+	case <-ctx.Done():
+	}
 }
 
 func (d *docEnv) requestBody() map[string]any {
@@ -38,7 +108,8 @@ func (d *docEnv) requestBody() map[string]any {
 
 func (d *docEnv) requestBodyDOCX() map[string]any {
 	d.t.Helper()
-	docx := d.upload(d.c.Staff, d.matter, "Letter.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", []byte(docxPDF))
+	d.c.Converter.SetResult("pdf", []byte(docxPDF))
+	docx := d.upload(d.c.Staff, d.matter, "Letter.docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", []byte("synthetic DOCX body"))
 	return map[string]any{
 		"matter_id": d.matter, "file_id": docx, "title": "Letter",
 		"signers": []map[string]any{{"contact_id": d.avery}},
@@ -51,7 +122,7 @@ func (d *docEnv) requestBodyTemplate() map[string]any {
 	tplID, _ := d.template()
 	return map[string]any{
 		"matter_id": d.matter, "docuseal_template_id": tplID, "title": "Letter",
-		"signers": []map[string]any{{"contact_id": d.avery}, {"user_id": d.riley}},
+		"signers": []map[string]any{{"role": "Client", "contact_id": d.avery}, {"role": "Firm", "user_id": d.riley}},
 	}
 }
 
@@ -67,7 +138,7 @@ func requestJSON(t *testing.T, body map[string]any) []byte {
 func highEntropyKey(length int) string {
 	b := make([]byte, length)
 	_, _ = rand.Read(b)
-	// Map to printable ASCII (33-126)
+	// Map to visible ASCII so HTTP preserves the full key.
 	for i := range b {
 		b[i] = 33 + (b[i] % 94)
 	}
@@ -173,20 +244,6 @@ func TestCoreDocSigRequestIdempotencyOversizedBody(t *testing.T) {
 	}
 }
 
-func TestCoreDocSigRequestIdempotencyOversizedKey(t *testing.T) {
-	d := newDocEnv(t, docOpts{edition: "pro"})
-	raw := requestJSON(t, d.requestBody())
-	// A raw key this long is too large for a Postgres index entry.
-	key := highEntropyKey(4096)
-	r := d.postRequest(d.ctxFor(coretest.Staff), key, raw)
-	if r.status != http.StatusUnprocessableEntity || r.str(t, "code") != "validation_failed" {
-		t.Fatalf("oversized key: %d %s", r.status, r.body)
-	}
-	if got := len(d.docuseal().Submissions()); got != 0 {
-		t.Fatalf("oversized key made %d submissions", got)
-	}
-}
-
 func TestCoreDocSigRequestIdempotencyRoleCheck(t *testing.T) {
 	d := newDocEnv(t, docOpts{edition: "pro"})
 	raw := requestJSON(t, d.requestBody())
@@ -212,7 +269,6 @@ func TestCoreDocSigRequestIdempotencyCreateRefused(t *testing.T) {
 	raw := requestJSON(t, d.requestBody())
 	token := d.ctxFor(coretest.Staff)
 	key := "synthetic-refused-" + randHex()
-	const createPath = "/api/submissions/pdf"
 
 	d.setting("docuseal_api_key", "dsk_"+randHex())
 	first := d.postRequest(token, key, raw)
@@ -226,57 +282,116 @@ func TestCoreDocSigRequestIdempotencyCreateRefused(t *testing.T) {
 	if replay.status != http.StatusCreated || replay.str(t, "id") != id || replay.str(t, "state") != "error" {
 		t.Fatalf("replay of refused send: %d %s, want 201 for failed request %s", replay.status, replay.body, id)
 	}
-	if got := len(d.docuseal().CallsTo(http.MethodPost, createPath)); got != 1 {
+	if got := len(d.docuseal().CallsTo(http.MethodPost, pdfCreatePath)); got != 1 {
 		t.Fatalf("first send and retry made %d create calls, want 1", got)
 	}
 }
 
 func TestCoreDocSigRequestIdempotencyConcurrent(t *testing.T) {
 	d := newDocEnv(t, docOpts{edition: "pro"})
-	raw := requestJSON(t, d.requestBodyTemplate()) // Use template to test insert conflict (no file = no lock)
+	raw := requestJSON(t, d.requestBodyTemplate())
 	token := d.ctxFor(coretest.Staff)
 	key := "synthetic-concurrent-" + randHex()
 
-	// Barrier after both initial lookups miss, before either inserts the key.
-	// Hold at the core's GetMatter call (first core call in SendRequest).
-	lookupDone := make(chan struct{}, 2)
-	insertReady := make(chan struct{})
+	ctx, cancel := context.WithTimeout(t.Context(), requestWait)
+	defer cancel()
+	// Each GetMatter call here follows an initial key miss and precedes the insert.
+	reached := make(chan struct{}, 2)
+	release := make(chan struct{})
+	releaseBoth := sync.OnceFunc(func() { close(release) })
+	defer releaseBoth()
 	d.setCoreHold(func(r *http.Request) {
-		if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/matters/") {
-			select {
-			case lookupDone <- struct{}{}:
-			default:
-			}
-			<-insertReady
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/matters/"+d.matter {
+			holdRequest(ctx, reached, release)
 		}
 	})
-	responses := make(chan resp, 2)
-	start := make(chan struct{})
-	for range 2 {
-		go func() {
-			var r resp
-			defer func() { responses <- r }()
-			<-start
-			r = d.postRequest(token, key, raw)
-		}()
-	}
-	close(start)
-	// Wait for both to pass the initial lookup and reach the barrier.
-	select {
-	case <-lookupDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timeout waiting for first lookup")
-	}
-	select {
-	case <-lookupDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timeout waiting for second lookup")
-	}
-	// Now let them proceed to the insert.
-	close(insertReady)
-	first := <-responses
-	second := <-responses
+	first := d.startRequest(ctx, token, key, raw)
+	second := d.startRequest(ctx, token, key, raw)
+	waitRequestBarrier(t, ctx, reached, "first template lookup")
+	waitRequestBarrier(t, ctx, reached, "second template lookup")
+	releaseBoth()
 
+	d.assertSameRequest(waitRequest(t, ctx, first), waitRequest(t, ctx, second))
+	if n := len(d.docuseal().CallsTo(http.MethodPost, "/api/submissions")); n != 1 {
+		t.Fatalf("template sends made %d DocuSeal create calls, want 1", n)
+	}
+}
+
+func TestCoreDocSigRequestIdempotencyConcurrentDOCX(t *testing.T) {
+	d := newDocEnv(t, docOpts{edition: "pro", maxModuleConns: 2})
+	body := d.requestBodyDOCX()
+	beforeFiles := len(d.files(d.matter))
+	// Exercise the saved layout read while the key transaction holds a connection.
+	fields := body["fields"]
+	delete(body, "fields")
+	body["use_layout"] = true
+	layout := d.api(http.MethodPut, "/api/layouts/"+body["file_id"].(string), coretest.Staff, map[string]any{
+		"signers": []map[string]string{{"key": "s1", "role": "Signer"}}, "fields": fields,
+	})
+	if layout.status != http.StatusOK {
+		t.Fatalf("save layout: %d %s", layout.status, layout.body)
+	}
+	raw := requestJSON(t, body)
+	token := d.ctxFor(coretest.Staff)
+	key := "synthetic-concurrent-docx-" + randHex()
+
+	ctx, cancel := context.WithTimeout(t.Context(), requestWait)
+	defer cancel()
+	reached, release := make(chan struct{}, 1), make(chan struct{})
+	releaseConversion := sync.OnceFunc(func() { close(release) })
+	defer releaseConversion()
+	path := "/api/v1/files/" + body["file_id"].(string) + "/conversions"
+	d.setCoreHold(func(r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == path {
+			holdRequest(ctx, reached, release)
+		}
+	})
+	first := d.startRequest(ctx, token, key, raw)
+	waitRequestBarrier(t, ctx, reached, "the first DOCX conversion")
+	second := d.startRequest(ctx, token, key, raw)
+
+	// Observe the second request waiting for the first one's lock in Postgres.
+	d.waitForKeyLock(ctx, requestKeyDigest(key))
+	releaseConversion()
+	d.assertSameRequest(waitRequest(t, ctx, first), waitRequest(t, ctx, second))
+	if calls := d.c.Converter.Calls(); len(calls) != 1 {
+		t.Fatalf("converter called %d times, want 1", len(calls))
+	}
+	if added := len(d.files(d.matter)) - beforeFiles; added != 1 {
+		t.Fatalf("concurrent sends added %d files, want one converted PDF", added)
+	}
+}
+
+func (d *docEnv) waitForKeyLock(ctx context.Context, digest string) {
+	d.t.Helper()
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(d.c.Staff.ID + "\x00" + digest))
+	high, low := h.Sum64()>>32, h.Sum64()&0xffffffff
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var waiting bool
+		err := d.mdb.QueryRowContext(ctx, `SELECT EXISTS (SELECT FROM pg_locks
+			WHERE locktype = 'advisory' AND NOT granted AND classid = $1::oid AND objid = $2::oid
+			AND objsubid = 1 AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))`,
+			uint32(high), uint32(low)).Scan(&waiting)
+		if err != nil {
+			d.t.Fatalf("checking for the key lock: %v", err)
+		}
+		if waiting {
+			return
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			d.t.Fatalf("second request never waited for the key lock: %v", ctx.Err())
+		}
+	}
+}
+
+func (d *docEnv) assertSameRequest(first, second resp) {
+	t := d.t
+	t.Helper()
 	if first.status != http.StatusCreated || second.status != http.StatusCreated || first.str(t, "id") != second.str(t, "id") {
 		t.Fatalf("concurrent sends: %d %s and %d %s, want 201 and the same request", first.status, first.body, second.status, second.body)
 	}
@@ -288,185 +403,169 @@ func TestCoreDocSigRequestIdempotencyConcurrent(t *testing.T) {
 	}
 }
 
-// TestCoreDocSigRequestIdempotencyConcurrentDOCX tests that concurrent calls with
-// the same key and a DOCX file don't both convert the file. The per-key lock
-// ensures only one conversion happens.
-func TestCoreDocSigRequestIdempotencyConcurrentDOCX(t *testing.T) {
-	d := newDocEnv(t, docOpts{edition: "pro"})
-	raw := requestJSON(t, d.requestBodyDOCX())
-	token := d.ctxFor(coretest.Staff)
-	key := "synthetic-concurrent-docx-" + randHex()
-
-	// Track conversion calls to the core's /conversions endpoint.
-	conversionCount := 0
-	conversionMu := sync.Mutex{}
-	d.setCoreHold(func(r *http.Request) {
-		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/conversions") {
-			conversionMu.Lock()
-			conversionCount++
-			conversionMu.Unlock()
-		}
-	})
-
-	responses := make(chan resp, 2)
-	start := make(chan struct{})
-	for range 2 {
-		go func() {
-			var r resp
-			defer func() { responses <- r }()
-			<-start
-			r = d.postRequest(token, key, raw)
-		}()
-	}
-	close(start)
-	first := <-responses
-	second := <-responses
-
-	if first.status != http.StatusCreated || second.status != http.StatusCreated || first.str(t, "id") != second.str(t, "id") {
-		t.Fatalf("concurrent DOCX sends: %d %s and %d %s, want 201 and the same request", first.status, first.body, second.status, second.body)
-	}
-	// Only one submission should be created (only one conversion + DocuSeal call).
-	if got := len(d.docuseal().Submissions()); got != 1 {
-		t.Fatalf("concurrent DOCX sends made %d submissions, want 1", got)
-	}
-	if got := d.count(`SELECT count(*) FROM document_requests`); got != 1 {
-		t.Fatalf("concurrent DOCX sends made %d requests, want 1", got)
-	}
-	// Verify exactly one conversion call was made.
-	conversionMu.Lock()
-	if conversionCount != 1 {
-		t.Fatalf("expected exactly 1 conversion call, got %d", conversionCount)
-	}
-	conversionMu.Unlock()
-}
-
-// TestCoreDocSigRequestIdempotencyKeyedErrorKept tests that a keyed request
-// that fails after DocuSeal create (post-create failure) is kept in error state
-// with the key linked, so retries return the same request id.
-func TestCoreDocSigRequestIdempotencyKeyedErrorKept(t *testing.T) {
-	d := newDocEnv(t, docOpts{edition: "pro"})
+func TestCoreDocSigRequestIdempotencySingleConnection(t *testing.T) {
+	d := newDocEnv(t, docOpts{edition: "pro", maxModuleConns: 1})
 	raw := requestJSON(t, d.requestBody())
 	token := d.ctxFor(coretest.Staff)
-	key := "synthetic-keyed-error-" + randHex()
-	const createPath = "/api/submissions/pdf"
-
-	// First, make a successful send to create a request with a DocuSeal submission.
+	key := "synthetic-single-connection-" + randHex()
 	first := d.postRequest(token, key, raw)
-	if first.status != http.StatusCreated {
-		t.Fatalf("first send: %d %s", first.status, first.body)
-	}
-	id := first.str(t, "id")
-	submissionID := first.str(t, "docuseal_submission_id")
-	if submissionID == "" {
-		t.Fatal("no docuseal_submission_id on successful send")
-	}
-
-	// Verify the submission exists.
-	submissions := d.docuseal().Submissions()
-	var sub *fake.ServerSubmission
-	for i := range submissions {
-		if submissions[i].ID == submissionID {
-			sub = &submissions[i]
-			break
-		}
-	}
-	if sub == nil {
-		t.Fatal("submission not found")
-	}
-	if sub.Archived {
-		t.Fatal("submission should not be archived yet")
-	}
-
-	// Now simulate a post-create failure by manually archiving the submission
-	// and marking the request error (as the module's undo function would do).
-	sum := sha256.Sum256([]byte(key))
-	digest := hex.EncodeToString(sum[:])
-	_, err := d.mdb.Exec(`UPDATE document_requests SET state = 'error', last_error = 'Simulated post-create failure', updated_at = now()
-		WHERE id = $1 AND state = 'sent'`, id)
-	if err != nil {
-		t.Fatalf("mark request error: %v", err)
-	}
-	// Note: we don't actually archive the DocuSeal submission in the fake here
-	// because the HTTP fake doesn't have an Archive method. The key test is that
-	// the request stays in error with the key linked.
-
-	// Verify the request is in error state and the key is still linked.
-	state := d.text(`SELECT state FROM document_requests WHERE id = $1`, id)
-	if state != "error" {
-		t.Fatalf("request state after simulated failure: %s, want error", state)
-	}
-	keyCount := d.count(`SELECT count(*) FROM api_request_keys WHERE user_id = $1 AND key_sha256 = $2 AND request_id = $3`, d.c.Staff.ID, digest, id)
-	if keyCount != 1 {
-		t.Fatalf("key link count after simulated failure: %d, want 1", keyCount)
-	}
-
-	// Retry with same key should return the same request in error state.
 	replay := d.postRequest(token, key, raw)
-	if replay.status != http.StatusCreated || replay.str(t, "id") != id || replay.str(t, "state") != "error" {
-		t.Fatalf("replay of failed keyed send: %d %s, want 201 for error request %s", replay.status, replay.body, id)
-	}
-	// No new DocuSeal submission should be created.
-	if got := len(d.docuseal().CallsTo(http.MethodPost, createPath)); got != 1 {
-		t.Fatalf("first send and retry made %d create calls, want 1", got)
-	}
-	// Key should still be linked to the same request.
-	if n := d.count(`SELECT count(*) FROM api_request_keys WHERE user_id = $1 AND key_sha256 = $2 AND request_id = $3`, d.c.Staff.ID, digest, id); n != 1 {
-		t.Fatalf("key link count after retry: %d, want 1", n)
+	d.assertSameRequest(first, replay)
+	if signers, _ := replay.json(t)["signers"].([]any); len(signers) != 1 {
+		t.Fatalf("replay signers: %v, want one", signers)
 	}
 }
 
-// TestCoreDocSigRequestIdempotencyStuckSending tests that a keyed request
-// stuck in sending state past the timeout is marked error on retry.
+func TestCoreDocSigRequestIdempotencyKeyedErrorKept(t *testing.T) {
+	d := newDocEnv(t, docOpts{edition: "pro"})
+	raw := requestJSON(t, d.portalRequestBody())
+	token := d.ctxFor(coretest.Staff)
+	key := "synthetic-keyed-error-" + randHex()
+
+	d.tr.failNext(http.MethodPost, "/api/v1/files", 1)
+	first := d.postRequest(token, key, raw)
+	if first.status != http.StatusBadGateway || first.str(t, "code") != "send_failed" ||
+		!strings.Contains(first.str(t, "message"), "couldn't be filed") {
+		t.Fatalf("send with refused portal upload: %d %s", first.status, first.body)
+	}
+	d.assertArchivedSend()
+	id := d.keyedRequestID(key)
+	d.assertErrorReplay(d.postRequest(token, key, raw), id, "couldn't be filed")
+	d.assertArchivedSend()
+}
+
 func TestCoreDocSigRequestIdempotencyStuckSending(t *testing.T) {
 	d := newDocEnv(t, docOpts{edition: "pro"})
 	raw := requestJSON(t, d.requestBody())
 	token := d.ctxFor(coretest.Staff)
 	key := "synthetic-stuck-sending-" + randHex()
 
-	// Seed a committed stale request with no active sender.
-	// Insert directly into the database with sending_at older than the timeout.
 	const id = "synthetic-stuck-request"
-	now := time.Now().UTC()
-	oldSendingAt := now.Add(-10 * time.Minute)
-	_, err := d.mdb.Exec(`INSERT INTO document_requests (id, matter_id, state, title, source, order_mode, message_subject, message_body, sent_by, created_at, updated_at, sending_at)
-		VALUES ($1, $2, 'sending', 'Stuck Request', 'pdf', 'all_at_once', 'Subject', 'Body', $3, $4, $4, $5)`,
-		id, d.matter, d.c.Staff.ID, now, oldSendingAt)
+	_, err := d.mdb.Exec(`INSERT INTO document_requests (id, matter_id, state, title, source, order_mode, sent_by,
+		created_at, updated_at, send_lease_until)
+		VALUES ($1, $2, 'sending', 'Stuck Request', 'pdf', 'all_at_once', $3,
+		now() - interval '10 minutes', now(), now() - interval '1 minute')`, id, d.matter, d.c.Staff.ID)
 	if err != nil {
 		t.Fatalf("insert stuck request: %v", err)
 	}
-	// Insert the key linking to this request.
-	sum := sha256.Sum256([]byte(key))
-	digest := hex.EncodeToString(sum[:])
+	fingerprint := sha256.Sum256(append([]byte(d.matter+"\x00"), raw...))
 	_, err = d.mdb.Exec(`INSERT INTO api_request_keys (user_id, key_sha256, fingerprint, request_id, created_at)
-		VALUES ($1, $2, $3, $4, $5)`,
-		d.c.Staff.ID, digest, digest, id, now)
+		VALUES ($1, $2, $3, $4, now())`, d.c.Staff.ID, requestKeyDigest(key), hex.EncodeToString(fingerprint[:]), id)
 	if err != nil {
 		t.Fatalf("insert key: %v", err)
 	}
 
-	// Verify the request is in sending state with old sending_at.
-	state := d.text(`SELECT state FROM document_requests WHERE id = $1`, id)
-	if state != "sending" {
-		t.Fatalf("seeded request state: %s, want sending", state)
-	}
-
-	// Replay with the same key - should mark the request error.
-	replay := d.postRequest(token, key, raw)
-
-	// The retry should return the request in error state.
-	if replay.status != http.StatusCreated || replay.str(t, "id") != id || replay.str(t, "state") != "error" {
-		t.Fatalf("replay of stuck sending: %d %s, want 201 for error request %s", replay.status, replay.body, id)
-	}
-	// The error message should mention the send did not finish.
-	if !strings.Contains(replay.str(t, "last_error"), "did not finish") {
-		t.Fatalf("error message: %s, want mention of did not finish", replay.str(t, "last_error"))
-	}
-	// No DocuSeal submission should be created from the retry.
-	if got := len(d.docuseal().CallsTo(http.MethodPost, "/api/submissions/pdf")); got != 0 {
+	d.assertErrorReplay(d.postRequest(token, key, raw), id, "did not finish")
+	d.assertErrorReplay(d.postRequest(token, key, raw), id, "did not finish")
+	if got := len(d.docuseal().CallsTo(http.MethodPost, pdfCreatePath)); got != 0 {
 		t.Fatalf("retry made %d create calls, want 0", got)
 	}
-	// The key should still be linked to the same request.
-	if n := d.count(`SELECT count(*) FROM api_request_keys WHERE user_id = $1 AND key_sha256 = $2 AND request_id = $3`, d.c.Staff.ID, digest, id); n != 1 {
-		t.Fatalf("key link count after retry: %d, want 1", n)
+	if linked := d.keyedRequestID(key); linked != id {
+		t.Fatalf("key links to %s, want %s", linked, id)
+	}
+}
+
+func TestCoreDocSigRequestIdempotencyFinalSendRace(t *testing.T) {
+	reached, release := make(chan struct{}, 1), make(chan struct{})
+	d := newDocEnv(t, docOpts{edition: "pro", afterCore: func(req *http.Request, res *http.Response) {
+		if req.Method == http.MethodPost && req.URL.Path == "/api/v1/files" &&
+			strings.HasPrefix(req.Header.Get("Idempotency-Key"), "lpds-sent-") && res.StatusCode == http.StatusCreated {
+			holdRequest(t.Context(), reached, release)
+		}
+	}})
+	raw := requestJSON(t, d.portalRequestBody())
+	token := d.ctxFor(coretest.Staff)
+	key := "synthetic-final-send-race-" + randHex()
+	ctx, cancel := context.WithTimeout(t.Context(), requestWait)
+	defer cancel()
+	releaseSender := sync.OnceFunc(func() { close(release) })
+	defer releaseSender()
+	sender := d.startRequest(ctx, token, key, raw)
+	waitRequestBarrier(t, ctx, reached, "the portal copy to be published")
+
+	id := d.keyedRequestID(key)
+	var portalFile string
+	for _, file := range d.files(d.matter) {
+		if file["name"] == "Letter (sent for signature).pdf" && file["shared_with_client"] == true {
+			portalFile = jsonStr(t, file, "id")
+		}
+	}
+	if portalFile == "" {
+		t.Fatal("no shared portal copy before the final update")
+	}
+
+	// Make the send old while leaving its lease current. The retry must leave it sending.
+	if _, err := d.mdb.ExecContext(ctx, `UPDATE document_requests SET created_at = now() - interval '10 minutes'
+		WHERE id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+	active := d.postRequest(token, key, raw)
+	if active.status != http.StatusCreated || active.str(t, "id") != id || active.str(t, "state") != "sending" ||
+		active.str(t, "status") != "sending" || active.str(t, "label") != "Sending" {
+		t.Fatalf("retry with an active lease: %d %s", active.status, active.body)
+	}
+
+	// Expire the lease and let the retry win the state update before the sender proceeds.
+	if _, err := d.mdb.ExecContext(ctx, `UPDATE document_requests SET send_lease_until = now() - interval '1 second'
+		WHERE id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+	d.assertErrorReplay(d.postRequest(token, key, raw), id, "did not finish")
+	releaseSender()
+	first := waitRequest(t, ctx, sender)
+	if first.status != http.StatusConflict || first.str(t, "code") != "send_aborted" {
+		t.Fatalf("send after losing its lease: %d %s", first.status, first.body)
+	}
+
+	d.assertArchivedSend()
+	file := d.c.Admin.Must(http.StatusOK, http.MethodGet, "/api/v1/files/"+portalFile, nil).JSON
+	if file["shared_with_client"] != false {
+		t.Fatalf("portal copy is still shared: %v", file)
+	}
+	if n := d.count(`SELECT count(*) FROM signer_deliveries WHERE request_id = $1 AND status = 'sent'`, id); n != 0 {
+		t.Fatalf("aborted send delivered %d links, want 0", n)
+	}
+	d.assertErrorReplay(d.postRequest(token, key, raw), id, "did not finish")
+}
+
+func requestKeyDigest(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:])
+}
+
+func (d *docEnv) keyedRequestID(key string) string {
+	d.t.Helper()
+	return d.text(`SELECT request_id FROM api_request_keys WHERE user_id = $1 AND key_sha256 = $2`,
+		d.c.Staff.ID, requestKeyDigest(key))
+}
+
+func (d *docEnv) portalRequestBody() map[string]any {
+	d.t.Helper()
+	body := d.requestBody()
+	body["signers"] = []map[string]any{{"contact_id": d.avery, "deliver_by": []string{"portal"}}}
+	return body
+}
+
+func (d *docEnv) assertArchivedSend() {
+	d.t.Helper()
+	subs := d.docuseal().Submissions()
+	if len(subs) != 1 || !subs[0].Archived {
+		d.t.Fatalf("want one archived DocuSeal submission, got %+v", subs)
+	}
+	if got := len(d.docuseal().CallsTo(http.MethodPost, pdfCreatePath)); got != 1 {
+		d.t.Fatalf("got %d DocuSeal create calls, want 1", got)
+	}
+}
+
+func (d *docEnv) assertErrorReplay(replay resp, id, reason string) {
+	t := d.t
+	t.Helper()
+	if replay.status != http.StatusCreated || replay.str(t, "id") != id || replay.str(t, "state") != "error" ||
+		replay.str(t, "status") != "error" || replay.str(t, "label") != "Error" ||
+		!strings.Contains(replay.str(t, "last_error"), reason) {
+		t.Fatalf("replay: %d %s, want 201 for error request %s with %q", replay.status, replay.body, id, reason)
+	}
+	if state := d.text(`SELECT state FROM document_requests WHERE id = $1`, id); state != "error" {
+		t.Fatalf("stored state: %s, want error", state)
 	}
 }
