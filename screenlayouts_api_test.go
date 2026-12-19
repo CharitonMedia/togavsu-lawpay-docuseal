@@ -22,11 +22,29 @@ type screenLayoutCore struct {
 	answer string
 	calls  []string
 	bodies []string
+	keys   []string
+	// verify, when set, is the status the context check answers instead of a viewer.
+	verify int
 }
 
 func (f *screenLayoutCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if r.URL.Path == "/api/v1/modules/"+ID+"/context-tokens/verify" && r.Header.Get("Authorization") == "Bearer "+f.module {
+		w.Header().Set("Content-Type", "application/json")
+		if f.verify != zero {
+			w.WriteHeader(f.verify)
+			_, _ = io.WriteString(w, `{"code":"refused","message":"no"}`)
+			return
+		}
+		// The test's token is viewer u-1; any other token is someone else.
+		user := "u-1"
+		if tok := r.Header.Get("X-Togavsu-Context-Token"); tok != f.ctx {
+			user = "u-other-" + tok
+		}
+		_, _ = io.WriteString(w, `{"viewer_user_id":"`+user+`","roles":["`+f.role+`"],"module":"`+ID+`"}`)
+		return
+	}
 	if r.Header.Get("Authorization") != "Bearer "+f.module || r.Header.Get("X-Togavsu-Context-Token") != f.ctx {
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = io.WriteString(w, `{"code":"unauthenticated","message":"bad token"}`)
@@ -44,6 +62,7 @@ func (f *screenLayoutCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	raw, _ := io.ReadAll(r.Body)
 	f.calls = append(f.calls, r.Method+" "+r.URL.Path)
 	f.bodies = append(f.bodies, string(raw))
+	f.keys = append(f.keys, r.Header.Get("Idempotency-Key"))
 	w.WriteHeader(f.status)
 	_, _ = io.WriteString(w, f.answer)
 }

@@ -1014,6 +1014,15 @@
         "main"
        ]
       }
+     },
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "description": "Optional. Send the same key to retry a change after a lost answer; the core replays the first answer instead of making the change twice. A key used for another change answers 409 idempotency_conflict.",
+      "schema": {
+       "type": "string"
+      }
      }
     ],
     "requestBody": {
@@ -1074,6 +1083,15 @@
        ]
       },
       "description": "The screen: agreements, setup, requests, matter-requests, request, templates, template, fee-agreement, send, place."
+     },
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "description": "Optional. Send the same key to retry a change after a lost answer; the core replays the first answer instead of making the change twice. A key used for another change answers 409 idempotency_conflict.",
+      "schema": {
+       "type": "string"
+      }
      }
     ],
     "requestBody": {
@@ -1147,6 +1165,15 @@
       "schema": {
        "type": "string"
       }
+     },
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "description": "Optional. Send the same key to retry a change after a lost answer; the core replays the first answer instead of making the change twice. A key used for another change answers 409 idempotency_conflict.",
+      "schema": {
+       "type": "string"
+      }
      }
     ],
     "responses": {
@@ -1196,6 +1223,15 @@
       "name": "setup_id",
       "in": "path",
       "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "description": "Optional. Send the same key to retry a change after a lost answer; the core replays the first answer instead of making the change twice. A key used for another change answers 409 idempotency_conflict.",
       "schema": {
        "type": "string"
       }
@@ -1251,6 +1287,15 @@
       "schema": {
        "type": "string"
       }
+     },
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "description": "Optional. Send the same key to retry a change after a lost answer; the core replays the first answer instead of making the change twice. A key used for another change answers 409 idempotency_conflict.",
+      "schema": {
+       "type": "string"
+      }
      }
     ],
     "responses": {
@@ -1300,6 +1345,15 @@
       "name": "setup_id",
       "in": "path",
       "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "description": "Optional. Send the same key to retry a change after a lost answer; the core replays the first answer instead of making the change twice. A key used for another change answers 409 idempotency_conflict.",
       "schema": {
        "type": "string"
       }
@@ -1373,6 +1427,15 @@
       "schema": {
        "type": "string"
       }
+     },
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "description": "Optional. Send the same key to retry a change after a lost answer; the core replays the first answer instead of making the change twice. A key used for another change answers 409 idempotency_conflict.",
+      "schema": {
+       "type": "string"
+      }
      }
     ],
     "responses": {
@@ -1417,6 +1480,15 @@
        ]
       },
       "description": "The screen: agreements, setup, requests, matter-requests, request, templates, template, fee-agreement, send, place."
+     },
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "description": "Optional. Send the same key to retry a change after a lost answer; the core replays the first answer instead of making the change twice. A key used for another change answers 409 idempotency_conflict.",
+      "schema": {
+       "type": "string"
+      }
      }
     ],
     "requestBody": {
@@ -1477,6 +1549,15 @@
        ]
       },
       "description": "The screen: agreements, setup, requests, matter-requests, request, templates, template, fee-agreement, send, place."
+     },
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "description": "Optional. Send the same key to retry a change after a lost answer; the core replays the first answer instead of making the change twice. A key used for another change answers 409 idempotency_conflict.",
+      "schema": {
+       "type": "string"
+      }
      }
     ],
     "requestBody": {

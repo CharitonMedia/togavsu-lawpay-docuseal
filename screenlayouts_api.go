@@ -108,7 +108,7 @@ func (s *Server) screenLayoutAPI(hasBody bool, call screenLayoutCall) http.Handl
 		if s.c.Core == "" || s.c.Token == "" {
 			return zero, nil, errNoCore
 		}
-		capture := &layoutCapture{}
+		capture := &layoutCapture{idem: strings.TrimSpace(r.Header.Get("Idempotency-Key"))}
 		lc := s.layoutClient()
 		lc.HTTP = capture.client(s.c.HTTP)
 		if err := call(ctx, lc, r, v.Token, page, b); err != nil {
@@ -120,9 +120,11 @@ func (s *Server) screenLayoutAPI(hasBody bool, call screenLayoutCall) http.Handl
 
 // layoutCapture keeps the core's answer as it came back, so the endpoint can answer it
 // unchanged (a token with only layouts:write gets {"acknowledged": true}) and show the
-// core's message when it refuses.
+// core's message when it refuses. It also passes the caller's Idempotency-Key on to the
+// core, which replays a repeated layout write instead of making it twice.
 type layoutCapture struct {
 	base   http.RoundTripper
+	idem   string
 	status int
 	body   []byte
 }
@@ -141,6 +143,10 @@ func (c *layoutCapture) client(hc *http.Client) *http.Client {
 }
 
 func (c *layoutCapture) RoundTrip(req *http.Request) (*http.Response, error) {
+	if c.idem != "" && req.Method != http.MethodGet && req.Method != http.MethodHead {
+		req = req.Clone(req.Context())
+		req.Header.Set("Idempotency-Key", c.idem)
+	}
 	res, err := c.base.RoundTrip(req)
 	if err != nil {
 		return nil, err
@@ -179,12 +185,16 @@ func layoutProblem(err error, c *layoutCapture) error {
 	switch code := modulekit.Code(err); code {
 	case "validation", "validation_failed":
 		return invalidInput("validation_failed", pick("Check the layout change and try again."))
-	case "forbidden":
-		return fail(http.StatusForbidden, "forbidden", pick("You can't do that."))
+	case "forbidden", "scope_denied":
+		return fail(http.StatusForbidden, code, pick("You can't do that."))
 	case "not_found":
 		return fail(http.StatusNotFound, "not_found", pick("Not found."))
 	case "layout_limit":
 		return fail(http.StatusConflict, "layout_limit", pick("You have saved as many setups of this screen as you can. Delete one first."))
+	case "conflict":
+		return fail(http.StatusConflict, "conflict", pick("You already have a saved setup with that name. Pick another name."))
+	case "idempotency_conflict":
+		return fail(http.StatusConflict, "idempotency_conflict", pick("That Idempotency-Key was used for a different change. Send a new key."))
 	case "unauthenticated":
 		return fail(http.StatusUnauthorized, "unauthenticated", "Open this page from Togavsu.")
 	default:

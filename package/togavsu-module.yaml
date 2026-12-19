@@ -315,7 +315,8 @@ help:
         deletes one. POST /api/screen-layouts/{page}/reset resets to a setup_id, or to
         your default setup when it is empty. POST /api/screen-layouts/{page}/role-layout
         with role saves the starting layout for a role; only admins can do that. Each
-        answer is the arrangement after the change.
+        answer is the arrangement after the change. To retry a change after a lost
+        answer, send the same Idempotency-Key header; the change is made once.
 
         **Widgets:** *Fee agreements awaiting signature* counts sent and client-signed
         agreements on matters you can see. *Signing exceptions* (attorneys and admins)
