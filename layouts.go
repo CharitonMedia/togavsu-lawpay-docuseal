@@ -2,12 +2,14 @@ package lawpaydocuseal
 
 import (
 	"bytes"
+	"context"
 	"html/template"
 	"net/http"
 	"net/url"
 	"path"
 	"sync"
 
+	"github.com/CharitonMedia/togavsu-lawpay-docuseal/internal/coreapi"
 	"github.com/CharitonMedia/togavsu/pkg/modulekit"
 )
 
@@ -23,6 +25,12 @@ import (
 
 // layoutAction is the frame address the layout form handler is mounted at.
 const layoutAction = "/m/" + ID + "/layout"
+
+// layoutLookupWait bounds the read of the viewer's arrangement. The module's HTTP client
+// has no overall deadline, so a core that takes the call and never answers would hold the
+// screen open forever; past this wait the screen draws its panels in the declared order
+// with no setup bar. Only the layout read uses it, never the screen's data reads.
+var layoutLookupWait = three * second
 
 // screenSpec ties a page template to its layout page.
 type screenSpec struct {
@@ -149,7 +157,9 @@ func (s *Server) layoutFor(r *http.Request, name string, d data) *screenLayout {
 	csrf, _ := d["CSRF"].(string)
 	l := &screenLayout{}
 	if tok != "" && s.c.Token != "" {
-		v, err := modulekit.LayoutViewFor(s.layoutRequest(r, spec, tok), s.layoutClient(), page, layoutAction)
+		ctx, cancel := context.WithTimeout(r.Context(), layoutLookupWait)
+		v, err := modulekit.LayoutViewFor(s.layoutRequest(r.WithContext(ctx), spec, tok), s.layoutClient(), page, layoutAction)
+		cancel()
 		switch {
 		case err == nil:
 			v.CSRF = csrf
@@ -167,8 +177,9 @@ func (s *Server) layoutFor(r *http.Request, name string, d data) *screenLayout {
 	return l
 }
 
-// layoutRequest is r as the layout view reads it: the context token in the address (the
-// frame sends it as a header) and, for a screen drawn in answer to a POST, its GET address
+// layoutRequest is r as the layout view reads it: the verified viewer's context token in
+// the address, always, since the frame may send it only as a header and the address may
+// carry another one, and, for a screen drawn in answer to a POST, its GET address
 // with the values it needs, so a layout change comes back to the same screen.
 func (s *Server) layoutRequest(r *http.Request, spec screenSpec, tok string) *http.Request {
 	r2 := r.Clone(r.Context())
@@ -187,9 +198,7 @@ func (s *Server) layoutRequest(r *http.Request, spec screenSpec, tok string) *ht
 			spec.getQuery(r, q)
 		}
 	}
-	if q.Get(modulekit.ContextParam) == "" {
-		q.Set(modulekit.ContextParam, tok)
-	}
+	q.Set(modulekit.ContextParam, tok)
 	r2.URL.RawQuery = q.Encode()
 	return r2
 }
@@ -265,13 +274,48 @@ var drawPanelsFn func(d data, screen, tab string, inForm bool) (template.HTML, e
 
 func init() { drawPanelsFn = drawPanels }
 
-// layoutRoutes mounts the setup bar's and Customize buttons' forms (modulekit).
+// layoutRoutes mounts the setup bar's and Customize buttons' forms (modulekit), behind the
+// same viewer check as the screens: the form's context token must be one the core accepts,
+// and a token the request also carries in the X-Togavsu-Context-Token header or on its
+// address must name the same person, so a change lands on the account of the person the
+// screen was drawn for.
 func (s *Server) layoutRoutes(m *http.ServeMux) {
-	m.Handle("/layout/", modulekit.LayoutFormHandler(s.layoutClient()))
+	kit := modulekit.LayoutFormHandler(s.layoutClient())
+	m.Handle("/layout/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			kit.ServeHTTP(w, r)
+			return
+		}
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "the form could not be read", http.StatusBadRequest)
+			return
+		}
+		posted := r.PostFormValue(modulekit.ContextParam)
+		v, err := s.viewerFor(r, posted)
+		if err != nil {
+			s.writeErr(w, err)
+			return
+		}
+		for _, other := range []string{r.Header.Get(coreapi.ContextHeader), r.URL.Query().Get(modulekit.ContextParam)} {
+			if other == "" || other == posted {
+				continue
+			}
+			ov, err := s.viewerFor(r, other)
+			if err != nil {
+				s.writeErr(w, err)
+				return
+			}
+			if ov.UserID != v.UserID {
+				s.writeErr(w, fail(http.StatusForbidden, "forbidden", "This form is for another person. Reload the screen and try again."))
+				return
+			}
+		}
+		kit.ServeHTTP(w, r)
+	}))
 }
 
-// drawPanels draws a screen's panels for tab: the main column, the side column when it
-// has panels, and in Customize the hidden panels' list. Each panel's body is the template
+// drawPanels draws a screen's panels for tab: the main column (always, even empty, so
+// side panels stay in the side column), the side column when it has panels, and in Customize the hidden panels' list. Each panel's body is the template
 // "<screen>.<panel>" run on the page data.
 //
 // On a screen that is one form (inForm), a hidden panel's fields still go with the form,
@@ -293,7 +337,7 @@ func drawPanels(d data, screen, tab string, inForm bool) (template.HTML, error) 
 		class  string
 		panels []modulekit.LayoutPanel
 	}{{"matter-main", main}, {"matter-side", side}} {
-		if len(col.panels) == zero {
+		if len(col.panels) == zero && col.class != "matter-main" {
 			continue
 		}
 		b.WriteString(`<div class="` + col.class + `">`)

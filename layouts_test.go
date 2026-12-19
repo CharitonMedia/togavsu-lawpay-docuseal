@@ -99,6 +99,12 @@ func (f *fakeLayoutCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	base := "/api/v1/modules/" + ID + "/layout-pages/setup"
+	if r.URL.Path == "/api/v1/modules/"+ID+"/context-tokens/verify" && r.Header.Get("Authorization") == "Bearer "+layoutModTok && r.Header.Get("X-Togavsu-Context-Token") == layoutCtxTok {
+		// The layout forms check the viewer before the change, as the screens do.
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"viewer_user_id":"u-1","roles":["staff"],"module":"` + ID + `"}`))
+		return
+	}
 	if r.Header.Get("Authorization") != "Bearer "+layoutModTok || r.Header.Get("X-Togavsu-Context-Token") != layoutCtxTok {
 		http.Error(w, `{"code":"forbidden"}`, http.StatusForbidden)
 		return
