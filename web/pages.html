@@ -1,5 +1,5 @@
 {{define "top"}}<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<html lang="en" data-mode="device"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{.Title}}</title>
 {{if .Layout}}<link rel="stylesheet" href="{{stylesheet}}">{{end}}
 <style>
@@ -7,6 +7,15 @@ body{font-family:system-ui,sans-serif;margin:16px;color:#1d2433;background:#fff}
 table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #e3e6ec}
 .warn{background:#fff4e0;border:1px solid #e6b450;padding:8px 12px}.err{color:#a8231a}.muted{color:#69707d}
 form.inline{display:inline}label{display:block;margin:8px 0 2px}input,select,textarea{font:inherit}
+@media (prefers-color-scheme:dark){
+:root[data-mode=device]{color-scheme:dark;--surface:#1f242b;--text:#e8e6e1;--muted:#a9b0ba;--line:#343b45;--page:#171b21;--danger:#ff8a80}
+:root[data-mode=device] body{color:#e8e6e1;background:#171b21}
+:root[data-mode=device] th,:root[data-mode=device] td{border-bottom-color:#343b45}
+:root[data-mode=device] .warn{background:#3b3018;border-color:#c9a227;color:#f3e6c4}
+:root[data-mode=device] .err{color:#ff8a80}:root[data-mode=device] .muted{color:#a9b0ba}
+:root[data-mode=device] .notice{background:#1e3324;color:#d7ecd9}
+:root[data-mode=device] .customize-hint{background:#3b3018;color:#f3e6c4}
+}
 </style></head><body>
 <h1>{{.Title}}</h1>
 {{with .Layout}}{{.Bar}}{{end}}
@@ -75,7 +84,8 @@ form.inline{display:inline}label{display:block;margin:8px 0 2px}input,select,tex
 <label for="case_number">Case number</label><input id="case_number" name="case_number" maxlength="100">
 <label><input type="checkbox" name="new_case" value="true"> New case</label>
 <p><button type="submit">Save draft</button></p></form>
-{{if .DraftID}}<form method="post" action="send">{{template "ctx" .}}<input type="hidden" name="agreement_id" value="{{.DraftID}}"><button>Send for signature</button></form>{{end}}
+{{if .DraftID}}{{if and .Layout (not (.Layout.Visible "agreements"))}}<p class="warn" id="send-blocked">The Agreements panel is hidden, so you can't see the fee and amount you would send. Click Customize, then Show next to Agreements, to check it before you send.</p>
+<p><button type="button" disabled>Send for signature</button></p>{{else}}<form method="post" action="send">{{template "ctx" .}}<input type="hidden" name="agreement_id" value="{{.DraftID}}"><button>Send for signature</button></form>{{end}}{{end}}
 {{end}}{{end}}
 
 {{define "agreements"}}{{template "top" .}}

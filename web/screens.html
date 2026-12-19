@@ -22,7 +22,8 @@
 <input type="hidden" name="template_map_id" value="{{.TemplateMapID}}"><input type="hidden" name="file_id" value="{{.FileID}}">
 <input type="hidden" name="idempotency_key" value="{{.Key}}"><input type="hidden" name="signer_count" value="{{len .Signers}}">
 {{formpanels $ "send" "form"}}
-{{if $.Layout.Editing}}<p class="muted">Click Done to fill in and send this form.</p>{{else}}<p><button type="submit">Send for signature</button> <a href="sign?context={{$.Context}}">Pick something else</a></p>{{end}}
+{{if $.Layout.Editing}}<p class="muted">Click Done to fill in and send this form.</p>{{else if and $.Layout (not ($.Layout.Visible "signers"))}}<p class="warn" id="send-blocked">The Signers panel is hidden, so you can't see who gets this. Click Customize, then Show next to Signers, to check who signs before you send.</p>
+<p><button type="submit" disabled>Send for signature</button> <a href="sign?context={{$.Context}}">Pick something else</a></p>{{else}}<p><button type="submit">Send for signature</button> <a href="sign?context={{$.Context}}">Pick something else</a></p>{{end}}
 {{if $.Layout.Editing}}</div>{{else}}</form>{{end}}{{end}}{{end}}
 {{template "bottom" .}}{{end}}
 
