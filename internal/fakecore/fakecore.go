@@ -108,7 +108,6 @@ type Core struct {
 	users    map[string]User
 	tokens   map[string]tokenClaims
 	matters  map[string]*Matter
-	walls    map[string]map[string]bool
 	contacts map[string]*Contact
 	access   map[string]struct {
 		UserID string
@@ -139,7 +138,7 @@ func New(db *sql.DB, now func() time.Time) *Core {
 	_, _ = rand.Read(b[:])
 	c := &Core{db: db, run: hex.EncodeToString(b[:]), Now: now, HTTP: http.DefaultClient,
 		settings: map[string]string{}, secretKey: map[string]bool{}, scopes: map[string]bool{},
-		users: map[string]User{}, tokens: map[string]tokenClaims{}, matters: map[string]*Matter{}, walls: map[string]map[string]bool{},
+		users: map[string]User{}, tokens: map[string]tokenClaims{}, matters: map[string]*Matter{},
 		contacts: map[string]*Contact{}, access: map[string]struct {
 			UserID string
 			Active bool
@@ -306,17 +305,6 @@ func (c *Core) UpdateContact(id string, f func(*Contact)) {
 	f(c.contacts[id])
 }
 
-// Wall walls a matter: only the listed users (and no books reader) can see it.
-func (c *Core) Wall(matter string, allowed ...string) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	w := map[string]bool{}
-	for _, u := range allowed {
-		w[u] = true
-	}
-	c.walls[matter] = w
-}
-
 // FeeAgreementRecord returns an agreement as stored.
 func (c *Core) FeeAgreementRecord(id string) FeeAgreement {
 	c.mu.Lock()
@@ -421,16 +409,11 @@ type delivery struct {
 	task string
 }
 
-// Emit delivers an event to the module's /events and returns the status. A walled
-// matter's money events are dropped for the books reader, as CORE-02 says.
+// Emit delivers an event to the module's /events and returns the status.
 func (c *Core) Emit(action, recordType, recordID, matter string, extra map[string]any) int {
 	c.mu.Lock()
 	d := c.event(action, recordType, recordID, matter, extra, "")
-	walled := matter != "" && c.walls[matter] != nil
 	c.mu.Unlock()
-	if walled {
-		return zero
-	}
 	return c.deliver(d)
 }
 

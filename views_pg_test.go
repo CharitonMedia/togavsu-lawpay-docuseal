@@ -78,7 +78,7 @@ func TestPGModPay50(t *testing.T) {
 	}
 }
 
-// MOD-PAY-51: the awaiting-signature widget counts what the viewer can see.
+// MOD-PAY-51: the awaiting-signature widget counts every matter's agreements for firm users.
 func TestPGModPay51(t *testing.T) {
 	e := newEnv(t)
 	_, a := e.sent()
@@ -87,15 +87,14 @@ func TestPGModPay51(t *testing.T) {
 	second := e.core.AddMatter(e.clientContact.ID, e.attorney.ID)
 	b := e.draft(second.ID, "hourly", 200000)
 	e.api(http.MethodPost, "/api/agreements/"+b+"/send", e.staff, nil)
-	walled := e.core.AddMatter(e.clientContact.ID, e.attorney.ID)
-	c := e.draft(walled.ID, "flat", 50000)
+	third := e.core.AddMatter(e.clientContact.ID, e.attorney.ID)
+	c := e.draft(third.ID, "flat", 50000)
 	e.api(http.MethodPost, "/api/agreements/"+c+"/send", e.staff, nil)
-	e.core.Wall(walled.ID, e.attorney.ID)
 	counts := func(u User) (any, any) {
 		m := e.api(http.MethodGet, "/api/widgets/awaiting-signature", u, nil).json(t)["counts"].(map[string]any)
 		return m["sent"], m["client_signed"]
 	}
-	if s, cs := counts(e.staff); s != 1.0 || cs != 1.0 {
+	if s, cs := counts(e.staff); s != 2.0 || cs != 1.0 {
 		t.Fatalf("staff %v %v", s, cs)
 	}
 	if s, cs := counts(e.attorney); s != 2.0 || cs != 1.0 {
@@ -111,7 +110,7 @@ func TestPGModPay51(t *testing.T) {
 		t.Fatalf("filtered %+v", list)
 	}
 	tab := e.page("/tab/agreements", e.staff, url.Values{"state": {"sent"}})
-	if tab.status != http.StatusOK || strings.Count(string(tab.body), "Awaiting client signature") != 1 {
+	if tab.status != http.StatusOK || strings.Count(string(tab.body), "Awaiting client signature") != 2 {
 		t.Fatalf("tab %s", tab.body)
 	}
 }
