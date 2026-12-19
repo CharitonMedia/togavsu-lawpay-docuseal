@@ -26,10 +26,12 @@ import (
 // layoutAction is the frame address the layout form handler is mounted at.
 const layoutAction = "/m/" + ID + "/layout"
 
-// layoutLookupWait bounds the read of the viewer's arrangement. The module's HTTP client
-// has no overall deadline, so a core that takes the call and never answers would hold the
-// screen open forever; past this wait the screen draws its panels in the declared order
-// with no setup bar. Only the layout read uses it, never the screen's data reads.
+// layoutLookupWait bounds each layout call to the core: a screen's read of the viewer's
+// arrangement, a layout form's change, and each JSON layout endpoint's call. The module's
+// HTTP client has no overall deadline, so a core that takes the call and never answers
+// would hold the screen or the caller open forever; past this wait a screen draws its
+// panels in the declared order with no setup bar, and a change answers that the core is
+// unavailable. Only layout calls use it, never the screen's data reads.
 var layoutLookupWait = three * second
 
 // screenSpec ties a page template to its layout page.
@@ -161,6 +163,10 @@ func (s *Server) layoutFor(r *http.Request, name string, d data) *screenLayout {
 		v, err := modulekit.LayoutViewFor(s.layoutRequest(r.WithContext(ctx), spec, tok), s.layoutClient(), page, layoutAction)
 		cancel()
 		switch {
+		case err == nil && !usableArrangement(page, v.Arrangement):
+			// A 200 with null, {} or another page's panels decodes without an error but
+			// holds nothing to draw; the declared order keeps the screen whole.
+			s.c.Logf("lawpay-docuseal: layout of %s: the core gave no usable arrangement", page)
 		case err == nil:
 			v.CSRF = csrf
 			l.v, l.live = v, true
@@ -175,6 +181,27 @@ func (s *Server) layoutFor(r *http.Request, name string, d data) *screenLayout {
 		l.drop(spec.drop(d)...)
 	}
 	return l
+}
+
+// usableArrangement reports whether the core's answer is this page's arrangement with
+// every panel the manifest declares and no other, so each panel's body (and each form
+// field it holds) is drawn exactly once.
+func usableArrangement(page string, a modulekit.LayoutArrangement) bool {
+	want := declared()[page].Panels
+	if a.Page != modulekit.LayoutPageID(ID, page) || len(a.Panels) != len(want) {
+		return false
+	}
+	known := map[string]bool{}
+	for _, p := range want {
+		known[p.ID] = true
+	}
+	for _, p := range a.Panels {
+		if !known[p.ID] {
+			return false
+		}
+		delete(known, p.ID)
+	}
+	return len(known) == zero
 }
 
 // layoutRequest is r as the layout view reads it: the verified viewer's context token in
@@ -310,7 +337,10 @@ func (s *Server) layoutRoutes(m *http.ServeMux) {
 				return
 			}
 		}
-		kit.ServeHTTP(w, r)
+		// The change waits for the core no longer than a screen's layout read does.
+		ctx, cancel := context.WithTimeout(r.Context(), layoutLookupWait)
+		defer cancel()
+		kit.ServeHTTP(w, r.WithContext(ctx))
 	}))
 }
 

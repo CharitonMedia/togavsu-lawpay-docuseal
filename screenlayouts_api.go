@@ -91,7 +91,7 @@ var errNoCore = fail(http.StatusBadGateway, "upstream_failed", "Something went w
 // screenLayoutAPI checks the viewer and the page, reads the body when the call has one,
 // makes the call through the core as the viewer, and answers the core's JSON as is.
 func (s *Server) screenLayoutAPI(hasBody bool, call screenLayoutCall) http.HandlerFunc {
-	return s.api(func(ctx context.Context, v viewer, r *http.Request) (int, any, error) {
+	h := s.api(func(ctx context.Context, v viewer, r *http.Request) (int, any, error) {
 		if !v.staff() {
 			return zero, nil, errNotFound
 		}
@@ -111,11 +111,22 @@ func (s *Server) screenLayoutAPI(hasBody bool, call screenLayoutCall) http.Handl
 		capture := &layoutCapture{idem: strings.TrimSpace(r.Header.Get("Idempotency-Key"))}
 		lc := s.layoutClient()
 		lc.HTTP = capture.client(s.c.HTTP)
+		ctx, cancel := context.WithTimeout(ctx, layoutLookupWait)
+		defer cancel()
 		if err := call(ctx, lc, r, v.Token, page, b); err != nil {
 			return zero, nil, layoutProblem(err, capture)
 		}
 		return http.StatusOK, json.RawMessage(capture.body), nil
 	})
+	return func(w http.ResponseWriter, r *http.Request) {
+		// With no core address or module token the viewer can't be checked either, so
+		// the caller hears that the core is unavailable, not that their token is bad.
+		if s.c.Core == "" || s.c.Token == "" {
+			s.writeErr(w, errNoCore)
+			return
+		}
+		h(w, r)
+	}
 }
 
 // layoutCapture keeps the core's answer as it came back, so the endpoint can answer it
