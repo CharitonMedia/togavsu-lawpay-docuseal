@@ -49,6 +49,10 @@ permissions:
     reason: Email the client the signing link and void notices through system mail.
   - scope: books:read
     reason: Read the firm's time zone for the date a fee agreement was signed, when no one is signed in.
+  - scope: layouts:read
+    reason: Show each person's arrangement of each DocuSeal signing screen.
+  - scope: layouts:write
+    reason: Save each person's changes to how each DocuSeal signing screen is arranged.
   - scope: client_access:read
     reason: Check that the client can sign in to the portal before sending a fee agreement.
   - scope: editor:run
@@ -297,6 +301,21 @@ help:
         **Arranging the screens:** each person can arrange every DocuSeal signing screen.
         Click **Customize** to move a panel up or down, to the side column, or hide it, and
         **Save as** to keep a setup by name. Your arrangement changes only your screens.
+
+        **Endpoints for agents** for screen layouts (under /m/lawpay-docuseal/api/, see
+        openapi.json): GET /api/screen-layouts/{page} reads your arrangement of a screen
+        (page is agreements, setup, requests, matter-requests, request, templates,
+        template, fee-agreement, send, or place). POST
+        /api/screen-layouts/{page}/panels/{panel}/{op} moves, hides, or shows a panel; op
+        is hide, show, up, down, side, or main, and the optional past field names the
+        shown panel it moves past. POST /api/screen-layouts/{page}/setups saves a setup
+        with name and default. POST /api/screen-layouts/{page}/setups/{setup_id}/apply,
+        /default, /rename (with name), and /overwrite open, set as default, rename, and
+        replace a saved setup; DELETE /api/screen-layouts/{page}/setups/{setup_id}
+        deletes one. POST /api/screen-layouts/{page}/reset resets to a setup_id, or to
+        your default setup when it is empty. POST /api/screen-layouts/{page}/role-layout
+        with role saves the starting layout for a role; only admins can do that. Each
+        answer is the arrangement after the change.
 
         **Widgets:** *Fee agreements awaiting signature* counts sent and client-signed
         agreements on matters you can see. *Signing exceptions* (attorneys and admins)
