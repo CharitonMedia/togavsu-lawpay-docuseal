@@ -34,6 +34,9 @@ type screenSpec struct {
 	// the frame back there.
 	getPath func(r *http.Request) string
 	keep    []string
+	// getQuery adds to that address what the posted form says in another way, such as
+	// the send form's mode=as_is, which its GET address writes as as_is=true.
+	getQuery func(r *http.Request, q url.Values)
 	// drop names panels this viewer or state doesn't draw; they leave the view so Move
 	// up and Move down pass only panels on the screen.
 	drop func(d data) []string
@@ -88,7 +91,11 @@ var screenSpecs = map[string]screenSpec{
 			return ""
 		}
 		return "send"
-	}, keep: []string{"matter_id", "template_map_id", "file_id", "as_is"}, getPath: samePath, drop: func(d data) []string {
+	}, keep: []string{"matter_id", "template_map_id", "file_id", "as_is"}, getPath: samePath, getQuery: func(r *http.Request, q url.Values) {
+		if r.FormValue("mode") == modeAsIs && q.Get("as_is") == "" {
+			q.Set("as_is", "true")
+		}
+	}, drop: func(d data) []string {
 		if o, ok := d["Options"].(SendOptions); ok && !o.CanSendAnyFile {
 			return []string{"file"}
 		}
@@ -175,6 +182,9 @@ func (s *Server) layoutRequest(r *http.Request, spec screenSpec, tok string) *ht
 			if v := r.FormValue(k); v != "" && q.Get(k) == "" {
 				q.Set(k, v)
 			}
+		}
+		if spec.getQuery != nil {
+			spec.getQuery(r, q)
 		}
 	}
 	if q.Get(modulekit.ContextParam) == "" {

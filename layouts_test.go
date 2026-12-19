@@ -19,6 +19,13 @@ import (
 var screenOf = map[string]string{"agreements": "agreements", "setup": "setup", "requests": "requests", "matter-requests": "requests",
 	"request": "request", "templates": "templates", "template": "template", "fee-agreement": "panel", "send": "send", "place": "place"}
 
+// Fake module, context and CSRF tokens for the layout tests, made at runtime.
+var (
+	layoutModTok  = "mod-" + randHex()
+	layoutCtxTok  = "ctx-" + randHex()
+	layoutCSRFTok = "csrf-" + randHex()
+)
+
 var panelRe = regexp.MustCompile(`<section class="card panel" id="panel-([a-z-]+)"`)
 
 // drawnPanels lists the panel ids a page draws, in order.
@@ -63,10 +70,10 @@ func TestLayoutPagesHaveScreens(t *testing.T) {
 func TestLayoutFallbackDrawsDeclaredOrder(t *testing.T) {
 	for _, s := range []*Server{
 		New(Config{Logf: func(string, ...any) {}}),
-		New(Config{Core: "http://127.0.0.1:1", Token: "t", Logf: func(string, ...any) {}}),
+		New(Config{Core: "http://127.0.0.1:1", Token: layoutModTok, Logf: func(string, ...any) {}}),
 	} {
-		r := httptest.NewRequest(http.MethodGet, "/tab/setup?context=ctx-1", nil)
-		d := data{"Title": "DocuSeal setup", "DocuSeal": "connected", "DocuSealBase": "https://sign.example", "SettingsLink": settingsLink, "Context": "ctx-1"}
+		r := httptest.NewRequest(http.MethodGet, "/tab/setup?context="+layoutCtxTok, nil)
+		d := data{"Title": "DocuSeal setup", "DocuSeal": "connected", "DocuSealBase": "https://sign.example", "SettingsLink": settingsLink, "Context": layoutCtxTok}
 		d["Layout"] = s.layoutFor(r, "setup", d)
 		var b bytes.Buffer
 		if err := pages.ExecuteTemplate(&b, "setup", d); err != nil {
@@ -92,7 +99,7 @@ func (f *fakeLayoutCore) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	base := "/api/v1/modules/" + ID + "/layout-pages/setup"
-	if r.Header.Get("Authorization") != "Bearer mod-token" || r.Header.Get("X-Togavsu-Context-Token") != "ctx-1" {
+	if r.Header.Get("Authorization") != "Bearer "+layoutModTok || r.Header.Get("X-Togavsu-Context-Token") != layoutCtxTok {
 		http.Error(w, `{"code":"forbidden"}`, http.StatusForbidden)
 		return
 	}
@@ -140,13 +147,13 @@ func TestLayoutPanelOpRoundTrip(t *testing.T) {
 	fc := &fakeLayoutCore{order: []string{"status", "address", "webhook"}, hidden: map[string]bool{}}
 	core := httptest.NewServer(fc)
 	defer core.Close()
-	s := New(Config{Core: core.URL, Token: "mod-token", Logf: func(string, ...any) {}})
+	s := New(Config{Core: core.URL, Token: layoutModTok, Logf: func(string, ...any) {}})
 	draw := func(query string) string {
 		t.Helper()
 		r := httptest.NewRequest(http.MethodGet, "/tab/setup?"+query, nil)
-		r.Header.Set("X-Togavsu-Context-Token", "ctx-1")
-		r.Header.Set(modulekit.FrameSessionCSRFHeader, "csrf-1")
-		d := data{"Title": "DocuSeal setup", "DocuSeal": "connected", "SettingsLink": settingsLink, "Context": "ctx-1", "CSRF": "csrf-1"}
+		r.Header.Set("X-Togavsu-Context-Token", layoutCtxTok)
+		r.Header.Set(modulekit.FrameSessionCSRFHeader, layoutCSRFTok)
+		d := data{"Title": "DocuSeal setup", "DocuSeal": "connected", "SettingsLink": settingsLink, "Context": layoutCtxTok, "CSRF": layoutCSRFTok}
 		d["Layout"] = s.layoutFor(r, "setup", d)
 		var b bytes.Buffer
 		if err := pages.ExecuteTemplate(&b, "setup", d); err != nil {
@@ -160,16 +167,16 @@ func TestLayoutPanelOpRoundTrip(t *testing.T) {
 		t.Fatalf("standard screen %q: %s", got, body)
 	}
 	body = draw("edit=1")
-	if !strings.Contains(body, `aria-label="Move up: address"`) || !strings.Contains(body, `name="csrf" value="csrf-1"`) ||
+	if !strings.Contains(body, `aria-label="Move up: address"`) || !strings.Contains(body, `name="csrf" value="`+layoutCSRFTok+`"`) ||
 		!strings.Contains(body, `action="/m/lawpay-docuseal/layout/panel"`) || !strings.Contains(body, `id="hidden-panels"`) {
 		t.Fatalf("customize screen: %s", body)
 	}
 
 	post := func(form url.Values) *httptest.ResponseRecorder {
 		t.Helper()
-		form.Set("context", "ctx-1")
+		form.Set("context", layoutCtxTok)
 		form.Set("page", "setup")
-		form.Set("back", "/m/lawpay-docuseal/tab/setup?context=ctx-1")
+		form.Set("back", "/m/lawpay-docuseal/tab/setup?context="+layoutCtxTok)
 		r := httptest.NewRequest(http.MethodPost, "/layout/panel", strings.NewReader(form.Encode()))
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		w := httptest.NewRecorder()
@@ -194,12 +201,33 @@ func TestLayoutPanelOpRoundTrip(t *testing.T) {
 // GET address with the values it needs.
 func TestLayoutBackAfterPost(t *testing.T) {
 	s := New(Config{})
-	r := httptest.NewRequest(http.MethodPost, "/tab/request-void", strings.NewReader("request_id=r-1&reason=x&context=ctx-1"))
+	r := httptest.NewRequest(http.MethodPost, "/tab/request-void", strings.NewReader("request_id=r-1&reason=x&context="+layoutCtxTok))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	r2 := s.layoutRequest(r, screenSpecs["request"], "ctx-1")
-	if r2.Method != http.MethodGet || r2.URL.Path != "/tab/request" || r2.URL.Query().Get("request_id") != "r-1" || r2.URL.Query().Get("context") != "ctx-1" ||
+	r2 := s.layoutRequest(r, screenSpecs["request"], layoutCtxTok)
+	if r2.Method != http.MethodGet || r2.URL.Path != "/tab/request" || r2.URL.Query().Get("request_id") != "r-1" || r2.URL.Query().Get("context") != layoutCtxTok ||
 		r2.URL.Query().Get("reason") != "" {
 		t.Fatalf("back request %s %s", r2.Method, r2.URL)
+	}
+}
+
+// A refused as-is send posts mode=as_is; its layout return address says as_is=true so
+// Customize comes back to the as-is form.
+func TestLayoutBackAfterAsIsSend(t *testing.T) {
+	s := New(Config{})
+	body := url.Values{"mode": {"as_is"}, "file_id": {"f-1"}, "matter_id": {"m-1"}, "context": {layoutCtxTok}}
+	r := httptest.NewRequest(http.MethodPost, "/matter/sign", strings.NewReader(body.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r2 := s.layoutRequest(r, screenSpecs["send"], layoutCtxTok)
+	q := r2.URL.Query()
+	if r2.Method != http.MethodGet || r2.URL.Path != "/matter/sign" || q.Get("as_is") != "true" || q.Get("file_id") != "f-1" || q.Get("matter_id") != "m-1" || q.Get("mode") != "" {
+		t.Fatalf("back request %s %s", r2.Method, r2.URL)
+	}
+	// A saved-field send keeps no as_is, so it comes back to the saved-field form.
+	body.Set("mode", "layout")
+	r = httptest.NewRequest(http.MethodPost, "/matter/sign", strings.NewReader(body.Encode()))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if q := s.layoutRequest(r, screenSpecs["send"], layoutCtxTok).URL.Query(); q.Get("as_is") != "" {
+		t.Fatalf("layout send got as_is: %v", q)
 	}
 }
 
