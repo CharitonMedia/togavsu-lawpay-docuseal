@@ -24,6 +24,11 @@ var pages = template.Must(template.New("pages").Funcs(template.FuncMap{
 	// top says a link leaves the frame: an address from the root does, a relative one
 	// stays on the module's pages.
 	"top": func(href string) bool { return strings.HasPrefix(href, "/") },
+	// panels draws a screen's panels in the viewer's order (layouts.go).
+	"panels": func(d data, screen, tab string) (template.HTML, error) { return drawPanelsFn(d, screen, tab, false) },
+	// formpanels draws the panels of a screen that is one form.
+	"formpanels": func(d data, screen, tab string) (template.HTML, error) { return drawPanelsFn(d, screen, tab, true) },
+	"stylesheet": func() string { return modulekit.CoreStylesheet },
 }).Parse(pagesHTML))
 
 type data map[string]any
@@ -86,6 +91,9 @@ func (s *Server) page(f pageFunc) http.HandlerFunc {
 		d["CSRF"] = r.Header.Get(modulekit.FrameSessionCSRFHeader)
 		if r.Method == http.MethodPost {
 			d["CSRF"] = r.FormValue("csrf")
+		}
+		if l := s.layoutFor(r, name, d); l != nil {
+			d["Layout"] = l
 		}
 		s.render(w, http.StatusOK, name, d)
 	}

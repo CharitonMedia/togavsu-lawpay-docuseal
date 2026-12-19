@@ -18,7 +18,7 @@ import (
 var contractCopies = map[string]string{
 	"sms.provider.v1.md":  "e3f535b28203c2026130d5260c0674adfc984b848be9c99b66773185c4b811f3",
 	"sms.send.v1.md":      "6fc5dc45a065fc156067cbf298109c2770101a2ae9b0ca963883d9b762807f73",
-	"payment.plans.v1.md": "8f38d3cab8e387850f3a44dfc357b20e919836ab33f07a1e81151213dc7cd024",
+	"payment.plans.v1.md": "da9e912bab8a6e8c3920f279b55787c4980d83ddf836b0d270308f848cc1a417",
 	"README.md":           "a027676b7a5a95497579ef0a288c6473392ccb46a49328f7272e7953e3a3392d",
 }
 

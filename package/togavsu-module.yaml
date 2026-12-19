@@ -6,7 +6,7 @@
 # modules already know it by that id.
 id: lawpay-docuseal
 name: DocuSeal signing
-version: "2.1.1"
+version: "2.1.2"
 author: Chariton Media
 homepage: https://github.com/CharitonMedia/togavsu-lawpay-docuseal
 license: Same as Togavsu
@@ -49,6 +49,10 @@ permissions:
     reason: Email the client the signing link and void notices through system mail.
   - scope: books:read
     reason: Read the firm's time zone for the date a fee agreement was signed, when no one is signed in.
+  - scope: layouts:read
+    reason: Show each person's arrangement of each DocuSeal signing screen.
+  - scope: layouts:write
+    reason: Save each person's changes to how each DocuSeal signing screen is arranged.
   - scope: client_access:read
     reason: Check that the client can sign in to the portal before sending a fee agreement.
   - scope: editor:run
@@ -165,6 +169,113 @@ sidebar:
     section: documents
     icon: file
     order: 410
+# Screens each person arranges (PRD 8.6): panels in the order each screen draws them.
+layout_pages:
+  - id: agreements
+    title: Fee agreements
+    panels:
+      - id: list
+        title: Fee agreements
+      - id: exceptions
+        title: Signing exceptions
+  - id: setup
+    title: DocuSeal setup
+    panels:
+      - id: status
+        title: Connection
+      - id: address
+        title: Service address
+      - id: webhook
+        title: Webhook address
+  - id: requests
+    title: Signature requests
+    panels:
+      - id: filters
+        title: Filter
+      - id: list
+        title: Requests
+  - id: matter-requests
+    title: Signature requests on a matter
+    panels:
+      - id: filters
+        title: Filter
+      - id: send
+        title: Send a document
+      - id: list
+        title: Requests
+  - id: request
+    title: Signature request
+    panels:
+      - id: summary
+        title: Status
+      - id: signers
+        title: Signers
+      - id: files
+        title: Files
+      - id: void
+        title: Void this request
+  - id: templates
+    title: DocuSeal templates
+    panels:
+      - id: help
+        title: About mapping
+      - id: list
+        title: Templates
+  - id: template
+    title: Map a DocuSeal template
+    panels:
+      - id: name
+        title: Name
+      - id: areas
+        title: Practice areas
+      - id: roles
+        title: Who signs
+      - id: fields
+        title: Fields filled from the matter
+  - id: fee-agreement
+    title: Fee agreement
+    panels:
+      - id: agreements
+        title: Agreements
+      - id: signings
+        title: Signing
+      - id: draft
+        title: Draft
+  - id: send
+    title: Send for signature
+    tabs:
+      - id: pick
+        title: Pick what to send
+      - id: form
+        title: Signers and message
+    panels:
+      - id: template
+        title: Send a DocuSeal template
+        tab: pick
+      - id: file
+        title: Send a file from this matter
+        tab: pick
+      - id: title
+        title: Title
+        tab: form
+      - id: signers
+        title: Signers
+        tab: form
+      - id: email
+        title: Order and email
+        tab: form
+      - id: reminders
+        title: Expiry and reminders
+        tab: form
+  - id: place
+    title: Place fields
+    panels:
+      - id: signers
+        title: Signers
+      - id: pages
+        title: Pages
+      - id: fields
+        title: Fields
 help:
   heading: DocuSeal signing
   pages:
@@ -186,6 +297,26 @@ help:
 
         Until every required setting is filled, Send says DocuSeal isn't set up and links
         back to the settings.
+
+        **Arranging the screens:** each person can arrange every DocuSeal signing screen.
+        Click **Customize** to move a panel up or down, to the side column, or hide it, and
+        **Save as** to keep a setup by name. Your arrangement changes only your screens.
+
+        **Endpoints for agents** for screen layouts (under /m/lawpay-docuseal/api/, see
+        openapi.json): GET /api/screen-layouts/{page} reads your arrangement of a screen
+        (page is agreements, setup, requests, matter-requests, request, templates,
+        template, fee-agreement, send, or place). POST
+        /api/screen-layouts/{page}/panels/{panel}/{op} moves, hides, or shows a panel; op
+        is hide, show, up, down, side, or main, and the optional past field names the
+        shown panel it moves past. POST /api/screen-layouts/{page}/setups saves a setup
+        with name and default. POST /api/screen-layouts/{page}/setups/{setup_id}/apply,
+        /default, /rename (with name), and /overwrite open, set as default, rename, and
+        replace a saved setup; DELETE /api/screen-layouts/{page}/setups/{setup_id}
+        deletes one. POST /api/screen-layouts/{page}/reset resets to a setup_id, or to
+        your default setup when it is empty. POST /api/screen-layouts/{page}/role-layout
+        with role saves the starting layout for a role; only admins can do that. Each
+        answer is the arrangement after the change. To retry a change after a lost
+        answer, send the same Idempotency-Key header; the change is made once.
 
         **Widgets:** *Fee agreements awaiting signature* counts sent and client-signed
         agreements on matters you can see. *Signing exceptions* (attorneys and admins)
