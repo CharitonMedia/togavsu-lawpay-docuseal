@@ -613,7 +613,7 @@ func (s *Server) Void(ctx context.Context, v viewer, id, reason string) (Signing
 	return g, err
 }
 
-// canSee reports whether the viewer can read the matter (a walled matter answers 404).
+// canSee reports whether the viewer can read the matter (the core answers 404 when not).
 func (s *Server) canSee(ctx context.Context, v viewer, matter string) bool {
 	_, err := s.core.GetMatter(ctx, v.auth(), matter)
 	return err == nil

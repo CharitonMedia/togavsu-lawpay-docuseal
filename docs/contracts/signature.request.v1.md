@@ -18,7 +18,7 @@ the first answer again, except an `unavailable` one.
   "signers": [ { "role": "client" | "firm" | "other", "contact_id": string|null, "user_id": string|null,
   "order": integer } ], "message": string|null, "notify_client_by_portal": bool }` returns
   `{ "signature_request_id": "...", "status": "sent" }`. Needs the forwarded context of the staff user who sends;
-  without it, or on a matter that user can't see (a walled matter included), the answer is `not_allowed`. A `client`
+  without it, or on a matter that user can't see, the answer is `not_allowed`. A `client`
   or `other` signer is a contact on the matter with an email; a `firm` signer is a firm user with a work email.
   Equal `order` numbers sign in parallel. Errors add `signer_missing_email`, `file_not_signable` (not a PDF or
   DOCX, or a DOCX while the provider may not convert it), `matter_closed`, `invalid_input`, and `unsupported` (any
