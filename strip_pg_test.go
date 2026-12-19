@@ -130,10 +130,34 @@ func TestPGSigningExceptionsOnAgreements(t *testing.T) {
 	if tab.status != http.StatusOK || !strings.Contains(body, "Signing exceptions") || !strings.Contains(body, "Resolve") {
 		t.Fatalf("tab %d %s", tab.status, body)
 	}
-	if staff := html.UnescapeString(string(e.page("/tab/agreements", e.staff, nil).body)); strings.Contains(staff, "Resolve") {
-		t.Fatal("staff sees the Resolve form")
+	// Staff see and resolve signing exceptions like attorneys and admins.
+	if staff := html.UnescapeString(string(e.page("/tab/agreements", e.staff, nil).body)); !strings.Contains(staff, "Signing exceptions") || !strings.Contains(staff, "Resolve") {
+		t.Fatalf("staff tab has no signing exceptions: %s", staff)
 	}
-	r := e.form("/tab/resolve", e.attorney, url.Values{"exception_id": {ex[0]["id"].(string)}, "note": {"Filed by hand."}})
+	if w := e.page("/widget/exceptions", e.staff, nil); w.status != http.StatusOK || !strings.Contains(string(w.body), "kind=signed_pdf_failed") {
+		t.Fatalf("staff widget %d %s", w.status, w.body)
+	}
+	for name, u := range map[string]User{"staff": e.staff, "admin": e.admin} {
+		if r := e.api(http.MethodGet, "/api/exceptions?kind=signed_pdf_failed", u, nil); r.status != http.StatusOK || len(r.json(t)["data"].([]any)) != 1 {
+			t.Fatalf("%s exceptions: %d %s", name, r.status, r.body)
+		}
+	}
+	// An accountant or a client neither lists nor resolves them.
+	for name, u := range map[string]User{"accountant": e.accountant, "client": e.client} {
+		if r := e.api(http.MethodGet, "/api/exceptions", u, nil); r.status == http.StatusOK {
+			t.Errorf("%s listed exceptions: %d %s", name, r.status, r.body)
+		}
+		if r := e.api(http.MethodPost, "/api/exceptions/"+ex[0]["id"].(string)+"/resolve", u, map[string]string{"note": "Not mine."}); r.status == http.StatusOK {
+			t.Errorf("%s resolved an exception: %d %s", name, r.status, r.body)
+		}
+		if tab := html.UnescapeString(string(e.page("/tab/agreements", u, nil).body)); strings.Contains(tab, "Resolve") {
+			t.Errorf("%s sees the Resolve form", name)
+		}
+	}
+	if n := len(e.openExceptions("signed_pdf_failed")); n != 1 {
+		t.Fatalf("refused resolves closed it: %d open", n)
+	}
+	r := e.form("/tab/resolve", e.staff, url.Values{"exception_id": {ex[0]["id"].(string)}, "note": {"Filed by hand."}})
 	if r.status != http.StatusOK && r.status != http.StatusSeeOther {
 		t.Fatalf("resolve %d %s", r.status, r.body)
 	}

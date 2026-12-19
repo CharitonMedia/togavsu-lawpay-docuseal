@@ -78,7 +78,7 @@ The module reaches the DocuSeal address from settings on port 443. With DocuSeal
 
 **Send fee agreement** (the panel, or **Actions > Send fee agreement**) needs the client's email, phone, full mailing address, and active portal access. The unsigned agreement is filed on the matter and shared with the client, and the client gets an email with a link to sign in the portal. If that email fails, use **Resend signing link**. **Void** stops a sent agreement and tells the client.
 
-**Documents > Fee agreements** lists every agreement by state. Attorneys and admins also see the open signing exceptions there:
+**Documents > Fee agreements** lists every agreement by state. Attorneys, staff and admins also see the open signing exceptions there, and any of them can resolve one:
 
 - a signed PDF that couldn't be filed after the automatic retries
 - a DocuSeal submission left behind
@@ -86,7 +86,7 @@ The module reaches the DocuSeal address from settings on port 443. With DocuSeal
 
 **Resolve** closes an exception with a note. Admins get a notice for each new exception, and so does the matter's responsible attorney when the exception is on a matter. A signing error notifies only the responsible attorney.
 
-Two dashboard widgets: **Fee agreements awaiting signature** counts sent and client-signed agreements on matters you can see, and **Signing exceptions** (attorneys and admins) opens the Fee agreements tab at the line you click.
+Two dashboard widgets: **Fee agreements awaiting signature** counts sent and client-signed agreements on matters you can see, and **Signing exceptions** (attorneys, staff and admins) opens the Fee agreements tab at the line you click.
 
 ## Limits
 

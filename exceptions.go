@@ -36,7 +36,7 @@ func (s *Server) visible(v viewer) *visibility {
 
 func (vis *visibility) ok(ctx context.Context, matter string) bool {
 	if matter == "" {
-		return vis.v.Has("admin", "attorney")
+		return vis.v.firm()
 	}
 	if ok, done := vis.seen[matter]; done {
 		return ok
@@ -46,9 +46,10 @@ func (vis *visibility) ok(ctx context.Context, matter string) bool {
 	return ok
 }
 
-// Exceptions lists signing exceptions by kind and status (open by default).
+// Exceptions lists signing exceptions by kind and status (open by default) for the firm's
+// attorneys, staff and admins.
 func (s *Server) Exceptions(ctx context.Context, v viewer, kind, status string) ([]Exception, error) {
-	if !v.Has("admin", "attorney") {
+	if !v.firm() {
 		return nil, errForbidden
 	}
 	if status == "" {
@@ -93,9 +94,9 @@ func (s *Server) Exceptions(ctx context.Context, v viewer, kind, status string) 
 	return out, rows.Err()
 }
 
-// Resolve closes an exception; the note is required.
+// Resolve closes an exception; the note is required. Attorneys, staff and admins resolve.
 func (s *Server) Resolve(ctx context.Context, v viewer, id, note string) error {
-	if !v.Has("admin", "attorney") {
+	if !v.firm() {
 		return errForbidden
 	}
 	if strings.TrimSpace(note) == "" {
