@@ -136,12 +136,13 @@ func (f *frame) text() string {
 func (f *frame) must(code int, wants ...string) *frame {
 	f.t.Helper()
 	if f.code != code {
-		f.t.Fatalf("%s: want %d, got %d: %s", f.path, code, f.code, f.body)
+		// The page and its address carry the context token and csrf: print neither.
+		f.t.Fatalf("%s: want %d, got %d", strings.SplitN(f.path, "?", 2)[0], code, f.code)
 	}
 	txt := f.text()
 	for _, w := range wants {
 		if !strings.Contains(txt, w) {
-			f.t.Fatalf("%s: no %q in %s", f.path, w, txt)
+			f.t.Fatalf("%s: no %q on the page", strings.SplitN(f.path, "?", 2)[0], w)
 		}
 	}
 	return f

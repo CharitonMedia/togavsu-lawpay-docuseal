@@ -43,7 +43,7 @@ func (f *frame) layoutOp(panel, op string) *pageForm {
 			return pf
 		}
 	}
-	f.t.Fatalf("no %s button for %s on %s: %s", op, panel, f.path, f.body)
+	f.t.Fatalf("no %s button for %s on %s: drew %q", op, panel, strings.SplitN(f.path, "?", 2)[0], layoutDrawn(f.body))
 	return nil
 }
 
@@ -68,7 +68,7 @@ func TestCoreLayoutScreens(t *testing.T) {
 	listed := d.c.Staff.Must(http.StatusOK, http.MethodGet, "/api/v1/layout-pages?limit=200", nil).Body
 	for _, p := range []string{"agreements", "setup", "requests", "matter-requests", "request", "templates", "template", "fee-agreement", "send", "place"} {
 		if !strings.Contains(listed, `"id":"`+modulekit.LayoutPageID(modID, p)+`"`) {
-			t.Fatalf("layout page %s not listed: %s", p, listed)
+			t.Fatalf("layout page %s not listed", p)
 		}
 	}
 
@@ -76,7 +76,7 @@ func TestCoreLayoutScreens(t *testing.T) {
 	// staff the list alone, each with the setup bar.
 	atty := d.openTab(coretest.Attorney, "agreements", nil).must(http.StatusOK, "Signing exceptions")
 	if got := layoutDrawn(atty.body); got != "list exceptions" || !strings.Contains(atty.body, `class="page-setups"`) {
-		t.Fatalf("attorney standard %q: %s", got, atty.body)
+		t.Fatalf("attorney standard %q: setup bar %v", got, strings.Contains(atty.body, `class="page-setups"`))
 	}
 	if got := layoutDrawn(d.openTab(coretest.Staff, "agreements", nil).must(http.StatusOK).body); got != "list" {
 		t.Fatalf("staff standard %q", got)
@@ -85,7 +85,7 @@ func TestCoreLayoutScreens(t *testing.T) {
 	// The attorney customizes in the frame: the form posts with the frame's csrf field.
 	edit := (&frame{t: t, u: atty.u}).get(atty.path+"&edit=1").must(http.StatusOK, "Move up")
 	if r := edit.layoutOp("exceptions", modulekit.PanelUp).submit(); r.code != http.StatusSeeOther {
-		t.Fatalf("move: %d %s", r.code, r.body)
+		t.Fatalf("move: %d", r.code)
 	}
 	if got := layoutDrawn(d.openTab(coretest.Attorney, "agreements", nil).body); got != "exceptions list" {
 		t.Fatalf("attorney after move %q", got)
@@ -113,7 +113,7 @@ func TestCoreLayoutScreens(t *testing.T) {
 	putLayout(d.c.Admin, "template", []string{"name", "areas", "roles", "fields"}, "areas")
 	again := (&frame{t: t, u: mapPage.u}).get(mapPage.path).must(http.StatusOK)
 	if got := layoutDrawn(again.body); got != "name roles fields" || !strings.Contains(again.body, "hidden-panel-fields") {
-		t.Fatalf("map with areas hidden %q: %s", got, again.body)
+		t.Fatalf("map with areas hidden %q: hidden fields kept %v", got, strings.Contains(again.body, "hidden-panel-fields"))
 	}
 	again.form("template", "Save").set("name", "Engagement letter (flat)").submit().must(http.StatusOK, "Saved.")
 	maps := list(d.api(http.MethodGet, "/api/template-maps", coretest.Admin, nil).json(t))

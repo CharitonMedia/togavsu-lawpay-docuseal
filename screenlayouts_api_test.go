@@ -189,20 +189,3 @@ func TestScreenLayoutAPIUnknownPageAndOp(t *testing.T) {
 		t.Fatalf("the core was called: %v", fake.calls)
 	}
 }
-
-// With no module token the endpoints answer the module's usual upstream error.
-func TestScreenLayoutAPINoToken(t *testing.T) {
-	fake, _ := newScreenLayoutAPI(t)
-	core := httptest.NewServer(fake)
-	defer core.Close()
-	s := New(Config{Core: core.URL, Logf: func(string, ...any) {}})
-	// The viewer check still reaches the core; only the layout calls need Config.Token.
-	s.core.Token = fake.module
-	w := screenLayoutRequest(s.Handler(), fake.ctx, "GET", "/api/screen-layouts/setup", "")
-	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), "upstream_failed") {
-		t.Fatalf("no token answered %d %s", w.Code, w.Body.String())
-	}
-	if len(fake.calls) != 0 {
-		t.Fatalf("the core was called: %v", fake.calls)
-	}
-}

@@ -48,7 +48,7 @@ func TestLayoutStalledCoreFallsBackWithinTheWait(t *testing.T) {
 		t.Fatalf("screen took %s with a stalled core; the wait is %s", took, layoutLookupWait)
 	}
 	if got := drawnPanels(body); got != "status address webhook" || strings.Contains(body, "page-setups") {
-		t.Fatalf("fallback %q: %s", got, body)
+		t.Fatalf("fallback %q: setup bar %v", got, strings.Contains(body, "page-setups"))
 	}
 }
 
@@ -68,7 +68,7 @@ func TestLayoutSidePanelsStayInTheSideColumn(t *testing.T) {
 	}
 	out := string(html)
 	if !strings.Contains(out, `<div class="matter-main"></div><div class="matter-side"><section class="card panel" id="panel-address">`) {
-		t.Fatalf("side panels left their column: %s", out)
+		t.Fatalf("side panels left their column: drew %q", drawnPanels(out))
 	}
 }
 
@@ -85,7 +85,7 @@ func TestLayoutUsesTheVerifiedToken(t *testing.T) {
 	r.Header.Set("X-Togavsu-Context-Token", layoutCtxTok)
 	body := drawSetup(t, s, r)
 	if !strings.Contains(body, `class="page-setups"`) {
-		t.Fatalf("the layout was not read as the verified viewer: %s", body)
+		t.Fatal("the layout was not read as the verified viewer: no setup bar")
 	}
 	if strings.Contains(body, other) || !strings.Contains(body, `name="context" value="`+layoutCtxTok+`"`) {
 		t.Fatal("the layout forms carry a token other than the verified one")
@@ -95,7 +95,7 @@ func TestLayoutUsesTheVerifiedToken(t *testing.T) {
 	r.Header.Set("X-Togavsu-Context-Token", layoutCtxTok)
 	body = drawSetup(t, s, r)
 	if !strings.Contains(body, `name="back" value="/m/lawpay-docuseal/tab/setup?context=`+layoutCtxTok+`"`) {
-		t.Fatalf("header-only screen lacks the verified token in its forms: %s", body)
+		t.Fatal("header-only screen lacks the verified token in its forms")
 	}
 }
 

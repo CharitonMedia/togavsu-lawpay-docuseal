@@ -28,6 +28,15 @@ var (
 
 var panelRe = regexp.MustCompile(`<section class="card panel" id="panel-([a-z-]+)"`)
 
+// sanitizedPath is an address without its query, for failure messages: the query
+// carries the context token.
+func sanitizedPath(raw string) string {
+	if u, err := url.Parse(raw); err == nil {
+		return u.Path
+	}
+	return "(unreadable address)"
+}
+
 // drawnPanels lists the panel ids a page draws, in order.
 func drawnPanels(body string) string {
 	var ids []string
@@ -80,10 +89,10 @@ func TestLayoutFallbackDrawsDeclaredOrder(t *testing.T) {
 			t.Fatal(err)
 		}
 		if got := drawnPanels(b.String()); got != "status address webhook" {
-			t.Fatalf("fallback order %q: %s", got, b.String())
+			t.Fatalf("fallback order %q", got)
 		}
 		if strings.Contains(b.String(), "page-setups") || !strings.Contains(b.String(), "Test connection") {
-			t.Fatalf("fallback screen: %s", b.String())
+			t.Fatalf("fallback screen: setup bar %v, test button %v", strings.Contains(b.String(), "page-setups"), strings.Contains(b.String(), "Test connection"))
 		}
 	}
 }
@@ -170,12 +179,12 @@ func TestLayoutPanelOpRoundTrip(t *testing.T) {
 	body := draw("")
 	if got := drawnPanels(body); got != "status address webhook" || !strings.Contains(body, `class="page-setups"`) ||
 		!strings.Contains(body, `href="`+modulekit.CoreStylesheet+`"`) || strings.Contains(body, "Move up") {
-		t.Fatalf("standard screen %q: %s", got, body)
+		t.Fatalf("standard screen %q: setup bar %v, stylesheet %v, buttons %v", got, strings.Contains(body, `class="page-setups"`), strings.Contains(body, modulekit.CoreStylesheet), strings.Contains(body, "Move up"))
 	}
 	body = draw("edit=1")
 	if !strings.Contains(body, `aria-label="Move up: address"`) || !strings.Contains(body, `name="csrf" value="`+layoutCSRFTok+`"`) ||
 		!strings.Contains(body, `action="/m/lawpay-docuseal/layout/panel"`) || !strings.Contains(body, `id="hidden-panels"`) {
-		t.Fatalf("customize screen: %s", body)
+		t.Fatalf("customize screen: move %v, csrf %v, action %v, hidden list %v", strings.Contains(body, `aria-label="Move up: address"`), strings.Contains(body, `name="csrf" value="`+layoutCSRFTok+`"`), strings.Contains(body, `action="/m/lawpay-docuseal/layout/panel"`), strings.Contains(body, `id="hidden-panels"`))
 	}
 
 	post := func(form url.Values) *httptest.ResponseRecorder {
@@ -191,7 +200,7 @@ func TestLayoutPanelOpRoundTrip(t *testing.T) {
 	}
 	w := post(url.Values{"panel": {"webhook"}, "op": {"up"}, "past": {"status"}, "edit": {"1"}})
 	if loc := w.Header().Get("Location"); w.Code != http.StatusSeeOther || !strings.HasPrefix(loc, "/m/lawpay-docuseal/tab/setup?") || !strings.Contains(loc, "edit=1") {
-		t.Fatalf("move: %d %s", w.Code, loc)
+		t.Fatalf("move: %d to %s, edit kept %v", w.Code, sanitizedPath(loc), strings.Contains(loc, "edit=1"))
 	}
 	if got := drawnPanels(draw("")); got != "webhook status address" {
 		t.Fatalf("after move %q", got)
@@ -199,7 +208,7 @@ func TestLayoutPanelOpRoundTrip(t *testing.T) {
 	post(url.Values{"panel": {"address"}, "op": {"hide"}})
 	body = draw("edit=1")
 	if got := drawnPanels(body); got != "webhook status" || !strings.Contains(body, `aria-label="Show: address"`) {
-		t.Fatalf("after hide %q: %s", got, body)
+		t.Fatalf("after hide %q: show button %v", got, strings.Contains(body, `aria-label="Show: address"`))
 	}
 }
 
@@ -212,7 +221,7 @@ func TestLayoutBackAfterPost(t *testing.T) {
 	r2 := s.layoutRequest(r, screenSpecs["request"], layoutCtxTok)
 	if r2.Method != http.MethodGet || r2.URL.Path != "/tab/request" || r2.URL.Query().Get("request_id") != "r-1" || r2.URL.Query().Get("context") != layoutCtxTok ||
 		r2.URL.Query().Get("reason") != "" {
-		t.Fatalf("back request %s %s", r2.Method, r2.URL)
+		t.Fatalf("back request %s %s", r2.Method, sanitizedPath(r2.URL.String()))
 	}
 }
 
@@ -226,14 +235,14 @@ func TestLayoutBackAfterAsIsSend(t *testing.T) {
 	r2 := s.layoutRequest(r, screenSpecs["send"], layoutCtxTok)
 	q := r2.URL.Query()
 	if r2.Method != http.MethodGet || r2.URL.Path != "/matter/sign" || q.Get("as_is") != "true" || q.Get("file_id") != "f-1" || q.Get("matter_id") != "m-1" || q.Get("mode") != "" {
-		t.Fatalf("back request %s %s", r2.Method, r2.URL)
+		t.Fatalf("back request %s %s as_is %q", r2.Method, sanitizedPath(r2.URL.String()), q.Get("as_is"))
 	}
 	// A saved-field send keeps no as_is, so it comes back to the saved-field form.
 	body.Set("mode", "layout")
 	r = httptest.NewRequest(http.MethodPost, "/matter/sign", strings.NewReader(body.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	if q := s.layoutRequest(r, screenSpecs["send"], layoutCtxTok).URL.Query(); q.Get("as_is") != "" {
-		t.Fatalf("layout send got as_is: %v", q)
+		t.Fatalf("layout send got as_is %q", q.Get("as_is"))
 	}
 }
 
