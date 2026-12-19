@@ -37,8 +37,8 @@ and takes the caller's id only from `X-Togavsu-Sender`.
     "<RFC 3339>"`, the time the text will go. The text is already queued and goes then with no further call.
   - `texting_off`: texting is turned off or no provider is linked.
 
-  `not_allowed` is returned when the send's caller (see "Who the send acts as") can't see the matter, including
-  a matter walled from it. A contact that isn't on the matter is `invalid_input`.
+  `not_allowed` is returned when the send's caller (see "Who the send acts as") can't see the matter. A contact
+  that isn't on the matter is `invalid_input`.
 
 ## Who the send acts as
 
@@ -46,12 +46,12 @@ A context token is optional.
 
 - **With a context token.** When a staff user's action starts the send, such as a staff resend of a signing
   link, the consumer sends that viewer's context, and texting reads the matter and contact with it. The viewer's
-  roles and matter walls apply, and `not_allowed` means that viewer can't see the matter.
+  roles and client scope apply, and `not_allowed` means that viewer can't see the matter.
 - **Without a context token.** An automated send, such as a signing reminder lawpay-docuseal sends on its own
-  schedule (PRD 11.5), acts as the calling module's service principal, and the core's walls apply to that
-  principal. Every module service principal sits outside every matter wall, so texting checks the matter and
-  contact with a service read under its own bearer and no context token, which sees what the caller's principal
-  would see. A matter or contact that read can't see answers `not_allowed`, and nothing is sent.
+  schedule (PRD 11.5), acts as the calling module's service principal, and the core's scope rules apply to that
+  principal. The core checks the matter and contact as that principal before forwarding the send over the
+  approved contract link. The existing `contracts:call` grant authorizes the call. Texting uses its own bearer
+  for its provider reads. A matter or contact outside the caller's access answers `not_allowed` before dispatch.
 
 Consent, opt-out and quiet hours apply the same way to both.
 
@@ -72,15 +72,6 @@ doesn't change who has it.
 A resend (PRD 11.6) sends a new text with the same `link_kind` `signature` and the same `link_id`, so the client
 gets the same page address again.
 
-## Owed by the core
-
-CORE-42 today serves only `invoice`, `plan` and `payment_method` (internal/core/portal_links.go) and answers any
-other kind as a `validation` error. The `signature` kind is owed by the core: GET /api/v1/portal/links with
-`kind=signature` and a signature request id must return the portal page address described in Signing links,
-after the caller's read of that request, with walls applied as for the other kinds. Until the core serves it,
-texting answers a send with `link_kind` `signature` with `invalid_input` and sends nothing, and lawpay-docuseal
-sends signing links by email and the portal's Sign tab only.
-
 ## Events
 
 None.
@@ -98,6 +89,6 @@ These go beyond PRD 8.3, and each is named here so both sides build the same thi
   text in texting's log.
 - **`signature` link kind.** PRD 8.3 names `link_kind` for CORE-42 without listing kinds; CORE-42 in PRD 4.2
   lists invoice, plan and payment_method. `signature` is added so a signing link (PRD 11.5 and 11.6, MOD-SIG-05)
-  goes through the core's portal address like the others. The core work it needs is in Owed by the core.
+  goes through the core's portal address like the others.
 - **`not_allowed` without a context token.** The shared code means the context token's viewer may not do this.
   Here it also covers the calling module's service principal on a send with no context token.
