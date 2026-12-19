@@ -1,5 +1,5 @@
-github.com/CharitonMedia/togavsu v1.0.1-0.20261208025904-5c8791867e70 h1:aNA1A5ZJt0HWXh2ucp2/hL/yics8n20LWlsRHPQjvBg=
-github.com/CharitonMedia/togavsu v1.0.1-0.20261208025904-5c8791867e70/go.mod h1:xwQ1dq2Zow2YQ/sUE94zhXGKMvMJvQTfS5QCa+IplxQ=
+github.com/CharitonMedia/togavsu v1.0.1-rc.2.0.20261219013049-a7c140b7846f h1:uqbWHCJ8PcmvqoHfOdpNjVRpYDOmLfg5wypq4nTD8Eo=
+github.com/CharitonMedia/togavsu v1.0.1-rc.2.0.20261219013049-a7c140b7846f/go.mod h1:VDW80UZPE3wKfLZ6iTG3JszezjEtz0GbGjII0Tez+wU=
 github.com/Masterminds/semver/v3 v3.4.0 h1:Zog+i5UMtVoCU8oKka5P7i9q9HgrJeGzI9SA1Xbatp0=
 github.com/Masterminds/semver/v3 v3.4.0/go.mod h1:4V+yj/TJE1HU9XfppCwVMZq3I84lprf4nC11bSS5beM=
 github.com/davecgh/go-spew v1.1.0/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=

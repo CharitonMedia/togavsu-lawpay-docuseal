@@ -110,6 +110,7 @@ func (s *Server) Handler() http.Handler {
 	s.apiRoutes(m)
 	s.requestRoutes(m)
 	s.screenRoutes(m)
+	s.layoutRoutes(m)
 	return m
 }
 

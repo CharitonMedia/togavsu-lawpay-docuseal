@@ -1,6 +1,7 @@
 {{define "top"}}<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{.Title}}</title>
+{{if .Layout}}<link rel="stylesheet" href="{{stylesheet}}">{{end}}
 <style>
 body{font-family:system-ui,sans-serif;margin:16px;color:#1d2433;background:#fff}
 table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #e3e6ec}
@@ -8,6 +9,7 @@ table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:6px 8px;
 form.inline{display:inline}label{display:block;margin:8px 0 2px}input,select,textarea{font:inherit}
 </style></head><body>
 <h1>{{.Title}}</h1>
+{{with .Layout}}{{.Bar}}{{end}}
 {{end}}
 
 {{define "bottom"}}</body></html>{{end}}
@@ -42,11 +44,15 @@ form.inline{display:inline}label{display:block;margin:8px 0 2px}input,select,tex
 {{template "bottom" .}}{{end}}
 
 {{define "panel"}}{{template "top" .}}
-{{range .Agreements}}
-<section><h2>{{.FeeType}} {{if .AmountCents}}{{dollars (deref .AmountCents)}}{{end}}: {{.Status}}</h2>
+{{panels . "panel" ""}}
+{{template "bottom" .}}{{end}}
+
+{{define "panel.agreements"}}{{range .Agreements}}
+<section><h3>{{.FeeType}} {{if .AmountCents}}{{dollars (deref .AmountCents)}}{{end}}: {{.Status}}</h3>
 <p>{{.ServicesDescription}}</p></section>
-{{end}}
-{{range .Signings}}
+{{else}}<p class="muted">No fee agreement on this matter yet.</p>{{end}}{{end}}
+
+{{define "panel.signings"}}{{range .Signings}}
 <section><p>Signing: {{.Label}}{{if .SentAt}}, sent {{.SentAt.Format "2006-01-02"}}{{end}}{{if .ExpiresAt}}, expires {{.ExpiresAt.Format "2006-01-02"}}{{end}}</p>
 {{if .InviteError}}<p class="warn">{{.InviteError}}</p>{{end}}
 {{if .ClientSignedDuringVoidAt}}<p class="warn">The client signed during voiding, at {{.ClientSignedDuringVoidAt.Format "2006-01-02 15:04"}}.</p>{{end}}
@@ -56,8 +62,9 @@ form.inline{display:inline}label{display:block;margin:8px 0 2px}input,select,tex
 <form class="inline" method="post" action="void">{{template "ctx" $}}<input type="hidden" name="signing_id" value="{{.ID}}">
 <input name="reason" placeholder="Reason" required><button>Void</button></form>{{end}}
 </section>
-{{end}}
-{{if .ReadOnly}}<p class="muted">This matter is closed, so its fee agreement is read-only.</p>{{else}}
+{{else}}<p class="muted">Nothing sent for signature yet.</p>{{end}}{{end}}
+
+{{define "panel.draft"}}{{if .ReadOnly}}<p class="muted">This matter is closed, so its fee agreement is read-only.</p>{{else}}
 <form method="post" action="fee-agreement">{{template "ctx" .}}
 <input type="hidden" name="matter_id" value="{{.MatterID}}"><input type="hidden" name="id" value="{{.DraftID}}">
 <label for="fee_type">Fee type</label><select id="fee_type" name="fee_type">
@@ -69,31 +76,35 @@ form.inline{display:inline}label{display:block;margin:8px 0 2px}input,select,tex
 <label><input type="checkbox" name="new_case" value="true"> New case</label>
 <p><button type="submit">Save draft</button></p></form>
 {{if .DraftID}}<form method="post" action="send">{{template "ctx" .}}<input type="hidden" name="agreement_id" value="{{.DraftID}}"><button>Send for signature</button></form>{{end}}
-{{end}}
-{{template "bottom" .}}{{end}}
+{{end}}{{end}}
 
 {{define "agreements"}}{{template "top" .}}
-<table><tr><th>Matter</th><th>Status</th><th>Sent</th></tr>
+{{panels . "agreements" ""}}
+{{template "bottom" .}}{{end}}
+
+{{define "agreements.list"}}<table><tr><th>Matter</th><th>Status</th><th>Sent</th></tr>
 {{range .Signings}}<tr><td>{{.MatterID}}</td><td>{{.Label}}</td><td>{{if .SentAt}}{{.SentAt.Format "2006-01-02"}}{{end}}</td></tr>{{end}}
-</table>
-{{if .ShowExceptions}}<h2>Signing exceptions</h2>
+</table>{{end}}
+
+{{define "agreements.exceptions"}}{{if .ShowExceptions}}
 {{range .Exceptions}}<section><p><strong>{{.Title}}</strong>. {{.Detail}}</p>
 <form method="post" action="resolve">{{template "ctx" $}}<input type="hidden" name="exception_id" value="{{.ID}}">
 <input name="note" placeholder="How was it resolved?" required><button>Resolve</button></form></section>
-{{else}}<p class="muted">No open signing exceptions.</p>{{end}}{{end}}
-{{template "bottom" .}}{{end}}
+{{else}}<p class="muted">No open signing exceptions.</p>{{end}}{{end}}{{end}}
 
 {{define "setup"}}{{template "top" .}}
-<p>DocuSeal: {{.DocuSeal}}.</p>
-<p>Card and bank payments, refunds and payment fixes run through the LawPay built into Togavsu (Administrative &gt; Payments) and the LawPay dashboard. This module handles fee agreement signing only.</p>
-<h2>Service address</h2>
-<p>DocuSeal: <code>{{.DocuSealBase}}</code></p>
-<p>A firm admin changes this address in <a href="{{.SettingsLink}}" target="_top">Admin &gt; Modules &gt; DocuSeal signing &gt; Settings</a>.</p>
-<h2>Webhook address</h2>
-<p>In DocuSeal, add the webhook <code>https://YOUR-TOGAVSU-ADDRESS/hooks/lawpay-docuseal/docuseal</code> and set the header X-Webhook-Token to the DocuSeal webhook token from the module settings.</p>
-<form method="post" action="setup">{{template "ctx" .}}<button>Test connection</button></form>
-<p>Change the key, template and signer on the <a href="{{.SettingsLink}}" target="_top">module settings page</a>.</p>
+{{panels . "setup" ""}}
 {{template "bottom" .}}{{end}}
+
+{{define "setup.status"}}<p>DocuSeal: {{.DocuSeal}}.</p>
+<p>Card and bank payments, refunds and payment fixes run through the LawPay built into Togavsu (Administrative &gt; Payments) and the LawPay dashboard. This module handles fee agreement signing only.</p>{{end}}
+
+{{define "setup.address"}}<p>DocuSeal: <code>{{.DocuSealBase}}</code></p>
+<p>A firm admin changes this address in <a href="{{.SettingsLink}}" target="_top">Admin &gt; Modules &gt; DocuSeal signing &gt; Settings</a>.</p>{{end}}
+
+{{define "setup.webhook"}}<p>In DocuSeal, add the webhook <code>https://YOUR-TOGAVSU-ADDRESS/hooks/lawpay-docuseal/docuseal</code> and set the header X-Webhook-Token to the DocuSeal webhook token from the module settings.</p>
+<form method="post" action="setup">{{template "ctx" .}}<button>Test connection</button></form>
+<p>Change the key, template and signer on the <a href="{{.SettingsLink}}" target="_top">module settings page</a>.</p>{{end}}
 
 {{define "widget_awaiting"}}{{template "top" .}}
 <p><a href="{{.Link}}sent" target="_top">{{.Sent}} awaiting the client</a></p>
