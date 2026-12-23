@@ -110,6 +110,8 @@ func (s *Server) Handler() http.Handler {
 	s.apiRoutes(m)
 	s.requestRoutes(m)
 	s.screenRoutes(m)
+	s.layoutRoutes(m)
+	s.screenLayoutRoutes(m)
 	return m
 }
 
@@ -313,7 +315,11 @@ func (v viewer) canEdit() bool { return v.firm() }
 func (v viewer) firm() bool { return v.Has("admin", "attorney", "staff") }
 
 func (s *Server) viewer(r *http.Request) (viewer, error) {
-	tok := contextToken(r)
+	return s.viewerFor(r, contextToken(r))
+}
+
+// viewerFor checks one context token with the core and answers the person it names.
+func (s *Server) viewerFor(r *http.Request, tok string) (viewer, error) {
 	if tok == "" {
 		return viewer{}, fail(http.StatusUnauthorized, "unauthenticated", "Open this page from Togavsu.")
 	}
@@ -322,7 +328,14 @@ func (s *Server) viewer(r *http.Request) (viewer, error) {
 		if coreapi.Is(err, http.StatusUnauthorized) || coreapi.Is(err, http.StatusForbidden) || coreapi.Is(err, http.StatusNotFound) {
 			return viewer{}, fail(http.StatusUnauthorized, "unauthenticated", "Open this page from Togavsu.")
 		}
-		return viewer{}, err
+		// Only the core's refusal of the token means the person must open the page again.
+		// A core that can't be reached, or fails, answers the module's core-unavailable
+		// error so the caller retries.
+		if coreapi.Is(err, http.StatusTooManyRequests) {
+			return viewer{}, err
+		}
+		s.c.Logf("lawpay-docuseal: check the context token: %v", err)
+		return viewer{}, errNoCore
 	}
 	if info.Client() && info.ContactID == "" {
 		// The core's verify answer names no contact, so a client's comes from getMeContact.
