@@ -158,8 +158,8 @@ func (s *Server) clientSign(ctx context.Context, v viewer, r *http.Request) (str
 // slot, when its link goes to the portal or by text (a texted link is the portal's
 // signing page, CORE-42). The tab is framed only with a signed-in client's context
 // token, so no one reaches it without the portal sign-in. The core then decides, as
-// that client, whether they may read the request's shared copy: walls, client parties
-// and the client access window after a matter closes all apply. A client who can't read
+// that client, whether they may read the request's shared copy: client parties and the
+// client access window after a matter closes apply. A client who can't read
 // it gets no page and no link.
 func (s *Server) clientSignDocument(ctx context.Context, v viewer, id, back string) (string, data, error) {
 	d := data{"Back": back}

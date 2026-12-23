@@ -46,7 +46,7 @@ repository). A contract below can't loosen them, except where the Exceptions lis
     `X-Togavsu-Contract-Consumer` (the consumer's module id again);
   - `X-Togavsu-Context-Token`, only when the consumer sent a viewer context. It's a fresh context the core signs
     for this provider and contract, never the consumer's own token. The provider verifies or delegates it with
-    its own bearer, and the viewer's roles and matter walls apply. Unlinking voids it.
+    its own bearer, and the viewer's roles and client scope apply. Unlinking voids it.
 - **What a provider checks.** On every call the provider verifies both signatures with
   `modulekit.VerifyWebhookSender` (five minutes either way at most), requires `X-Togavsu-Sender` to equal
   `X-Togavsu-Contract-Consumer`, refuses the sender `core` unless the contract says the core is its consumer, and

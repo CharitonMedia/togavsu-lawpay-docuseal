@@ -102,23 +102,18 @@ func (q *request) staff() bool {
 	return q.caller.kind == "viewer" && q.caller.user.has("admin", "attorney", "staff", "accountant")
 }
 
-// canMatter applies the viewer's (or the books reader's) access to a matter.
+// canMatter applies the viewer's (or the books reader's) access to a matter: a client
+// reaches only their matters; firm users and service calls reach every matter.
 func (q *request) canMatter(id string) bool {
 	m, ok := q.c.matters[id]
 	if !ok {
 		return false
 	}
-	w := q.c.walls[id]
-	switch q.caller.kind {
-	case "viewer":
+	if q.caller.kind == "viewer" && q.caller.user.client() {
 		u := q.caller.user
-		if u.client() {
-			return m.ClientContact == u.ContactID && u.ContactID != ""
-		}
-		return w == nil || w[u.ID]
-	default:
-		return w == nil
+		return m.ClientContact == u.ContactID && u.ContactID != ""
 	}
+	return true
 }
 
 func (q *request) viewerOrService() error {
