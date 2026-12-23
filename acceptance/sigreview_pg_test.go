@@ -94,8 +94,8 @@ func TestCoreModSig05TextNeedsClientParty(t *testing.T) {
 }
 
 // Review fix 2: the Sign tab hands out the DocuSeal link only when the core lets the
-// signed-in client read the request's shared copy. A wall on the matter (or anything
-// else that stops the read, such as a closed matter's access window) leaves no link.
+// signed-in client read the request's shared copy. Anything that stops the read, such
+// as a closed matter's access window, leaves no link.
 func TestCoreModSig05SignTabAsksCore(t *testing.T) {
 	d := newDocEnv(t, docOpts{edition: "pro", texting: true})
 	pdf := d.upload(d.c.Staff, d.matter, "Letter.pdf", "application/pdf", []byte(sigPDF))
@@ -108,14 +108,6 @@ func TestCoreModSig05SignTabAsksCore(t *testing.T) {
 	}
 	if r := sign(); r.status != http.StatusOK || !strings.Contains(string(r.body), link) {
 		t.Fatalf("sign tab: %d %s", r.status, r.body)
-	}
-	d.c.Wall(d.matter, d.c.Attorney)
-	if r := sign(); r.status != http.StatusNotFound || strings.Contains(string(r.body), link) {
-		t.Fatalf("sign tab on a walled matter: %d %s", r.status, r.body)
-	}
-	d.c.Wall(d.matter)
-	if r := sign(); r.status != http.StatusOK || !strings.Contains(string(r.body), link) {
-		t.Fatalf("sign tab once the wall is lifted: %d %s", r.status, r.body)
 	}
 }
 

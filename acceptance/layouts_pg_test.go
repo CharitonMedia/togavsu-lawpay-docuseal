@@ -72,13 +72,13 @@ func TestCoreLayoutScreens(t *testing.T) {
 		}
 	}
 
-	// The standard screens look like they did: attorneys see the exceptions below the list,
-	// staff the list alone, each with the setup bar.
+	// The standard screens look like they did: attorneys and staff see the exceptions
+	// below the list, each with the setup bar.
 	atty := d.openTab(coretest.Attorney, "agreements", nil).must(http.StatusOK, "Signing exceptions")
 	if got := layoutDrawn(atty.body); got != "list exceptions" || !strings.Contains(atty.body, `class="page-setups"`) {
 		t.Fatalf("attorney standard %q: setup bar %v", got, strings.Contains(atty.body, `class="page-setups"`))
 	}
-	if got := layoutDrawn(d.openTab(coretest.Staff, "agreements", nil).must(http.StatusOK).body); got != "list" {
+	if got := layoutDrawn(d.openTab(coretest.Staff, "agreements", nil).must(http.StatusOK, "Signing exceptions").body); got != "list exceptions" {
 		t.Fatalf("staff standard %q", got)
 	}
 

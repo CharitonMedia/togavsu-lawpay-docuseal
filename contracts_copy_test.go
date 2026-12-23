@@ -17,9 +17,9 @@ import (
 // batch 2 contract and isn't one of these copies.
 var contractCopies = map[string]string{
 	"sms.provider.v1.md":  "e3f535b28203c2026130d5260c0674adfc984b848be9c99b66773185c4b811f3",
-	"sms.send.v1.md":      "6fc5dc45a065fc156067cbf298109c2770101a2ae9b0ca963883d9b762807f73",
-	"payment.plans.v1.md": "da9e912bab8a6e8c3920f279b55787c4980d83ddf836b0d270308f848cc1a417",
-	"README.md":           "a027676b7a5a95497579ef0a288c6473392ccb46a49328f7272e7953e3a3392d",
+	"sms.send.v1.md":      "c411170121897fbfd264b40e2c6dc9c9aff6164f6d2d09b1b22522acd9fef349",
+	"payment.plans.v1.md": "aa598627c0a3df9e2047d7b555ec1e7ae1a67b872a79ecd73f6b910a891e9c17",
+	"README.md":           "815d93382de661565a86fa8172d8856f38281edce39479a16336b453a066e220",
 }
 
 // TestContractCopiesUnchanged fails when a copy in docs/contracts/ differs from the
