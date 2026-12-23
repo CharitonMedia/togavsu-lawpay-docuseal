@@ -81,7 +81,7 @@ signs a forwarded call (see [the README](README.md)), with that provider's webho
   (`SignCoreWebhookHeaders`), never a module-supplied identity.
 - `X-Togavsu-Contract: payment.plans.v1`, `X-Togavsu-Contract-Operation` set to the operation name, and
   `X-Togavsu-Contract-Consumer: core`.
-- No `X-Togavsu-Context-Token`. Before it calls, the core checks the staff user's role and matter walls, or the
+- No `X-Togavsu-Context-Token`. Before it calls, the core checks the staff user's role, or the
   client's own portal session (for start_autopay_payment, the same checks as the processor initialization), or,
   for an autopay charge it schedules on its own, the client's stored autopay authorization (see
   schedule_invoice), so the provider gets no viewer.
@@ -202,7 +202,7 @@ the charge the call asked for. The shared `not_found` means the provider made no
   once it holds that grant, so every charge it makes can be recorded. The grant records nothing until the core has
   the provider's answer: a payment presented under it while the call still waits is refused (403), so the provider
   charges only on its page, after it answered. If the client's account is turned off, or the client is taken off
-  the matter or walled out of it, after the page opened, the grant still holds for money already collected but
+  the matter, after the page opened, the grant still holds for money already collected but
   records no new pending or failed payment (403, nothing written); a completed payment is recorded once as the
   trust deposit in the payer's name, because the provider already took the money, but it is applied to nothing,
   no autopay turns on from it and the core sets it aside for staff to check. A pending payment the grant recorded before then can

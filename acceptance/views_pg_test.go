@@ -81,8 +81,8 @@ func TestCoreModPay50(t *testing.T) {
 	}
 }
 
-// MOD-PAY-51: the awaiting-signature widget counts what the viewer can see; a walled
-// matter is absent; the click-through opens the agreements tab filtered by state.
+// MOD-PAY-51: the awaiting-signature widget counts every matter's agreements for firm
+// users; the click-through opens the agreements tab filtered by state.
 func TestCoreModPay51(t *testing.T) {
 	e := newCoreEnv(t, "CORE-07", "CORE-14")
 	_, a := e.sent()
@@ -94,17 +94,16 @@ func TestCoreModPay51(t *testing.T) {
 	if r := e.api(http.MethodPost, "/api/agreements/"+b+"/send", coretest.Staff, nil); r.status != http.StatusOK {
 		t.Fatalf("send b: %d %s", r.status, r.body)
 	}
-	walled := e.clientMatter("Sample v. Placeholder (walled)")
-	c := e.draft(walled, "flat", 50000)
+	third := e.clientMatter("Sample v. Placeholder (third)")
+	c := e.draft(third, "flat", 50000)
 	if r := e.api(http.MethodPost, "/api/agreements/"+c+"/send", coretest.Staff, nil); r.status != http.StatusOK {
 		t.Fatalf("send c: %d %s", r.status, r.body)
 	}
-	e.c.Wall(walled, e.c.Attorney)
 	counts := func(who string) (any, any) {
 		m := e.api(http.MethodGet, "/api/widgets/awaiting-signature", who, nil).json(t)["counts"].(map[string]any)
 		return m["sent"], m["client_signed"]
 	}
-	if s, cs := counts(coretest.Staff); s != 1.0 || cs != 1.0 {
+	if s, cs := counts(coretest.Staff); s != 2.0 || cs != 1.0 {
 		t.Fatalf("staff %v %v", s, cs)
 	}
 	if s, cs := counts(coretest.Attorney); s != 2.0 || cs != 1.0 {
@@ -119,7 +118,7 @@ func TestCoreModPay51(t *testing.T) {
 	if len(list) != 1 || list[0].(map[string]any)["id"] != a["id"] {
 		t.Fatalf("filtered %+v", list)
 	}
-	if tab := e.page("/tab/agreements", coretest.Staff, url.Values{"state": {"sent"}}); tab.status != http.StatusOK || strings.Count(string(tab.body), "Awaiting client signature") != 1 {
+	if tab := e.page("/tab/agreements", coretest.Staff, url.Values{"state": {"sent"}}); tab.status != http.StatusOK || strings.Count(string(tab.body), "Awaiting client signature") != 2 {
 		t.Fatalf("tab %s", tab.body)
 	}
 }

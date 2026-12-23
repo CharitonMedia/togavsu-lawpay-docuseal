@@ -308,7 +308,11 @@ func (v viewer) auth() coreapi.Auth { return coreapi.Viewer(v.Token) }
 func (v viewer) staff() bool { return v.Has("admin", "attorney", "staff", "accountant") }
 
 // canEdit is who may draft, send, resend and void a fee agreement.
-func (v viewer) canEdit() bool { return v.Has("admin", "attorney", "staff") }
+func (v viewer) canEdit() bool { return v.firm() }
+
+// firm reports whether the viewer is an attorney, a staff member or an admin. They all
+// get the same work tools; only the module's setup stays with admins.
+func (v viewer) firm() bool { return v.Has("admin", "attorney", "staff") }
 
 func (s *Server) viewer(r *http.Request) (viewer, error) {
 	return s.viewerFor(r, contextToken(r))

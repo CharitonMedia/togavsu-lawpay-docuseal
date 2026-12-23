@@ -19,7 +19,7 @@
   "/api/exceptions": {
    "get": {
     "operationId": "listExceptions",
-    "summary": "Open signing exceptions (attorney or admin)",
+    "summary": "Open signing exceptions (attorney, staff or admin)",
     "responses": {
      "200": {
       "description": "OK",
