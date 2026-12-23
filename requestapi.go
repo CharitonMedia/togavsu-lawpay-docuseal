@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"io"
 	"net/http"
 )
@@ -83,19 +82,7 @@ func (s *Server) requestRoutes(m *http.ServeMux) {
 			digest:      hex.EncodeToString(digest[:]),
 			fingerprint: hex.EncodeToString(fingerprint[:]),
 		}
-		g, found, err := s.replayRequest(ctx, v, requestKey)
-		if found || err != nil {
-			return http.StatusCreated, g, err
-		}
-		in.requestKey = &requestKey
-		g, err = s.SendRequest(ctx, v.actor(), in)
-		if !errors.Is(err, errKeyTaken) {
-			return http.StatusCreated, g, err
-		}
-		g, found, err = s.replayRequest(ctx, v, requestKey)
-		if !found && err == nil {
-			return zero, nil, fail(http.StatusConflict, "request_in_progress", "Another call with this key just finished. Send the call again.")
-		}
+		g, err := s.sendKeyedRequest(ctx, v.actor(), in, requestKey)
 		return http.StatusCreated, g, err
 	}))
 	m.HandleFunc("GET /api/requests/{id}", s.api(func(ctx context.Context, v viewer, r *http.Request) (int, any, error) {
@@ -119,22 +106,4 @@ func (s *Server) requestRoutes(m *http.ServeMux) {
 		g, err := s.ResendSigner(ctx, v.actor(), r.PathValue("id"), r.PathValue("signer_id"))
 		return http.StatusOK, g, err
 	}))
-}
-
-func (s *Server) replayRequest(ctx context.Context, v viewer, key apiRequestKey) (Request, bool, error) {
-	var fingerprint, id string
-	err := s.c.DB.QueryRowContext(ctx, `SELECT fingerprint, request_id FROM api_request_keys
-		WHERE user_id = $1 AND key_sha256 = $2`, key.userID, key.digest).Scan(&fingerprint, &id)
-	if errors.Is(err, errNoRows) {
-		return Request{}, false, nil
-	}
-	if err != nil {
-		return Request{}, false, err
-	}
-	if fingerprint != key.fingerprint {
-		return Request{}, true, fail(http.StatusUnprocessableEntity, "idempotency_key_reused",
-			"This Idempotency-Key was already used with a different request body or matter. Use a new key.")
-	}
-	g, err := s.GetRequest(ctx, v.actor(), id)
-	return g, true, err
 }

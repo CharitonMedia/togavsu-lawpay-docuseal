@@ -265,7 +265,7 @@ func nonNil[T any](v []T) []T {
 
 // tokenValues computes the mapped tokens for a matter: the matter, its client, the firm,
 // the responsible attorney and today's date in the firm's time zone.
-func (s *Server) tokenValues(ctx context.Context, a actor, m coreapi.Matter, signers []resolvedSigner) (map[string]string, error) {
+func (s *Server) tokenValues(ctx context.Context, a actor, m coreapi.Matter, signers []resolvedSigner, sentAt time.Time) (map[string]string, error) {
 	out := map[string]string{"matter_number": m.Number, "matter_name": m.Name, "matter_case_number": m.CaseNumber}
 	p, err := s.core.GetBooksProfile(ctx)
 	if err == nil {
@@ -275,7 +275,7 @@ func (s *Server) tokenValues(ctx context.Context, a actor, m coreapi.Matter, sig
 	if l, err := time.LoadLocation(p.TimeZone); err == nil && p.TimeZone != "" {
 		loc = l
 	}
-	out["today_long"] = s.now().In(loc).Format("January 2, 2006")
+	out["today_long"] = sentAt.In(loc).Format("January 2, 2006")
 	client := ""
 	for _, sg := range signers {
 		if sg.kind == kindClient {

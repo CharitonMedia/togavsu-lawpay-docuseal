@@ -93,7 +93,7 @@ func TestPGDropPayments(t *testing.T) {
 }
 
 var statementRe = regexp.MustCompile(`(?s)^((CREATE TABLE|CREATE INDEX|CREATE UNIQUE INDEX|CREATE VIEW|ALTER TABLE \w+ ADD CONSTRAINT \w+\s+FOREIGN KEY)\s|(ALTER TABLE \w+ DROP (CONSTRAINT|COLUMN) IF EXISTS|DROP (TABLE|VIEW|INDEX) IF EXISTS) \w+$|` +
-	`ALTER TABLE \w+ ADD COLUMN \w+ [A-Z]+ NOT NULL DEFAULT \w+$|ALTER TABLE \w+ ALTER COLUMN \w+ TYPE [A-Z]+\s+USING \([^;]*\)$)`)
+	`ALTER TABLE \w+ ADD COLUMN \w+ [A-Z]+( NOT NULL DEFAULT \w+)?$|ALTER TABLE \w+ ALTER COLUMN \w+ TYPE [A-Z]+\s+USING \([^;]*\)$)`)
 
 // addColumnRe and usingRe name the table and column of an ADD COLUMN and of an ALTER
 // COLUMN ... USING.
@@ -149,10 +149,9 @@ func migrationProblems(name, text string) []string {
 // Migrations hold only CREATE TABLE, INDEX and VIEW statements, the foreign keys to
 // core records that wait on a core item, added in their own trailing migration
 // (package/pending.yaml), the drop of such a key the core can't back yet, the plain
-// drops (no CASCADE, no row writes) that take the payment half out in 0007, and a
-// column with a plain default that a USING clause fills from each row's own columns
-// (0010's mark on signers; the core's install check refuses INSERT and UPDATE). The
-// USING clause is allowed only on a column the same file added.
+// drops (no CASCADE, no row writes) that take the payment half out in 0007, and simple
+// column additions. A USING clause can fill a column with a plain default from each
+// row's other columns only if the same file added it.
 func TestMigrationsOnlyCreate(t *testing.T) {
 	files, err := Files()
 	if err != nil {
@@ -188,15 +187,16 @@ func TestMigrationCheckerRefusesUsing(t *testing.T) {
 		t.Fatalf("a USING on a column the file added in another case: %v", p)
 	}
 	for name, text := range map[string]string{
-		"existing column": "ALTER TABLE signers ALTER COLUMN status TYPE TEXT USING ('signed');",
-		"other table":     "ALTER TABLE signers ADD COLUMN mark BOOLEAN NOT NULL DEFAULT false;\nALTER TABLE signer_deliveries ALTER COLUMN mark TYPE BOOLEAN USING (true);",
-		"added after":     "ALTER TABLE signers ALTER COLUMN mark TYPE BOOLEAN USING (true);\nALTER TABLE signers ADD COLUMN mark BOOLEAN NOT NULL DEFAULT false;",
-		"signings":        "ALTER TABLE signings ADD COLUMN mark BOOLEAN NOT NULL DEFAULT false;\nALTER TABLE signings ALTER COLUMN mark TYPE BOOLEAN USING (true);",
-		"signings column": "ALTER TABLE signings ALTER COLUMN state TYPE TEXT USING ('executed');",
-		"mixed-case":      "ALTER TABLE Signings ADD COLUMN mark BOOLEAN NOT NULL DEFAULT false;\nALTER TABLE Signings ALTER COLUMN mark TYPE BOOLEAN USING (true);",
-		"mixed-case only": "ALTER TABLE SIGNINGS ALTER COLUMN State TYPE TEXT USING ('executed');",
-		"add on signings": "ALTER TABLE signings ADD COLUMN mark BOOLEAN NOT NULL DEFAULT false;",
-		"add mixed-case":  "ALTER TABLE Signings ADD COLUMN mark BOOLEAN NOT NULL DEFAULT false;",
+		"existing column":   "ALTER TABLE signers ALTER COLUMN status TYPE TEXT USING ('signed');",
+		"other table":       "ALTER TABLE signers ADD COLUMN mark BOOLEAN NOT NULL DEFAULT false;\nALTER TABLE signer_deliveries ALTER COLUMN mark TYPE BOOLEAN USING (true);",
+		"added after":       "ALTER TABLE signers ALTER COLUMN mark TYPE BOOLEAN USING (true);\nALTER TABLE signers ADD COLUMN mark BOOLEAN NOT NULL DEFAULT false;",
+		"signings":          "ALTER TABLE signings ADD COLUMN mark BOOLEAN NOT NULL DEFAULT false;\nALTER TABLE signings ALTER COLUMN mark TYPE BOOLEAN USING (true);",
+		"signings column":   "ALTER TABLE signings ALTER COLUMN state TYPE TEXT USING ('executed');",
+		"mixed-case":        "ALTER TABLE Signings ADD COLUMN mark BOOLEAN NOT NULL DEFAULT false;\nALTER TABLE Signings ALTER COLUMN mark TYPE BOOLEAN USING (true);",
+		"mixed-case only":   "ALTER TABLE SIGNINGS ALTER COLUMN State TYPE TEXT USING ('executed');",
+		"add on signings":   "ALTER TABLE signings ADD COLUMN mark BOOLEAN NOT NULL DEFAULT false;",
+		"nullable signings": "ALTER TABLE signings ADD COLUMN mark TEXT;",
+		"add mixed-case":    "ALTER TABLE Signings ADD COLUMN mark BOOLEAN NOT NULL DEFAULT false;",
 	} {
 		if p := migrationProblems(name+".sql", text); len(p) == 0 {
 			t.Errorf("%s: the checker let it through", name)
