@@ -122,7 +122,15 @@ func TestCoreSigningExceptionsOnAgreements(t *testing.T) {
 	if !strings.Contains(tab, "Signing exceptions") || !strings.Contains(tab, "Resolve") {
 		t.Fatalf("agreements tab %s", tab)
 	}
-	r := e.form("/tab/resolve", coretest.Attorney, url.Values{"exception_id": {ex[0]["id"].(string)}, "note": {"Filed by hand."}})
+	// Staff see and resolve signing exceptions like attorneys and admins.
+	staffTab := html.UnescapeString(e.c.Tab(coretest.Staff, modID, "agreements", "").Body)
+	if !strings.Contains(staffTab, "Signing exceptions") || !strings.Contains(staffTab, "Resolve") {
+		t.Fatalf("staff agreements tab %s", staffTab)
+	}
+	if w := e.page("/widget/exceptions", coretest.Staff, nil); !strings.Contains(string(w.body), "kind=signed_pdf_failed") {
+		t.Fatalf("staff widget %s", w.body)
+	}
+	r := e.form("/tab/resolve", coretest.Staff, url.Values{"exception_id": {ex[0]["id"].(string)}, "note": {"Filed by hand."}})
 	if r.status != http.StatusOK {
 		t.Fatalf("resolve %d %s", r.status, r.body)
 	}

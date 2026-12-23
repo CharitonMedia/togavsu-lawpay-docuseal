@@ -108,7 +108,7 @@ widgets:
     target:
       tab: agreements
       params: [kind]
-    roles: [admin, attorney]
+    roles: [admin, attorney, staff]
 tabs:
   - id: agreements
     title: Fee agreements
@@ -188,14 +188,14 @@ help:
         back to the settings.
 
         **Widgets:** *Fee agreements awaiting signature* counts sent and client-signed
-        agreements on matters you can see. *Signing exceptions* (attorneys and admins)
-        lists what needs a person; click a line to open the Fee agreements tab.
+        agreements on matters you can see. *Signing exceptions* (attorneys, staff and
+        admins) lists what needs a person; click a line to open the Fee agreements tab.
 
         **Endpoints for agents** (under /m/lawpay-docuseal/api/, see openapi.json): GET
         /api/setup reads what the setup tab shows, POST /api/setup/test runs **Test
         connection**, GET /api/widgets/awaiting-signature gives the widget's counts, and
-        GET /api/exceptions lists the signing exceptions. All but the widget count are
-        for admins; attorneys can also read the exceptions.
+        GET /api/exceptions lists the signing exceptions. The setup read and Test
+        connection are for admins; attorneys, staff and admins read the exceptions.
     - id: fee-agreement
       title: Sending a fee agreement
       keywords: [fee agreement, docuseal, sign, void, resend]
@@ -214,8 +214,8 @@ help:
         If the invite email fails, the panel says **Use Resend signing link**. **Void**
         stops a sent agreement and tells the client.
 
-        **Fee agreements** tab (home screen): every agreement by state. Attorneys and
-        admins also see the open signing exceptions there: a signed PDF that couldn't be
+        **Fee agreements** tab (home screen): every agreement by state. Attorneys, staff
+        and admins also see the open signing exceptions there: a signed PDF that couldn't be
         filed, a DocuSeal submission left behind, or a client who declined. Each has
         **Resolve**, which needs a note.
 

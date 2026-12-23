@@ -289,20 +289,20 @@ func (s *Server) voidPost(ctx context.Context, v viewer, r *http.Request) (strin
 	return "message", data{"Title": "Fee agreement", "Message": "Voided. The client was told they don't need to sign.", "Back": "fee-agreement"}, nil
 }
 
-// agreementsTab lists the fee agreements by state and, for attorneys and admins, the open
-// signing exceptions (kind narrows them, as a notification link does).
+// agreementsTab lists the fee agreements by state and, for attorneys, staff and admins,
+// the open signing exceptions (kind narrows them, as a notification link does).
 func (s *Server) agreementsTab(ctx context.Context, v viewer, r *http.Request) (string, data, error) {
 	gs, err := s.Agreements(ctx, v, "", r.FormValue("state"))
 	if err != nil {
 		return "", nil, err
 	}
 	var es []Exception
-	if v.Has("admin", "attorney") {
+	if v.firm() {
 		if es, err = s.Exceptions(ctx, v, r.FormValue("kind"), ""); err != nil {
 			return "", nil, err
 		}
 	}
-	return "agreements", data{"Title": "Fee agreements", "Signings": gs, "Exceptions": es, "ShowExceptions": v.Has("admin", "attorney")}, nil
+	return "agreements", data{"Title": "Fee agreements", "Signings": gs, "Exceptions": es, "ShowExceptions": v.firm()}, nil
 }
 
 func backTo(r *http.Request) string {
