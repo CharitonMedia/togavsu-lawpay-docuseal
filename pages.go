@@ -24,6 +24,11 @@ var pages = template.Must(template.New("pages").Funcs(template.FuncMap{
 	// top says a link leaves the frame: an address from the root does, a relative one
 	// stays on the module's pages.
 	"top": func(href string) bool { return strings.HasPrefix(href, "/") },
+	// panels draws a screen's panels in the viewer's order (layouts.go).
+	"panels": func(d data, screen, tab string) (template.HTML, error) { return drawPanelsFn(d, screen, tab, false) },
+	// formpanels draws the panels of a screen that is one form.
+	"formpanels": func(d data, screen, tab string) (template.HTML, error) { return drawPanelsFn(d, screen, tab, true) },
+	"stylesheet": func() string { return modulekit.CoreStylesheet },
 }).Parse(pagesHTML))
 
 type data map[string]any
@@ -86,6 +91,9 @@ func (s *Server) page(f pageFunc) http.HandlerFunc {
 		d["CSRF"] = r.Header.Get(modulekit.FrameSessionCSRFHeader)
 		if r.Method == http.MethodPost {
 			d["CSRF"] = r.FormValue("csrf")
+		}
+		if l := s.layoutFor(r, name, d); l != nil {
+			d["Layout"] = l
 		}
 		s.render(w, http.StatusOK, name, d)
 	}
@@ -158,8 +166,8 @@ func (s *Server) clientSign(ctx context.Context, v viewer, r *http.Request) (str
 // slot, when its link goes to the portal or by text (a texted link is the portal's
 // signing page, CORE-42). The tab is framed only with a signed-in client's context
 // token, so no one reaches it without the portal sign-in. The core then decides, as
-// that client, whether they may read the request's shared copy: walls, client parties
-// and the client access window after a matter closes all apply. A client who can't read
+// that client, whether they may read the request's shared copy: client parties and the
+// client access window after a matter closes apply. A client who can't read
 // it gets no page and no link.
 func (s *Server) clientSignDocument(ctx context.Context, v viewer, id, back string) (string, data, error) {
 	d := data{"Back": back}
@@ -289,20 +297,20 @@ func (s *Server) voidPost(ctx context.Context, v viewer, r *http.Request) (strin
 	return "message", data{"Title": "Fee agreement", "Message": "Voided. The client was told they don't need to sign.", "Back": "fee-agreement"}, nil
 }
 
-// agreementsTab lists the fee agreements by state and, for attorneys and admins, the open
-// signing exceptions (kind narrows them, as a notification link does).
+// agreementsTab lists the fee agreements by state and, for attorneys, staff and admins,
+// the open signing exceptions (kind narrows them, as a notification link does).
 func (s *Server) agreementsTab(ctx context.Context, v viewer, r *http.Request) (string, data, error) {
 	gs, err := s.Agreements(ctx, v, "", r.FormValue("state"))
 	if err != nil {
 		return "", nil, err
 	}
 	var es []Exception
-	if v.Has("admin", "attorney") {
+	if v.firm() {
 		if es, err = s.Exceptions(ctx, v, r.FormValue("kind"), ""); err != nil {
 			return "", nil, err
 		}
 	}
-	return "agreements", data{"Title": "Fee agreements", "Signings": gs, "Exceptions": es, "ShowExceptions": v.Has("admin", "attorney")}, nil
+	return "agreements", data{"Title": "Fee agreements", "Signings": gs, "Exceptions": es, "ShowExceptions": v.firm()}, nil
 }
 
 func backTo(r *http.Request) string {

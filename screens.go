@@ -1052,7 +1052,7 @@ func (s *Server) requestScreen(ctx context.Context, v viewer, id, voidErr, reaso
 		}
 	}
 	return "request", data{"Title": g.Title, "Request": g, "MatterName": matterName, "Signers": signers, "Files": files,
-		"CanVoid": open || (g.Kind == "document" && g.State == "pending" && v.canEdit()), "VoidError": voidErr, "Reason": reason, "Sent": dateOf(g.SentAt), "Expires": dateOf(g.ExpiresAt),
+		"HasFiles": len(files) > zero, "CanVoid": open || (g.Kind == "document" && g.State == "pending" && v.canEdit()), "VoidError": voidErr, "Reason": reason, "Sent": dateOf(g.SentAt), "Expires": dateOf(g.ExpiresAt),
 		"Completed": dateOf(g.CompletedAt), "Order": map[string]string{orderInOrder: "In order", orderAllAtOnce: "All at once"}[g.Order],
 		"FeeAgreement": g.Kind == "fee_agreement", "Back": "requests" + q(v)}, nil
 }

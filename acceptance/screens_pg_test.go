@@ -136,12 +136,13 @@ func (f *frame) text() string {
 func (f *frame) must(code int, wants ...string) *frame {
 	f.t.Helper()
 	if f.code != code {
-		f.t.Fatalf("%s: want %d, got %d: %s", f.path, code, f.code, f.body)
+		// The page and its address carry the context token and csrf: print neither.
+		f.t.Fatalf("%s: want %d, got %d", strings.SplitN(f.path, "?", 2)[0], code, f.code)
 	}
 	txt := f.text()
 	for _, w := range wants {
 		if !strings.Contains(txt, w) {
-			f.t.Fatalf("%s: no %q in %s", f.path, w, txt)
+			f.t.Fatalf("%s: no %q on the page", strings.SplitN(f.path, "?", 2)[0], w)
 		}
 	}
 	return f
@@ -770,15 +771,14 @@ func TestCoreModSig05Screens(t *testing.T) {
 	d.openItem(coretest.Staff, "signature-requests", d.matter).must(http.StatusOK, "Letter", "Send for signature")
 }
 
-// Walls and secrets on the screens: a user outside a matter's wall can't open its send or
-// placement screen, its page pictures, its page sizes or its request; no page carries a
-// module secret.
-func TestCoreDocSigScreensWalled(t *testing.T) {
+// Firm access and secrets on the screens: staff open the send screen, page sizes and
+// request for a matter the attorney opened; no page carries a module secret.
+func TestCoreDocSigScreensFirmAccess(t *testing.T) {
 	d := newDocEnv(t, docOpts{edition: "pro"})
-	walled := d.c.Walled
-	pdf := d.upload(d.c.Attorney, walled, "Walled.pdf", "application/pdf", letterPages)
+	matter, _ := d.c.Matter("Estate of Quist", "", nil)
+	pdf := d.upload(d.c.Attorney, matter, "Quist.pdf", "application/pdf", letterPages)
 
-	place := d.openItem(coretest.Attorney, "send-for-signature", walled).must(http.StatusOK, "Walled.pdf")
+	place := d.openItem(coretest.Attorney, "send-for-signature", matter).must(http.StatusOK, "Quist.pdf")
 	place = place.get(place.path+"&"+url.Values{"file_id": {pdf}}.Encode()).follow("Place the fields").must(http.StatusOK, "Page 2 of 2")
 	img := regexp.MustCompile(`<img src="([^"]+)"`).FindStringSubmatch(place.body)
 	if img == nil {
@@ -787,42 +787,31 @@ func TestCoreDocSigScreensWalled(t *testing.T) {
 	src := html.UnescapeString(img[1])
 	q, _ := url.ParseQuery(src[strings.Index(src, "?")+1:])
 
-	// Staff are outside the wall.
-	if r := d.openItem(coretest.Staff, "send-for-signature", walled); r.code == http.StatusOK && strings.Contains(r.body, "Walled.pdf") {
-		t.Fatal("staff opened the walled matter's send screen")
+	// Staff reach the same screens.
+	d.openItem(coretest.Staff, "send-for-signature", matter).must(http.StatusOK, "Quist.pdf")
+	// A page picture belongs to the user whose placement screen drew it.
+	if r := d.page("/matter/page-image", coretest.Attorney, url.Values{"render": {q.Get("render")}, "page": {"1"}}); r.status != http.StatusOK || !bytes.HasPrefix(r.body, []byte("\x89PNG")) {
+		t.Fatalf("attorney page picture: %d", r.status)
 	}
-	for _, path := range []string{"/matter/place", "/matter/sign"} {
-		r := d.page(path, coretest.Staff, url.Values{"file_id": {pdf}, "matter_id": {walled}})
-		if r.status != http.StatusNotFound || strings.Contains(string(r.body), "Walled.pdf") {
-			t.Fatalf("%s outside the wall: %d %s", path, r.status, r.body)
+	for _, who := range []string{coretest.Staff, coretest.Attorney} {
+		if r := d.api(http.MethodGet, "/api/files/"+pdf+"/pages", who, nil); r.status != http.StatusOK || len(list(r.json(t))) != 2 {
+			t.Fatalf("%s pages: %d %s", who, r.status, r.body)
 		}
 	}
-	r := d.page("/matter/page-image", coretest.Staff, url.Values{"render": {q.Get("render")}, "page": {"1"}})
-	if r.status != http.StatusNotFound || bytes.HasPrefix(r.body, []byte("\x89PNG")) {
-		t.Fatalf("page picture outside the wall: %d", r.status)
-	}
-	if r := d.api(http.MethodGet, "/api/files/"+pdf+"/pages", coretest.Staff, nil); r.status != http.StatusNotFound {
-		t.Fatalf("pages outside the wall: %d %s", r.status, r.body)
-	}
-	if r := d.api(http.MethodGet, "/api/files/"+pdf+"/pages", coretest.Attorney, nil); r.status != http.StatusOK || len(list(r.json(t))) != 2 {
-		t.Fatalf("pages inside the wall: %d %s", r.status, r.body)
-	}
 
-	tagged := d.upload(d.c.Attorney, walled, "Walled tagged.pdf", "application/pdf", []byte(taggedPDF))
-	contact := d.contact(d.c.Attorney, walled, "Jordan", "Testwell", "jordan@example.test", "", "client")
-	g := d.api(http.MethodPost, "/api/requests", coretest.Attorney, map[string]any{"matter_id": walled, "file_id": tagged, "as_is": true,
-		"title": "Walled letter", "signers": []map[string]any{{"role": "Client", "contact_id": contact}}})
+	tagged := d.upload(d.c.Attorney, matter, "Quist tagged.pdf", "application/pdf", []byte(taggedPDF))
+	contact := d.contact(d.c.Attorney, matter, "Jordan", "Testwell", "jordan@example.test", "", "client")
+	g := d.api(http.MethodPost, "/api/requests", coretest.Attorney, map[string]any{"matter_id": matter, "file_id": tagged, "as_is": true,
+		"title": "Quist letter", "signers": []map[string]any{{"role": "Client", "contact_id": contact}}})
 	if g.status != http.StatusCreated {
-		t.Fatalf("walled send: %d %s", g.status, g.body)
+		t.Fatalf("attorney send: %d %s", g.status, g.body)
 	}
 	id := g.str(t, "id")
-	if r := d.page("/tab/request", coretest.Staff, url.Values{"request_id": {id}}); r.status != http.StatusNotFound || strings.Contains(string(r.body), "Walled letter") {
-		t.Fatalf("request outside the wall: %d %s", r.status, r.body)
+	if r := d.page("/tab/request", coretest.Staff, url.Values{"request_id": {id}}); r.status != http.StatusOK || !strings.Contains(string(r.body), "Quist letter") {
+		t.Fatalf("staff request page: %d %s", r.status, r.body)
 	}
-	if tab := d.openTab(coretest.Staff, "requests", nil); strings.Contains(tab.body, "Walled letter") {
-		t.Fatal("the requests tab lists a walled request to staff")
-	}
-	inside := d.openTab(coretest.Attorney, "requests", url.Values{"request_id": {id}}).must(http.StatusOK, "Walled letter", "Jordan Testwell")
+	d.openTab(coretest.Staff, "requests", nil).must(http.StatusOK, "Quist letter")
+	inside := d.openTab(coretest.Attorney, "requests", url.Values{"request_id": {id}}).must(http.StatusOK, "Quist letter", "Jordan Testwell")
 
 	// No page carries a module secret.
 	for name, body := range map[string]string{"placement": place.body, "status": inside.body,

@@ -360,7 +360,7 @@ func TestCoreDocSigDispatchReplaysPublishedUpload(t *testing.T) {
 	}
 }
 
-func TestCoreDocSigDispatchUsesOriginalSenderOnWall(t *testing.T) {
+func TestCoreDocSigDispatchUsesOriginalSenderAfterMatterDenial(t *testing.T) {
 	var lost, allowLookup, denySender, denied, lookedUp atomic.Bool
 	d := newDocEnv(t, docOpts{edition: "pro", afterDocuSealCall: func(r *http.Request, res *http.Response) error {
 		if r.URL.Path == docuSealPDFCreate && r.Method == http.MethodPost && lost.CompareAndSwap(false, true) {
@@ -383,11 +383,11 @@ func TestCoreDocSigDispatchUsesOriginalSenderOnWall(t *testing.T) {
 		}
 		return nil
 	}})
-	wall := d.c.Walled
+	matter, _ := d.c.Matter("Estate of Quist", "", nil)
 	d.c.Attorney.Must(http.StatusCreated, http.MethodPost, "/api/v1/matter-parties", map[string]any{
-		"matter_id": wall, "contact_id": d.avery, "role": "client", "primary": true})
-	file := d.upload(d.c.Attorney, wall, "Walled.pdf", "application/pdf", []byte(sigPDF))
-	body := map[string]any{"matter_id": wall, "file_id": file, "title": "Walled send",
+		"matter_id": matter, "contact_id": d.avery, "role": "client", "primary": true})
+	file := d.upload(d.c.Attorney, matter, "Quist.pdf", "application/pdf", []byte(sigPDF))
+	body := map[string]any{"matter_id": matter, "file_id": file, "title": "Quist send",
 		"signers": []map[string]any{{"contact_id": d.avery, "deliver_by": []string{"portal"}}},
 		"fields":  []map[string]any{placed("s1", "signature", 1, 0.1, 0.8)}}
 	token := d.ctxFor(coretest.Attorney)
@@ -406,13 +406,13 @@ func TestCoreDocSigDispatchUsesOriginalSenderOnWall(t *testing.T) {
 		t.Fatal("the request schema still stores viewer context")
 	}
 	if r := d.api(http.MethodGet, "/api/requests/"+id, coretest.Attorney, nil); r.status != http.StatusNotFound || !denied.Load() {
-		t.Fatalf("sender denied by the matter wall: %d %s", r.status, r.body)
+		t.Fatalf("sender denied by matter access check: %d %s", r.status, r.body)
 	}
 	if d.count(`SELECT count(*) FROM document_requests WHERE id = $1 AND dispatch_pending`, id) != 1 || d.docuseal().Last().Archived {
 		t.Fatal("missing authorization settled the submission")
 	}
 	denySender.Store(false)
-	waitRequestCondition(t, "the sender to resume the walled dispatch", func() bool {
+	waitRequestCondition(t, "the sender to resume the dispatch", func() bool {
 		r := d.api(http.MethodGet, "/api/requests/"+id, coretest.Attorney, nil)
 		return r.status == http.StatusOK && r.str(t, "state") == "sent" && r.str(t, "sent_file_id") != ""
 	})

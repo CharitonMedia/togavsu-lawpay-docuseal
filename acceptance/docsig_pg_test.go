@@ -927,47 +927,40 @@ func TestCoreModSig11(t *testing.T) {
 	}
 }
 
-// MOD-SIG-12: a walled matter's requests, files and events are invisible to staff outside
-// the wall, and create with that user's context answers not_allowed.
+// MOD-SIG-12: every firm user reads every matter's requests, files and events, and staff
+// can send on a matter the attorney opened.
 func TestCoreModSig12(t *testing.T) {
 	d := newDocEnv(t, docOpts{edition: "pro", consumer: true})
-	walled := d.c.Walled
-	jordan := d.contact(d.c.Attorney, walled, "Jordan", "Testwell", "jordan@example.test", "", "client")
-	pdf := d.upload(d.c.Attorney, walled, "Walled.pdf", "application/pdf", []byte(sigPDF))
-	r := d.api(http.MethodPost, "/api/requests", coretest.Attorney, map[string]any{"matter_id": walled, "file_id": pdf, "title": "Walled letter",
+	matter, _ := d.c.Matter("Estate of Quist", "", nil)
+	jordan := d.contact(d.c.Attorney, matter, "Jordan", "Testwell", "jordan@example.test", "", "client")
+	pdf := d.upload(d.c.Attorney, matter, "Quist.pdf", "application/pdf", []byte(sigPDF))
+	r := d.api(http.MethodPost, "/api/requests", coretest.Attorney, map[string]any{"matter_id": matter, "file_id": pdf, "title": "Quist letter",
 		"signers": []map[string]any{{"contact_id": jordan}}, "fields": []map[string]any{placed("s1", "signature", 1, 0.1, 0.8)}})
 	if r.status != http.StatusCreated {
 		t.Fatalf("attorney send: %d %s", r.status, r.body)
 	}
 	id := r.str(t, "id")
 	d.hook(d.docuseal().Sign(d.docuseal().Last().ID, "Client", d.clock.Now()))
-	if got := d.api(http.MethodGet, "/api/requests/"+id, coretest.Attorney, nil); got.status != http.StatusOK || got.str(t, "status") != "completed" {
-		t.Fatalf("attorney read: %d %s", got.status, got.body)
-	}
-	if got := d.api(http.MethodGet, "/api/requests/"+id, coretest.Staff, nil); got.status != http.StatusNotFound {
-		t.Fatalf("staff read of a walled request: %d %s", got.status, got.body)
-	}
-	for _, q := range []string{"", "?matter_id=" + url.QueryEscape(walled)} {
-		got := d.api(http.MethodGet, "/api/requests"+q, coretest.Staff, nil)
-		if strings.Contains(string(got.body), id) || strings.Contains(string(got.body), "Walled letter") {
-			t.Fatalf("staff list %q shows the walled request: %d %s", q, got.status, got.body)
+	for _, who := range []string{coretest.Attorney, coretest.Staff, coretest.Admin} {
+		if got := d.api(http.MethodGet, "/api/requests/"+id, who, nil); got.status != http.StatusOK || got.str(t, "status") != "completed" {
+			t.Fatalf("%s read: %d %s", who, got.status, got.body)
+		}
+		for _, q := range []string{"", "?matter_id=" + url.QueryEscape(matter)} {
+			got := d.api(http.MethodGet, "/api/requests"+q, who, nil)
+			if !strings.Contains(string(got.body), id) || !strings.Contains(string(got.body), "Quist letter") {
+				t.Fatalf("%s list %q leaves out the request: %d %s", who, q, got.status, got.body)
+			}
 		}
 	}
-	if f := d.c.Staff.Do(http.MethodGet, "/api/v1/files?matter_id="+url.QueryEscape(walled), nil); strings.Contains(string(f.Body), "executed") {
-		t.Fatalf("staff sees walled files: %s", f.Body)
+	if f := d.c.Staff.Do(http.MethodGet, "/api/v1/files?matter_id="+url.QueryEscape(matter), nil); !strings.Contains(string(f.Body), "executed") {
+		t.Fatalf("staff can't see the executed file: %s", f.Body)
 	}
-	if tl := d.c.Staff.Do(http.MethodGet, "/api/v1/matters/"+walled+"/timeline", nil); strings.Contains(string(tl.Body), "signature.") {
-		t.Fatalf("staff sees walled events: %s", tl.Body)
+	if tl := d.c.Staff.Do(http.MethodGet, "/api/v1/matters/"+matter+"/timeline", nil); !strings.Contains(string(tl.Body), "signature.") {
+		t.Fatalf("staff can't see the signing events: %s", tl.Body)
 	}
-	before := len(d.docuseal().Submissions())
-	ans := d.contractCall("create", coretest.Staff, "", map[string]any{"matter_id": walled, "file_id": pdf, "title": "Walled letter",
-		"signers": []map[string]any{{"role": "client", "contact_id": jordan, "order": 1}}})
-	if ans["ok"] != false || ans["error"].(map[string]any)["code"] != "not_allowed" || len(d.docuseal().Submissions()) != before {
-		t.Fatalf("staff create on a walled matter %+v", ans)
-	}
-	if r := d.api(http.MethodPost, "/api/requests", coretest.Staff, map[string]any{"matter_id": walled, "file_id": pdf,
-		"signers": []map[string]any{{"contact_id": jordan}}, "fields": []map[string]any{placed("s1", "signature", 1, 0.1, 0.8)}}); r.status/100 == 2 {
-		t.Fatalf("staff send on a walled matter: %d %s", r.status, r.body)
+	if r := d.api(http.MethodPost, "/api/requests", coretest.Staff, map[string]any{"matter_id": matter, "file_id": pdf, "title": "Staff letter",
+		"signers": []map[string]any{{"contact_id": jordan}}, "fields": []map[string]any{placed("s1", "signature", 1, 0.1, 0.8)}}); r.status != http.StatusCreated {
+		t.Fatalf("staff send: %d %s", r.status, r.body)
 	}
 }
 

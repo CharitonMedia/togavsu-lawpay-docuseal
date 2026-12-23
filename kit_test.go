@@ -80,7 +80,7 @@ func TestBuildSignsWithModulekit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sp.ListingID != ID || sp.Version != "2.1.0" || sp.KeyID != modulekit.KeyID(pub) || sp.Digest != modulekit.Digest(pkg) {
+	if sp.ListingID != ID || sp.Version != "2.1.2" || sp.KeyID != modulekit.KeyID(pub) || sp.Digest != modulekit.Digest(pkg) {
 		t.Fatalf("signed file %+v", sp)
 	}
 	trusted := []modulekit.TrustedKey{modulekit.Trust(pub)}

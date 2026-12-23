@@ -2,7 +2,7 @@
  "openapi": "3.1.0",
  "info": {
   "title": "DocuSeal signing module API",
-  "version": "2.1.0",
+  "version": "2.1.2",
   "description": "Agent API of the lawpay-docuseal Togavsu module (DocuSeal signing), served by the core under /m/lawpay-docuseal/api/. Every call carries the viewer's X-Togavsu-Context-Token, and the module acts only as that viewer can. Amounts are integer cents. The module takes no payments: card and bank payments and refunds run through the LawPay built into the core."
  },
  "servers": [
@@ -19,7 +19,7 @@
   "/api/exceptions": {
    "get": {
     "operationId": "listExceptions",
-    "summary": "Open signing exceptions (attorney or admin)",
+    "summary": "Open signing exceptions (attorney, staff or admin)",
     "responses": {
      "200": {
       "description": "OK",
@@ -959,6 +959,681 @@
      }
     }
    }
+  },
+  "/api/screen-layouts/{page}": {
+   "get": {
+    "operationId": "getScreenLayout",
+    "summary": "Read your arrangement of a screen: panels in order, saved setups and Reset choices",
+    "parameters": [
+     {
+      "name": "page",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "agreements",
+        "setup",
+        "requests",
+        "matter-requests",
+        "request",
+        "templates",
+        "template",
+        "fee-agreement",
+        "send",
+        "place"
+       ]
+      },
+      "description": "The screen: agreements, setup, requests, matter-requests, request, templates, template, fee-agreement, send, place."
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ScreenLayout"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/screen-layouts/{page}/panels/{panel}/{op}": {
+   "post": {
+    "operationId": "changeScreenLayoutPanel",
+    "summary": "Move, hide or show one panel of a screen",
+    "parameters": [
+     {
+      "name": "page",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "agreements",
+        "setup",
+        "requests",
+        "matter-requests",
+        "request",
+        "templates",
+        "template",
+        "fee-agreement",
+        "send",
+        "place"
+       ]
+      },
+      "description": "The screen: agreements, setup, requests, matter-requests, request, templates, template, fee-agreement, send, place."
+     },
+     {
+      "name": "panel",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "op",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "hide",
+        "show",
+        "up",
+        "down",
+        "side",
+        "main"
+       ]
+      }
+     },
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "description": "Optional. Send the same key to retry a change after a lost answer; the core replays the first answer instead of making the change twice. A key used for another change answers 409 idempotency_conflict.",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": false,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "past": {
+          "type": "string",
+          "description": "The shown panel this one moves past. Empty moves past the next shown panel."
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ScreenLayout"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/screen-layouts/{page}/setups": {
+   "post": {
+    "operationId": "saveScreenLayoutSetup",
+    "summary": "Save your arrangement of a screen as a named setup",
+    "parameters": [
+     {
+      "name": "page",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "agreements",
+        "setup",
+        "requests",
+        "matter-requests",
+        "request",
+        "templates",
+        "template",
+        "fee-agreement",
+        "send",
+        "place"
+       ]
+      },
+      "description": "The screen: agreements, setup, requests, matter-requests, request, templates, template, fee-agreement, send, place."
+     },
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "description": "Optional. Send the same key to retry a change after a lost answer; the core replays the first answer instead of making the change twice. A key used for another change answers 409 idempotency_conflict.",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": false,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "name": {
+          "type": "string"
+         },
+         "default": {
+          "type": "boolean"
+         }
+        },
+        "required": [
+         "name"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ScreenLayout"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/screen-layouts/{page}/setups/{setup_id}": {
+   "delete": {
+    "operationId": "deleteScreenLayoutSetup",
+    "summary": "Delete one of your saved setups of a screen",
+    "parameters": [
+     {
+      "name": "page",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "agreements",
+        "setup",
+        "requests",
+        "matter-requests",
+        "request",
+        "templates",
+        "template",
+        "fee-agreement",
+        "send",
+        "place"
+       ]
+      },
+      "description": "The screen: agreements, setup, requests, matter-requests, request, templates, template, fee-agreement, send, place."
+     },
+     {
+      "name": "setup_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "description": "Optional. Send the same key to retry a change after a lost answer; the core replays the first answer instead of making the change twice. A key used for another change answers 409 idempotency_conflict.",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ScreenLayout"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/screen-layouts/{page}/setups/{setup_id}/apply": {
+   "post": {
+    "operationId": "applyScreenLayoutSetup",
+    "summary": "Open one of your saved setups of a screen",
+    "parameters": [
+     {
+      "name": "page",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "agreements",
+        "setup",
+        "requests",
+        "matter-requests",
+        "request",
+        "templates",
+        "template",
+        "fee-agreement",
+        "send",
+        "place"
+       ]
+      },
+      "description": "The screen: agreements, setup, requests, matter-requests, request, templates, template, fee-agreement, send, place."
+     },
+     {
+      "name": "setup_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "description": "Optional. Send the same key to retry a change after a lost answer; the core replays the first answer instead of making the change twice. A key used for another change answers 409 idempotency_conflict.",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ScreenLayout"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/screen-layouts/{page}/setups/{setup_id}/default": {
+   "post": {
+    "operationId": "defaultScreenLayoutSetup",
+    "summary": "Make a saved setup your default for a screen and open it",
+    "parameters": [
+     {
+      "name": "page",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "agreements",
+        "setup",
+        "requests",
+        "matter-requests",
+        "request",
+        "templates",
+        "template",
+        "fee-agreement",
+        "send",
+        "place"
+       ]
+      },
+      "description": "The screen: agreements, setup, requests, matter-requests, request, templates, template, fee-agreement, send, place."
+     },
+     {
+      "name": "setup_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "description": "Optional. Send the same key to retry a change after a lost answer; the core replays the first answer instead of making the change twice. A key used for another change answers 409 idempotency_conflict.",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ScreenLayout"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/screen-layouts/{page}/setups/{setup_id}/rename": {
+   "post": {
+    "operationId": "renameScreenLayoutSetup",
+    "summary": "Rename one of your saved setups of a screen",
+    "parameters": [
+     {
+      "name": "page",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "agreements",
+        "setup",
+        "requests",
+        "matter-requests",
+        "request",
+        "templates",
+        "template",
+        "fee-agreement",
+        "send",
+        "place"
+       ]
+      },
+      "description": "The screen: agreements, setup, requests, matter-requests, request, templates, template, fee-agreement, send, place."
+     },
+     {
+      "name": "setup_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "description": "Optional. Send the same key to retry a change after a lost answer; the core replays the first answer instead of making the change twice. A key used for another change answers 409 idempotency_conflict.",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": false,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "name": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "name"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ScreenLayout"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/screen-layouts/{page}/setups/{setup_id}/overwrite": {
+   "post": {
+    "operationId": "overwriteScreenLayoutSetup",
+    "summary": "Replace a saved setup with your current arrangement of a screen",
+    "parameters": [
+     {
+      "name": "page",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "agreements",
+        "setup",
+        "requests",
+        "matter-requests",
+        "request",
+        "templates",
+        "template",
+        "fee-agreement",
+        "send",
+        "place"
+       ]
+      },
+      "description": "The screen: agreements, setup, requests, matter-requests, request, templates, template, fee-agreement, send, place."
+     },
+     {
+      "name": "setup_id",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string"
+      }
+     },
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "description": "Optional. Send the same key to retry a change after a lost answer; the core replays the first answer instead of making the change twice. A key used for another change answers 409 idempotency_conflict.",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ScreenLayout"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/screen-layouts/{page}/reset": {
+   "post": {
+    "operationId": "resetScreenLayout",
+    "summary": "Reset a screen to a saved setup, your default setup, or the standard layout",
+    "parameters": [
+     {
+      "name": "page",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "agreements",
+        "setup",
+        "requests",
+        "matter-requests",
+        "request",
+        "templates",
+        "template",
+        "fee-agreement",
+        "send",
+        "place"
+       ]
+      },
+      "description": "The screen: agreements, setup, requests, matter-requests, request, templates, template, fee-agreement, send, place."
+     },
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "description": "Optional. Send the same key to retry a change after a lost answer; the core replays the first answer instead of making the change twice. A key used for another change answers 409 idempotency_conflict.",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": false,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "setup_id": {
+          "type": "string",
+          "description": "A Reset choice. Empty opens your default setup, else the standard layout."
+         }
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ScreenLayout"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
+  },
+  "/api/screen-layouts/{page}/role-layout": {
+   "post": {
+    "operationId": "setScreenRoleLayout",
+    "summary": "Save your arrangement as the starting layout of a role (the core allows admins only)",
+    "parameters": [
+     {
+      "name": "page",
+      "in": "path",
+      "required": true,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "agreements",
+        "setup",
+        "requests",
+        "matter-requests",
+        "request",
+        "templates",
+        "template",
+        "fee-agreement",
+        "send",
+        "place"
+       ]
+      },
+      "description": "The screen: agreements, setup, requests, matter-requests, request, templates, template, fee-agreement, send, place."
+     },
+     {
+      "name": "Idempotency-Key",
+      "in": "header",
+      "required": false,
+      "description": "Optional. Send the same key to retry a change after a lost answer; the core replays the first answer instead of making the change twice. A key used for another change answers 409 idempotency_conflict.",
+      "schema": {
+       "type": "string"
+      }
+     }
+    ],
+    "requestBody": {
+     "required": false,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "role": {
+          "type": "string",
+          "description": "A firm role, such as staff or attorney."
+         }
+        },
+        "required": [
+         "role"
+        ]
+       }
+      }
+     }
+    },
+    "responses": {
+     "200": {
+      "description": "OK",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/ScreenLayout"
+        }
+       }
+      }
+     },
+     "default": {
+      "$ref": "#/components/responses/Error"
+     }
+    }
+   }
   }
  },
  "components": {
@@ -1698,6 +2373,154 @@
      "webhook_path",
      "webhook_header"
     ]
+   },
+   "ScreenLayout": {
+    "type": "object",
+    "description": "A person's arrangement of a screen after the call, as the core answers it. A module token without layouts:read gets only {\"acknowledged\": true}.",
+    "properties": {
+     "page": {
+      "type": "string"
+     },
+     "title": {
+      "type": "string"
+     },
+     "tabs": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "string"
+        },
+        "title": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "id",
+        "title"
+       ]
+      }
+     },
+     "panels": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "string"
+        },
+        "title": {
+         "type": "string"
+        },
+        "tab": {
+         "type": "string"
+        },
+        "column": {
+         "type": "string",
+         "enum": [
+          "main",
+          "side"
+         ]
+        },
+        "side": {
+         "type": "boolean"
+        },
+        "hidden": {
+         "type": "boolean"
+        },
+        "order": {
+         "type": "integer"
+        }
+       },
+       "required": [
+        "id",
+        "title",
+        "column",
+        "hidden"
+       ]
+      }
+     },
+     "setups": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "string"
+        },
+        "name": {
+         "type": "string"
+        },
+        "default": {
+         "type": "boolean"
+        },
+        "current": {
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "id",
+        "name"
+       ]
+      }
+     },
+     "reset_options": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "id": {
+         "type": "string"
+        },
+        "name": {
+         "type": "string"
+        },
+        "default": {
+         "type": "boolean"
+        },
+        "current": {
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "id",
+        "name"
+       ]
+      }
+     },
+     "current": {
+      "type": "string"
+     },
+     "setup_limit": {
+      "type": "integer"
+     },
+     "can_save": {
+      "type": "boolean"
+     },
+     "roles": {
+      "type": "array",
+      "description": "The roles an admin may give this arrangement as their starting layout. Empty or missing for everyone else.",
+      "items": {
+       "type": "object",
+       "properties": {
+        "role": {
+         "type": "string"
+        },
+        "label": {
+         "type": "string"
+        }
+       },
+       "required": [
+        "role",
+        "label"
+       ]
+      }
+     },
+     "acknowledged": {
+      "type": "boolean"
+     }
+    }
    }
   }
  }
