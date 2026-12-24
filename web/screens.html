@@ -171,7 +171,7 @@ label.inline{display:inline;margin-right:8px}
 <td>{{if .CanResend}}<form class="inline" method="post" action="request-resend">{{template "ctx" $}}<input type="hidden" name="request_id" value="{{$.Request.ID}}"><input type="hidden" name="signer_id" value="{{.ID}}"><button>Resend link</button></form>{{end}}</td></tr>{{end}}
 </table>{{end}}
 
-{{define "request.files"}}{{if .Files}}<ul>{{range .Files}}<li>{{.Label}}: <a href="{{.Href}}" target="_top">{{.Name}}</a></li>{{end}}</ul>{{end}}{{end}}
+{{define "request.files"}}{{if .Files}}<ul>{{range .Files}}<li>{{.Label}}: <a href="{{.Href}}" target="_blank" rel="noopener">{{.Name}}</a></li>{{end}}</ul>{{end}}{{end}}
 
 {{define "request.void"}}{{if .CanVoid}}<form method="post" action="request-void">{{template "ctx" .}}<input type="hidden" name="request_id" value="{{.Request.ID}}">
 <label for="reason">Reason</label><input id="reason" name="reason" value="{{.Reason}}" maxlength="500">
