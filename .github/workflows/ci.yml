@@ -32,6 +32,10 @@ jobs:
         run: go vet ./...
       - name: Test
         run: go test -race -timeout 0 ./...
+      # A real browser: the staff pages' links to core pages, in a frame with the core's
+      # sandbox list.
+      - name: Framed links
+        run: node --test scripts/ci/frame-links.browser.test.cjs
       # The core's own check of the package dir, as the marketplace checks it: the parts
       # package/pending.yaml lists that the pinned core refuses held back, and (-strict)
       # an entry that holds nothing back fails.
