@@ -473,6 +473,19 @@ func (s *Server) SendOptionsFor(ctx context.Context, v viewer, matter string) (S
 	if err != nil {
 		return SendOptions{}, err
 	}
+	// The core lists parties in no set order. The send form names its signer rows by
+	// position, so list them the same way every time: clients first, the primary client
+	// before the others, then by party ID.
+	sort.SliceStable(parties, func(i, j int) bool {
+		a, b := parties[i], parties[j]
+		if (a.Role == kindClient) != (b.Role == kindClient) {
+			return a.Role == kindClient
+		}
+		if a.Primary != b.Primary {
+			return a.Primary
+		}
+		return a.ID < b.ID
+	})
 	// A contact on the matter twice is a client when either role is client, as the send
 	// takes them.
 	isClient := map[string]bool{}
