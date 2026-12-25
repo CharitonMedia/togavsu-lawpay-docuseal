@@ -6,7 +6,7 @@
 # modules already know it by that id.
 id: lawpay-docuseal
 name: DocuSeal signing
-version: "2.1.2"
+version: "2.1.3"
 author: Chariton Media
 homepage: https://github.com/CharitonMedia/togavsu-lawpay-docuseal
 license: Same as Togavsu
