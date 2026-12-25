@@ -20,7 +20,23 @@ import (
 
 const docuSealPDFCreate = "/api/submissions/pdf"
 
-func TestCoreDocSigRequestIdempotencyRecoveryBeforeDispatch(t *testing.T) {
+// lostDispatch is a keyed request whose commit acknowledgment was lost: the
+// row is saved on "sending" with a dispatch that never started.
+type lostDispatch struct {
+	*docEnv
+	token, key, id string
+	raw            []byte
+	// restore ends the database outage that followed the lost acknowledgment.
+	restore func()
+}
+
+// loseCommitBeforeDispatch leaves a request as lostDispatch describes. The
+// recovery sweep runs beside every request and takes the same dispatch lock as
+// a replay, so whichever takes it first recovers the request and the other
+// leaves it alone. With sweep false the sweep cannot list dispatches, and only
+// a request the test makes can recover this one.
+func loseCommitBeforeDispatch(t *testing.T, sweep bool) lostDispatch {
+	t.Helper()
 	ctx := requestTestContext(t)
 	var armed, lost, blockRead atomic.Bool
 	d := newDocEnv(t, docOpts{edition: "pro", maxOpenConns: 1,
@@ -41,6 +57,9 @@ func TestCoreDocSigRequestIdempotencyRecoveryBeforeDispatch(t *testing.T) {
 					return err
 				},
 				beforeStatement: func(query string) error {
+					if !sweep && strings.HasPrefix(query, "SELECT request_id FROM document_request_dispatches") {
+						return errors.New("synthetic stopped recovery sweep")
+					}
 					if blockRead.Load() && (strings.Contains(query, "FOR UPDATE") || strings.Contains(query, "document_request_dispatches")) {
 						return errors.New("synthetic outage after request commit")
 					}
@@ -49,31 +68,78 @@ func TestCoreDocSigRequestIdempotencyRecoveryBeforeDispatch(t *testing.T) {
 			})
 		},
 	})
-	raw := requestJSON(t, d.docxRequestBody())
-	token, key := d.ctxFor(coretest.Staff), "synthetic-pre-dispatch-"+randHex()
-	first := d.postRequest(token, key, raw)
+	l := lostDispatch{docEnv: d, raw: requestJSON(t, d.docxRequestBody()), token: d.ctxFor(coretest.Staff),
+		key: "synthetic-pre-dispatch-" + randHex(), restore: func() { blockRead.Store(false) }}
+	first := d.postRequest(l.token, l.key, l.raw)
 	if !lost.Load() || first.status != http.StatusServiceUnavailable {
 		t.Fatalf("send after lost commit: %d %s, faulted %t", first.status, first.body, lost.Load())
 	}
-	id := d.text(`SELECT request_id FROM api_request_keys`)
-	if first.str(t, "request_id") != id || !strings.Contains(first.str(t, "message"), "same key and body") {
+	l.id = d.text(`SELECT request_id FROM api_request_keys`)
+	if first.str(t, "request_id") != l.id || !strings.Contains(first.str(t, "message"), "same key and body") {
 		t.Fatalf("committed keyed request did not return status and retry advice: %s", first.body)
 	}
-	if d.count(`SELECT count(*) FROM document_request_dispatches WHERE request_id = $1 AND NOT started`, id) != 1 {
+	if d.count(`SELECT count(*) FROM document_request_dispatches WHERE request_id = $1 AND NOT started`, l.id) != 1 {
 		t.Fatal("request committed without its pre-dispatch marker")
 	}
-	blockRead.Store(false)
-	replay := d.postRequest(token, key, raw)
-	if replay.status != http.StatusCreated || replay.str(t, "id") != id || replay.str(t, "state") != "error" ||
+	return l
+}
+
+// recovered checks the replay of a request that stopped before its dispatch.
+func (l lostDispatch) recovered(t *testing.T, replay resp) {
+	t.Helper()
+	if replay.status != http.StatusCreated || replay.str(t, "id") != l.id || replay.str(t, "state") != "error" ||
 		replay.str(t, "last_error") != "The request stopped before it could be sent." {
 		t.Fatalf("replay after database recovery: %d %s", replay.status, replay.body)
 	}
-	if n := len(d.docuseal().CallsTo(http.MethodPost, docuSealPDFCreate)); n != 0 {
+	if n := len(l.docuseal().CallsTo(http.MethodPost, docuSealPDFCreate)); n != 0 {
 		t.Fatalf("recovery made %d DocuSeal creates before the dispatch started", n)
 	}
-	if n := len(d.files(d.matter)); n != 2 {
+	if n := len(l.files(l.matter)); n != 2 {
 		t.Fatalf("recovery left %d files, want the original DOCX and its PDF", n)
 	}
+}
+
+func TestCoreDocSigRequestIdempotencyRecoveryBeforeDispatch(t *testing.T) {
+	l := loseCommitBeforeDispatch(t, false)
+	l.restore()
+	l.recovered(t, l.postRequest(l.token, l.key, l.raw))
+}
+
+// A replay that finds the dispatch lock held leaves the request to the holder
+// and answers "sending". If the holder goes away without finishing, the
+// recovery sweep finishes the request with no further call from anyone.
+func TestCoreDocSigRequestIdempotencyReplayWhileDispatchLocked(t *testing.T) {
+	ctx := requestTestContext(t)
+	l := loseCommitBeforeDispatch(t, true)
+	holder, err := l.mdb.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = holder.Raw(func(any) error { return driver.ErrBadConn })
+		_ = holder.Close()
+	}()
+	lockID := testRequestLockID("lawpay-docuseal request dispatch", l.id)
+	// The outage still keeps the sweep and every request away from the dispatch.
+	if _, err := holder.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, lockID); err != nil {
+		t.Fatalf("holding the dispatch lock: %v", err)
+	}
+	l.restore()
+	replay := l.postRequest(l.token, l.key, l.raw)
+	if replay.status != http.StatusCreated || replay.str(t, "id") != l.id || replay.str(t, "state") != "sending" {
+		t.Fatalf("replay while another session holds the dispatch: %d %s", replay.status, replay.body)
+	}
+	if l.count(`SELECT count(*) FROM document_request_dispatches WHERE request_id = $1 AND NOT started`, l.id) != 1 {
+		t.Fatal("the dispatch was settled while another session held its lock")
+	}
+	var unlocked bool
+	if err := holder.QueryRowContext(ctx, `SELECT pg_advisory_unlock($1)`, lockID).Scan(&unlocked); err != nil || !unlocked {
+		t.Fatalf("releasing the dispatch lock: unlocked %t, error %v", unlocked, err)
+	}
+	waitRequestCondition(t, "the recovery sweep to finish the request", func() bool {
+		return l.text(`SELECT state FROM document_requests WHERE id = $1`, l.id) == "error"
+	})
+	l.recovered(t, l.postRequest(l.token, l.key, l.raw))
 }
 
 func TestCoreDocSigRequestIdempotencyRecoveryAfterCreate(t *testing.T) {
