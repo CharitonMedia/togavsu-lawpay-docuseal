@@ -346,12 +346,42 @@ func (s *Server) sendScreen(ctx context.Context, v viewer, r *http.Request, fail
 var signerFieldRe = regexp.MustCompile(`^signers\[([0-9]+)\]`)
 
 // overlaySend puts the posted values back on the form and the refusal beside its field.
+// A row that names its person takes the values posted for that person, whatever row
+// they were posted on: the matter's people may be listed in another order, or have
+// changed, since the posted form was drawn. A person the posted form didn't have keeps
+// the fresh row.
 func overlaySend(f sendForm, r *http.Request, failed error) sendForm {
 	f.Title, f.Order, f.Subject, f.Message = r.FormValue("title"), r.FormValue("order"), r.FormValue("subject"), r.FormValue("message")
 	f.ExpireDays, f.ReminderEvery, f.ReminderMx = r.FormValue("expire_days"), r.FormValue("reminder_every_days"), r.FormValue("reminder_max")
+	// sent lists the posted rows the API counted as signers, in its order, and postedRow
+	// finds the row a person was posted on.
+	var sent []int
+	postedRow := map[string]int{}
+	for j, count := zero, atoi(r.FormValue("signer_count")); j < count; j++ {
+		p := fmt.Sprintf("signer_%d_", j)
+		if person := r.FormValue(p + "person"); person != "" {
+			if _, twice := postedRow[person]; !twice {
+				postedRow[person] = j
+			}
+		}
+		if r.FormValue(p+"include_shown") != "true" || r.FormValue(p+"include") == "true" {
+			sent = append(sent, j)
+		}
+	}
+	// from is the posted row each row of the form took its values from, or -1.
+	from := make([]int, len(f.Signers))
 	for i := range f.Signers {
 		row := &f.Signers[i]
-		p := fmt.Sprintf("signer_%d_", row.Index)
+		from[i] = row.Index
+		if row.PersonFixed {
+			j, ok := postedRow[row.Person]
+			if !ok {
+				from[i] = -one
+				continue
+			}
+			from[i] = j
+		}
+		p := fmt.Sprintf("signer_%d_", from[i])
 		if !row.RoleFixed {
 			row.Role = r.FormValue(p + "role")
 		}
@@ -370,15 +400,12 @@ func overlaySend(f sendForm, r *http.Request, failed error) sendForm {
 	for _, fld := range ae.Fields {
 		if mm := signerFieldRe.FindStringSubmatch(fld); mm != nil {
 			// The API counts only the signers sent; the form counts every row.
-			n := atoi(mm[one])
-			for i, k := zero, zero; i < len(f.Signers); i++ {
-				if f.Signers[i].ShowInclude && !f.Signers[i].Include {
-					continue
+			if n := atoi(mm[one]); n < len(sent) {
+				for i := range f.Signers {
+					if from[i] == sent[n] {
+						f.Signers[i].Error = ae.Message
+					}
 				}
-				if k == n {
-					f.Signers[i].Error = ae.Message
-				}
-				k++
 			}
 			continue
 		}

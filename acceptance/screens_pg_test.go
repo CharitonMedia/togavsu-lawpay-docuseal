@@ -576,6 +576,10 @@ func TestCoreDocSigScreenRetriesRefusedSendWithFreshKey(t *testing.T) {
 	if retryKey == "" || retryKey == key || retry.field("title").value != "Original title" {
 		t.Fatal("the failure form did not keep the posted title and replace the key")
 	}
+	if row := retry.row("contact:" + d.avery); !retry.field(fmt.Sprintf("signer_%d_include", row)).checked || retry.field(fmt.Sprintf("signer_%d_role", row)).value != "Client" ||
+		retry.field(fmt.Sprintf("signer_%d_include", retry.row("contact:"+d.taylor))).checked {
+		t.Fatal("the failure form did not keep the client as the only signer ticked")
+	}
 	d.setHold(nil)
 	old := form.submit().must(http.StatusOK, reason).form("sign", "Send for signature")
 	if old.field("idempotency_key").value == key || len(d.docuseal().CallsTo(http.MethodPost, docuSealPDFCreate)) != 1 {
