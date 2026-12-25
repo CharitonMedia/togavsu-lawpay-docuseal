@@ -1028,7 +1028,15 @@ func TestCoreDocSigRequestIdempotencyPurgedPDF(t *testing.T) {
 			token, key := d.ctxFor(coretest.Staff), "synthetic-cleanup-purge-"+randHex()
 			d.insertPreparingClaim(t.Context(), key, raw, "previous-process-"+randHex(), oldPDF)
 			if mode == "inaccessible" {
-				d.c.Admin.Must(http.StatusOK, http.MethodPatch, pdfPath, map[string]bool{"attorney_only": true})
+				// Attorneys, staff and admins read every file on a matter, attorney-only ones
+				// included, so no flag the files API sets hides a file from the sender. The
+				// core keeps a trust record off the files API for every caller; only the core
+				// itself gives a file that class, so the test sets it on the stored row.
+				if n := d.c.Count(`WITH hidden AS (UPDATE core.files SET financial_class = 'trust_record' WHERE id = $1 RETURNING 1)
+					SELECT count(*) FROM hidden`, oldPDF); n != 1 {
+					t.Fatalf("marked %d files as a trust record, want 1", n)
+				}
+				d.c.Staff.Must(http.StatusNotFound, http.MethodGet, pdfPath, nil)
 			} else {
 				d.c.Admin.Must(http.StatusOK, http.MethodPost, pdfPath+"/trash", nil)
 				d.c.Admin.Must(http.StatusNoContent, http.MethodPost, pdfPath+"/purge", map[string]string{"confirm_name": "Old conversion.pdf"})
