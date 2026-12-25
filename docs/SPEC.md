@@ -70,7 +70,7 @@ permissions:
   - scope: trust:write
     reason: Record charges that landed in the LawPay trust account as trust deposits.
   - scope: trust:withdraw
-    reason: Post refunds of trust deposits. The core still requires an attorney or admin.
+    reason: Post refunds of trust deposits. The core still requires an admin, attorney or staff member.
   - scope: files:read
     reason: Link the signed fee agreement on the matter.
   - scope: files:write
@@ -188,7 +188,7 @@ help:
       title: Taking a payment or a refund
       keywords: [charge, trust deposit, refund, partial]
       covers: [/modules/lawpay-docuseal/matter-items/take-payment, /modules/lawpay-docuseal/matter-items/refund]
-      body: "Pick operating or trust, enter the amount and the client's card or bank details in the LawPay fields. An attorney or admin can refund all or part of a LawPay payment. A trust refund that takes the client below zero still posts and raises a trust flag."
+      body: "Pick operating or trust, enter the amount and the client's card or bank details in the LawPay fields. An admin, attorney or staff member can refund all or part of a LawPay payment. A trust refund that takes the client below zero still posts and raises a trust flag."
     - id: fee-agreement
       title: Sending a fee agreement
       keywords: [fee agreement, docuseal, sign, void, resend]
@@ -468,7 +468,7 @@ The module-core lane builds these from docs/modules/CORE-CHANGES.md. Each item n
 4. **C4 Pending grant lifetime (CORE-23).** A processor grant whose payment was created pending stays valid for `updatePaymentStatus` on that payment until it leaves pending or `payments.processor_pending_grant_days` passes (new registry setting, start 30).
 5. **C5 Replenishment link (CORE-23, CORE-12).** `ProcessorInitializationWrite` and `PaymentWrite` take optional `replenishment_request_id` (an active request on the same matter and client). Completing that trust payment marks the request satisfied and emits `trust.replenishment_satisfied`. The client context gains read-only `listTrustReplenishment` and `getTrustReplenishment` for the client's own readable matters, with the field allowlist of CORE-12; the `pay` tab uses `getTrustReplenishment`.
 6. **C6 Payment refunds (CORE-24).** New core record `payment_refunds`: payment, amount_cents, reason, reference_number, status (pending, completed, failed), trust_entry_id, source, created_by. `Payment` gains read-only `refunded_cents` and `refund_state` (none, partial, full); its status stays completed.
-   - `POST /api/v1/payments/{payment_id}/refunds` (`createPaymentRefund`): body `amount_cents`, `reason`, optional `reference_number`, `status` pending or completed. Roles admin and attorney; scope payments:write, plus trust:withdraw when the payment's destination is trust; delegated viewer; Idempotency-Key. Refused with `validation_failed`, error code `refund_exceeds_payment`, when the amount is zero or more than the payment amount minus all pending and completed refunds; refused when the payment isn't completed.
+   - `POST /api/v1/payments/{payment_id}/refunds` (`createPaymentRefund`): body `amount_cents`, `reason`, optional `reference_number`, `status` pending or completed. Roles admin, attorney and staff; scope payments:write, plus trust:withdraw when the payment's destination is trust; delegated viewer; Idempotency-Key. Refused with `validation_failed`, error code `refund_exceeds_payment`, when the amount is zero or more than the payment amount minus all pending and completed refunds; refused when the payment isn't completed.
    - `POST /api/v1/payments/{payment_id}/refunds/{refund_id}/status` (`updatePaymentRefundStatus`): pending to completed or failed; the same status replays. Delegated viewer, or noninteractive with the `refund_authorization` grant the core delivers on `payment.refund_authorized` to the module named in the payment's `source` when a refund is created pending.
    - `GET /api/v1/payments/{payment_id}/refunds` (`listPaymentRefunds`): payments:read.
    - Completion, in one transaction: for a trust payment, one trust ledger row of entry type refund on the payment's trust account, client and matter, under the 8.4 below-zero rule (it posts, flags and emails); for an operating payment applied to an invoice, a lower amount paid on that invoice, and status back from paid to sent when a balance reappears.
