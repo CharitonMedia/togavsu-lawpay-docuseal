@@ -2,7 +2,7 @@
  "openapi": "3.1.0",
  "info": {
   "title": "DocuSeal signing module API",
-  "version": "2.1.3",
+  "version": "2.1.4",
   "description": "Agent API of the lawpay-docuseal Togavsu module (DocuSeal signing), served by the core under /m/lawpay-docuseal/api/. Every call carries the viewer's X-Togavsu-Context-Token, and the module acts only as that viewer can. Amounts are integer cents. The module takes no payments: card and bank payments and refunds run through the LawPay built into the core."
  },
  "servers": [
