@@ -28,13 +28,14 @@ ENV PATH=/usr/local/go/bin:$PATH GOTOOLCHAIN=local
 WORKDIR /src
 COPY . .
 RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/lawpay-docuseal ./cmd/lawpay-docuseal
-# The final image's /tmp: empty, world-writable, sticky.
-RUN mkdir /out/tmp && chmod 1777 /out/tmp
+# The final image's /tmp: empty, world-writable, sticky. It is copied as an entry of a
+# staging root, because copying a directory by name takes its contents and not its mode.
+RUN mkdir -p /out/root/tmp && chmod 1777 /out/root/tmp
 
 FROM scratch
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /usr/share/zoneinfo /usr/share/zoneinfo
-COPY --from=build /out/tmp /tmp
+COPY --from=build /out/root/ /
 COPY --from=build /out/lawpay-docuseal /lawpay-docuseal
 EXPOSE 8080
 USER 65532:65532
