@@ -77,12 +77,12 @@ form.inline{display:inline}label{display:block;margin:8px 0 2px}input,select,tex
 <form method="post" action="fee-agreement">{{template "ctx" .}}
 <input type="hidden" name="matter_id" value="{{.MatterID}}"><input type="hidden" name="id" value="{{.DraftID}}">
 <label for="fee_type">Fee type</label><select id="fee_type" name="fee_type">
-<option value="flat">Flat fee</option><option value="hourly">Hourly (advance fee)</option><option value="mixed">Mixed</option>
-<option value="contingency">Contingency</option><option value="pro_bono">Pro bono</option></select>
-<label for="amount">Amount</label><input id="amount" name="amount" inputmode="decimal">
-<label for="services">Services</label><textarea id="services" name="services_description" maxlength="4000" required></textarea>
-<label for="case_number">Case number</label><input id="case_number" name="case_number" maxlength="100">
-<label><input type="checkbox" name="new_case" value="true"> New case</label>
+<option value="flat"{{with $.Draft}}{{if eq .FeeType "flat"}} selected{{end}}{{end}}>Flat fee</option><option value="hourly"{{with $.Draft}}{{if eq .FeeType "hourly"}} selected{{end}}{{end}}>Hourly (advance fee)</option><option value="mixed"{{with $.Draft}}{{if eq .FeeType "mixed"}} selected{{end}}{{end}}>Mixed</option>
+<option value="contingency"{{with $.Draft}}{{if eq .FeeType "contingency"}} selected{{end}}{{end}}>Contingency</option><option value="pro_bono"{{with $.Draft}}{{if eq .FeeType "pro_bono"}} selected{{end}}{{end}}>Pro bono</option></select>
+<label for="amount">Amount</label><input id="amount" name="amount" inputmode="decimal" value="{{with .Draft}}{{with .AmountCents}}{{amountInput (deref .)}}{{end}}{{end}}">
+<label for="services">Services</label><textarea id="services" name="services_description" maxlength="4000" required>{{with .Draft}}{{.ServicesDescription}}{{end}}</textarea>
+<label for="case_number">Case number</label><input id="case_number" name="case_number" maxlength="100" value="{{with .Draft}}{{.CaseNumber}}{{end}}">
+<label><input type="checkbox" name="new_case" value="true"{{with .Draft}}{{if isNewCase .NewCase}} checked{{end}}{{end}}> New case</label>
 <p><button type="submit">Save draft</button></p></form>
 {{if .DraftID}}{{if and .Layout (not (.Layout.Visible "agreements"))}}<p class="warn" id="send-blocked">The Agreements panel is hidden, so you can't see the fee and amount you would send. Click Customize, then Show next to Agreements, to check it before you send.</p>
 <p><button type="button" disabled>Send for signature</button></p>{{else}}<form method="post" action="send">{{template "ctx" .}}<input type="hidden" name="agreement_id" value="{{.DraftID}}"><button>Send for signature</button></form>{{end}}{{end}}

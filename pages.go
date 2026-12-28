@@ -19,8 +19,10 @@ import (
 var pagesHTML string
 
 var pages = template.Must(template.New("pages").Funcs(template.FuncMap{
-	"dollars": dollars,
-	"deref":   func(p *int64) int64 { return *p },
+	"dollars":     dollars,
+	"deref":       func(p *int64) int64 { return *p },
+	"amountInput": func(c int64) string { return strings.TrimPrefix(feeAmount(c), "$") },
+	"isNewCase":   func(p *bool) bool { return p != nil && *p },
 	// top says a link leaves the frame: an address from the root does, a relative one
 	// stays on the module's pages.
 	"top": func(href string) bool { return strings.HasPrefix(href, "/") },
@@ -232,17 +234,22 @@ func (s *Server) panel(ctx context.Context, v viewer, r *http.Request) (string, 
 	if err != nil {
 		return "", nil, err
 	}
-	draft := ""
+	draft := Agreement{}
 	for _, fa := range fas {
 		if fa.Status == "draft" {
-			draft = fa.ID
+			cn, nc, err := s.details(ctx, fa.ID)
+			if err != nil {
+				return "", nil, err
+			}
+			draft = Agreement{FeeAgreement: fa, CaseNumber: cn, NewCase: nc}
+			break
 		}
 	}
 	gs, err := s.signings(ctx, `matter_id = $1`, matter)
 	if err != nil {
 		return "", nil, err
 	}
-	return "panel", data{"Title": "Fee agreement", "MatterID": matter, "Agreements": fas, "Signings": gs, "DraftID": draft,
+	return "panel", data{"Title": "Fee agreement", "MatterID": matter, "Agreements": fas, "Signings": gs, "DraftID": draft.ID, "Draft": draft,
 		"ReadOnly": m.Status == "closed" || !v.canEdit()}, nil
 }
 
@@ -258,17 +265,23 @@ func formAmount(r *http.Request) (*int64, error) {
 	return &c, nil
 }
 
+// Stay within the staff sandbox and retain the authenticated frame context.
+func feeAgreementBack(matter, context string) string {
+	return "fee-agreement?" + url.Values{"matter_id": {matter}, "context": {context}}.Encode()
+}
+
 func (s *Server) draftPost(ctx context.Context, v viewer, r *http.Request) (string, data, error) {
 	amount, err := formAmount(r)
 	if err != nil {
 		return "", nil, err
 	}
 	nc := r.FormValue("new_case") == "true"
-	if _, err := s.SaveDraft(ctx, v, AgreementRequest{ID: r.FormValue("id"), MatterID: matterOf(v, r), FeeType: r.FormValue("fee_type"),
-		AmountCents: amount, ServicesDescription: r.FormValue("services_description"), CaseNumber: r.FormValue("case_number"), NewCase: &nc}); err != nil {
+	saved, err := s.SaveDraft(ctx, v, AgreementRequest{ID: r.FormValue("id"), MatterID: matterOf(v, r), FeeType: r.FormValue("fee_type"),
+		AmountCents: amount, ServicesDescription: r.FormValue("services_description"), CaseNumber: r.FormValue("case_number"), NewCase: &nc})
+	if err != nil {
 		return "", nil, err
 	}
-	return "message", data{"Title": "Fee agreement", "Message": "Draft saved.", "Back": "fee-agreement"}, nil
+	return "message", data{"Title": "Fee agreement", "Message": "Draft saved.", "Back": feeAgreementBack(saved.MatterID, v.Token)}, nil
 }
 
 func (s *Server) sendPost(ctx context.Context, v viewer, r *http.Request) (string, data, error) {
