@@ -281,143 +281,193 @@ help:
   pages:
     - id: overview
       title: DocuSeal signing
-      keywords: [docuseal, sign, settings, webhook, lawpay]
+      keywords: [docuseal, sign, settings, webhook, lawpay, e-signature, electronic signature, esign, DocuSign, set up signing, API key, test connection, not set up, signing exceptions, countersign, connect DocuSeal]
       covers: [lawpay-docuseal.awaiting-signature, lawpay-docuseal.exceptions, /modules/lawpay-docuseal/tabs/setup]
       body: |
-        DocuSeal signing sends fee agreements for e-signature. Card and bank payments,
-        refunds, and payment fixes run through the LawPay built into Togavsu
-        (Administrative > Payments) and the LawPay dashboard, outside this module.
+        DocuSeal signing sends fee agreements and other documents out for electronic signature through your firm's DocuSeal, and files the signed copy on the matter. It doesn't take payments. Card and bank payments and refunds run through the LawPay built into Togavsu, under [Administrative > Payments](/admin?tab=payments).
 
-        **Setting it up** (Administrative > Modules and marketplace > DocuSeal signing):
+        ### Where to find signing
 
-        1. Enter the DocuSeal address, API key, webhook token, fee agreement template id,
-           and the firm signer's name and email.
-        2. Open the **DocuSeal setup** tab. Copy the webhook address into DocuSeal and
-           press **Test connection**.
+        - **Fee agreements** in the sidebar, under Documents, lists every agreement and any signing problem.
+        - **Signature requests** in the sidebar, under Documents, lists every other document out for signature.
+        - On a matter: the **Fee agreement** and **Signature requests** panels, and the actions **Send fee agreement** and **Send for signature**.
+        - The home screen can show **Fee agreements awaiting signature** and **Signing exceptions**.
 
-        Until every required setting is filled, Send says DocuSeal isn't set up and links
-        back to the settings.
+        Admins, attorneys, and staff can send, resend, and void. Accountants can look but not change anything. A client signs in the client portal or from the link in their email.
 
-        **Arranging the screens:** each person can arrange every DocuSeal signing screen.
-        Click **Customize** to move a panel up or down, to the side column, or hide it, and
-        **Save as** to keep a setup by name. Your arrangement changes only your screens.
+        ### Connect DocuSeal
 
-        **Endpoints for agents** for screen layouts (under /m/lawpay-docuseal/api/, see
-        openapi.json): GET /api/screen-layouts/{page} reads your arrangement of a screen
-        (page is agreements, setup, requests, matter-requests, request, templates,
-        template, fee-agreement, send, or place). POST
-        /api/screen-layouts/{page}/panels/{panel}/{op} moves, hides, or shows a panel; op
-        is hide, show, up, down, side, or main, and the optional past field names the
-        shown panel it moves past. POST /api/screen-layouts/{page}/setups saves a setup
-        with name and default. POST /api/screen-layouts/{page}/setups/{setup_id}/apply,
-        /default, /rename (with name), and /overwrite open, set as default, rename, and
-        replace a saved setup; DELETE /api/screen-layouts/{page}/setups/{setup_id}
-        deletes one. POST /api/screen-layouts/{page}/reset resets to a setup_id, or to
-        your default setup when it is empty. POST /api/screen-layouts/{page}/role-layout
-        with role saves the starting layout for a role; only admins can do that. Each
-        answer is the arrangement after the change. To retry a change after a lost
-        answer, send the same Idempotency-Key header; the change is made once.
+        An admin does this once.
 
-        **Widgets:** *Fee agreements awaiting signature* counts sent and client-signed
-        agreements on matters you can see. *Signing exceptions* (attorneys, staff and
-        admins) lists what needs a person; click a line to open the Fee agreements tab.
+        1. In DocuSeal, make the fee agreement template with two roles named Client and Firm.
+        2. In Togavsu, open [Administrative > Modules and marketplace](/admin?tab=modules) and find the DocuSeal signing card.
+        3. Under Settings, fill in **DocuSeal address**, **DocuSeal API key**, **DocuSeal X-Webhook-Token value**, **DocuSeal fee agreement template id**, **Firm signer name on the agreement**, and **Firm signer email for DocuSeal**. Click Save settings.
+        4. Open **Fee agreements** in the sidebar, then the **DocuSeal setup** tab.
+        5. In DocuSeal, add the webhook address shown there, with your own Togavsu address in it, and the header X-Webhook-Token with the same token.
+        6. Press **Test connection**.
 
-        **Endpoints for agents** (under /m/lawpay-docuseal/api/, see openapi.json): GET
-        /api/setup reads what the setup tab shows, POST /api/setup/test runs **Test
-        connection**, GET /api/widgets/awaiting-signature gives the widget's counts, and
-        GET /api/exceptions lists the signing exceptions. The setup read and Test
-        connection are for admins; attorneys, staff and admins read the exceptions.
+        Set **DocuSeal edition (free sends templates only; pro also sends any PDF or DOCX)** to match what your firm has.
+
+        ### Fields to put in the DocuSeal fee agreement template
+
+        Togavsu fills these fields by name, so spell them exactly in DocuSeal.
+
+        - For the Client role: `clientName`, `clientAddress`, `clientCityStateZip`, `clientPhone`, `clientEmail`
+        - For the Firm role: `representationDescription`, `caseNumber`, `newCase`, `feeType`, `feeAmount`
+
+        Add a signature field for each role too. The client signs first, in the portal. DocuSeal then emails the firm signer named in the settings to countersign.
+
+        ### If signing says DocuSeal isn't set up
+
+        "DocuSeal isn't set up." means a required setting is empty. An admin fills it in on the DocuSeal signing card under [Administrative > Modules and marketplace](/admin?tab=modules).
+
+        If **Test connection** fails, check the address, the API key, and the template id, and that the module's DocuSeal internet address is approved on its card. If documents get signed but the status never changes in Togavsu, the webhook address or its token is wrong in DocuSeal.
+
+        ### Fix a signing exception
+
+        **Signing exceptions** lists signing that needs a person: a signed PDF that couldn't be filed, a submission left behind in DocuSeal, or a client who declined. Admins and the matter's responsible attorney are notified.
+
+        1. Open **Fee agreements** in the sidebar and find it under **Signing exceptions**.
+        2. Do what it says. For a signed PDF that wasn't filed, download it from DocuSeal and add it to the matter. For a submission left behind, archive it in DocuSeal.
+        3. Type how it was resolved and press **Resolve**.
+
+        **Resolve** only closes the line. It doesn't fix the document for you.
+
+        ### Arrange the signing screens
+
+        Click **Customize** on any signing screen to move or hide a panel, then **Done**. Only you see your arrangement, and **Save as** keeps it under a name. If **Send for signature** is gray and says a panel is hidden, click **Customize** and show that panel, so you can check what you're sending.
+
+        ### Endpoints for agents
+
+        Agents use the JSON endpoints under /m/lawpay-docuseal/api/, listed in openapi.json. GET /api/setup reads what the setup tab shows, POST /api/setup/test runs **Test connection**, GET /api/widgets/awaiting-signature gives the widget's counts, and GET /api/exceptions lists the signing exceptions. The setup read and the test are for admins. GET /api/screen-layouts/{page} reads your arrangement of a screen (agreements, setup, requests, matter-requests, request, templates, template, fee-agreement, send, or place). POST under the same path changes it: panels/{panel}/{op}, setups, setups/{setup_id}/apply, /default, /rename, and /overwrite, reset, and role-layout, which only admins can use. DELETE setups/{setup_id} deletes a setup.
     - id: fee-agreement
       title: Sending a fee agreement
-      keywords: [fee agreement, docuseal, sign, void, resend]
+      keywords: [fee agreement, docuseal, sign, void, resend, engagement letter, retainer agreement, client hasn't signed, countersign, flat fee, hourly, contingency, executed, cancel agreement, new client contract, unsigned]
       covers: [/modules/lawpay-docuseal/matter-items/fee-agreement, /modules/lawpay-docuseal/matter-items/send-fee-agreement, /modules/lawpay-docuseal/tabs/agreements]
       body: |
-        **Fee agreement** (matter screen > Fee agreement panel): fill in the fee type, amount,
-        case number, new-case box, and a services description of up to 4,000 characters,
-        then press **Save draft**. A closed matter's panel is read only.
+        A fee agreement starts as a draft on the matter. You send it, the client signs in the portal, and the firm signer signs in DocuSeal. Then the signed PDF is filed on the matter.
 
-        **Send fee agreement** needs the client's email, phone, full mailing address, and
-        active portal access. The unsigned agreement is filed on the matter and shared with
-        the client, and the client gets an email with a link to sign in the portal. The
-        client signs first; the firm then countersigns in DocuSeal, and the signed PDF is
-        filed on the matter marked executed.
+        ### Send a fee agreement to a client
 
-        If the invite email fails, the panel says **Use Resend signing link**. **Void**
-        stops a sent agreement and tells the client.
+        1. Open the matter and find the **Fee agreement** panel.
+        2. Pick the **Fee type** and type the **Amount** and **Services**, up to 4,000 characters. Add the **Case number**, or tick **New case**.
+        3. Press **Save draft** and check the draft shown above.
+        4. Press **Send for signature**. You can also use the matter's **Send fee agreement** action.
 
-        **Fee agreements** tab (home screen): every agreement by state. Attorneys, staff
-        and admins also see the open signing exceptions there: a signed PDF that couldn't be
-        filed, a DocuSeal submission left behind, or a client who declined. Each has
-        **Resolve**, which needs a note.
+        The unsigned agreement is filed on the matter and shared with the client. The client gets an email with a link to sign in the portal. The status then says **Awaiting client signature**.
 
-        **Endpoints for agents** (under /m/lawpay-docuseal/api/, see openapi.json): GET
-        and POST /api/agreements list signings and save a draft, POST
-        /api/agreements/{id}/send sends a draft, GET /api/signings/{id} reads a signing,
-        POST /api/signings/{id}/resend and POST /api/signings/{id}/void resend the link or
-        void it, and POST /api/exceptions/{id}/resolve resolves an exception with a note.
+        ### Why a fee agreement won't send
+
+        - "Fix the client's" email, phone, or address: the client's contact needs an email, a phone number, and a full mailing address.
+        - "Give the client portal access first; they sign in the portal.": press Send portal access in the matter's Portal access panel.
+        - "Add the client to the matter first.": the matter has no client party.
+        - "This matter is closed, so its fee agreement is read-only.": reopen the matter.
+        - "Enter the amount, like 1500.00.": type only the number.
+        - "DocuSeal isn't set up.": an admin finishes the settings.
+        - "Only a draft can be sent.": it's already out. Look at the status.
+
+        ### What happens after the client signs
+
+        The status goes from **Awaiting client signature** to **Awaiting countersignature**. DocuSeal emails the firm signer named in the settings, who signs in DocuSeal. If that email is lost, open the agreement in DocuSeal itself.
+
+        Once both have signed, the status says **Executed**. The signed PDF is filed on the matter, marked executed, and shared with the client.
+
+        ### If the client can't find the signing link
+
+        In the matter's **Fee agreement** panel, press **Resend signing link**. It sends the client the email again, while the status is **Awaiting client signature**. The client signs in to the portal to sign, so if they can't get in, set a temporary password in the matter's Portal access panel.
+
+        If the panel says "The email didn't go out. Use Resend signing link.", check the client's email address and press it. There are no automatic reminders for a fee agreement, so check **Fee agreements** for ones still waiting.
+
+        ### Change or cancel a fee agreement you sent
+
+        A sent agreement can't be edited. In the matter's **Fee agreement** panel, type a reason and press **Void**. That stops the signing and emails the client that it's withdrawn. Then make a new draft with the right terms and send it.
+
+        An executed agreement can't be voided. For new terms, send a new agreement. If the panel says the client signed during voiding, call the client before you do anything else.
+
+        ### See which fee agreements are still unsigned
+
+        Open **Fee agreements** in the sidebar, under Documents. Each line shows the matter, the status, and the date sent. The statuses are **Sending**, **Awaiting client signature**, **Awaiting countersignature**, **Executed**, **Declined by client**, **Expired**, **Voided**, and **Error**. An unsigned agreement never expires unless an admin sets **Days before an unsigned fee agreement expires (0 never)**.
+
+        The home screen widget **Fee agreements awaiting signature** counts the ones waiting on the client and on the firm.
+
+        ### Endpoints for agents
+
+        Under /m/lawpay-docuseal/api/, listed in openapi.json: GET and POST /api/agreements list signings and save a draft, POST /api/agreements/{id}/send sends a draft, GET /api/signings/{id} reads a signing, POST /api/signings/{id}/resend and POST /api/signings/{id}/void resend the link or void it, and POST /api/exceptions/{id}/resolve resolves an exception with a note.
     - id: any-document
       title: Sending any document for signature
-      keywords: [sign, signature, docuseal, template, pdf, docx, reminder, void, resend, text]
+      keywords: [sign, signature, docuseal, template, pdf, docx, reminder, void, resend, text, get a document signed, multiple signers, signature fields, initials, signing order, expired link, signed copy, audit trail, witness]
       covers: [/modules/lawpay-docuseal/matter-items/send-for-signature, /modules/lawpay-docuseal/matter-items/signature-requests, /modules/lawpay-docuseal/tabs/requests, /modules/lawpay-docuseal/tabs/templates]
       body: |
-        Any document on a matter can go out for signature through the firm's DocuSeal,
-        to one signer or several: contacts on the matter and firm users, each with a role
-        label.
+        You can send any document on a matter for signature, to one person or several. A signer is a contact on the matter or someone at the firm. For a client's fee agreement, use the matter's Fee agreement panel instead.
 
-        **Which DocuSeal you have** (setting *DocuSeal edition*): on **free**, staff send
-        a DocuSeal template the admin has mapped. On **pro**, staff can also send any PDF
-        on the matter, or a DOCX as its PDF when the module has the editor:run
-        permission. A file with DocuSeal text tags goes as it is.
+        ### Send a document for signature
 
-        **Send for signature** (matter screen action): pick a mapped template or, on pro,
-        a PDF or DOCX on the matter. For each signer pick the person, how the link goes
-        and their place in the order, check the title and the email text, then press
-        **Send for signature**. A file with no fields placed offers **Place the fields**,
-        or **Send it as it is** for a file with DocuSeal text tags.
+        1. On the matter, click **Send for signature**.
+        2. Pick a template or a file and press **Next**. If a file has no fields, place them first.
+        3. Under **Signers**, pick the **Person** for each role and how the link goes: **Email**, **Text**, or **Client portal**.
+        4. Check the **Title**, **Email subject**, and **Email message**.
+        5. Under **Who signs first**, pick **Everyone at once** or **In order, by the order numbers**.
+        6. Press **Send for signature**.
 
-        **Placing fields** (pro): the file's pages show one under another. Add a role and
-        a color for each signer, pick who a field is for, then drag Signature, Initials,
-        Date signed, Text, Checkbox or Name onto a page. Drag a field or its corner to
-        move or resize it, or select it and use the arrow keys (Shift moves further, Alt
-        resizes, Page Up and Page Down change the page, Delete removes it). Every field is
-        also a row in the field table, where you can type its page and its left, top,
-        width and height as percents of the page, and tick whether it is required. The
-        fields are saved on the file and used again for its next version.
+        The next page shows each signer and whether their link went out. The request then shows under **Signature requests**.
 
-        **Mapping a template** (DocuSeal templates tab, admins): give it a name, the
-        practice areas it shows for, a signer type for each DocuSeal role (client, another
-        contact on the matter, or a firm user) and, for any field, a matter value such as
-        client_full_name or matter_number, which arrives filled in. Practice area names
-        need the optional settings:read permission.
+        ### Send a PDF or Word file, not a template
 
-        **Signature requests** (home tab and matter panel): every request with its
-        status. Open one to see each signer's state, resend a signer's link, or void it
-        with a reason.
+        This needs DocuSeal Pro and the **DocuSeal edition** setting on pro. "Sending any file needs DocuSeal Pro." means the setting says free, and you can send only templates.
 
-        **Order:** all at once (the default) or in order, where each signer gets the link
-        after the one before signs.
+        With pro, any PDF on the matter can go out. A DOCX is sent as a PDF, if an admin approved the module's editor permission. Files must already be on the matter: "This matter has no PDF file to send." means you add it to the matter's documents first.
 
-        **How the link goes:** by email from the firm's mail, by text through the texting
-        module, and to the client portal's Sign tab for clients with portal access.
-        DocuSeal's own emails stay off. A text carries the link to the client portal's
-        signing page, so a signer who gets a text must be a client on the matter with
-        portal access; they sign in to the portal and sign there. If a text can't go,
-        the email still goes and the request says why.
+        ### Place signature fields on a file
 
-        **Reminders** go every *reminder_every_days* days, at most *reminder_max*, the
-        same ways the link went, and stop when the signer signs, the request is voided
-        or it expires (*expire_days*).
+        1. When a file has no fields, choose **Place the fields**.
+        2. Under **Signers**, type a role for each person, such as Client or Spouse, and pick a color.
+        3. Under **Add a field**, pick who it's **For**, then drag **Signature**, **Initials**, **Date signed**, **Text**, **Checkbox**, or **Name** onto a page.
+        4. Drag a field to move it, or its corner to resize it. You can also type its position in the table.
+        5. Press **Save the fields**, then **Send this file**.
 
-        When everyone has signed, the signed PDF and DocuSeal's audit trail are filed on
-        the matter, the PDF marked executed. **Void** stops an open request and its
-        links; **Resend** sends one signer the same link again.
+        Every signer needs at least one field. The fields are saved on the file. If the file changes, check them before you send again. If the file has DocuSeal text tags, choose **Send it as it is**.
 
-        **Endpoints for agents** (under /m/lawpay-docuseal/api/, see openapi.json):
-        GET /api/templates, GET and POST /api/template-maps, GET /api/send-options,
-        GET /api/signable-files, GET and PUT /api/layouts/{file_id}, GET
-        /api/files/{file_id}/pages, GET and POST
-        /api/requests, GET /api/requests/{id}, POST /api/requests/{id}/void and POST
-        /api/requests/{id}/signers/{signer_id}/resend.
+        ### Get a signer's link to them by text or portal
+
+        **Email** works for anyone with an email address on their contact. **Text** and **Client portal** show only for contacts. A text carries the link to the portal, so that person must be a client on the matter with portal access, and Texting must be set up. Firm users get email only.
+
+        If a text can't go, the email still goes, and the request says why. "The email didn't go out: this signer has no email." means you add an address to the contact and press **Resend link**.
+
+        ### Check who has signed
+
+        Open **Signature requests** in the sidebar, under Documents, or the matter's panel. Filter by **Status**: **Awaiting signatures**, **Partly signed**, **Completed**, **Declined**, **Send pending**, **Expired**, **Voided**, or **Error**.
+
+        Click a request to see each signer, when their link went, when they signed, and the next reminder. "Waiting for an earlier signer" means it isn't their turn yet.
+
+        When everyone has signed, the signed PDF and DocuSeal's audit trail are filed on the matter. The links are under **Files**.
+
+        ### Remind a signer or send the link again
+
+        Reminders go by themselves every 3 days, at most 3 times, the same way the link went. They stop when the person signs, or the request is voided or expires. You can change both numbers under **Expiry and reminders** when you send. An admin sets the firm's defaults.
+
+        To send one now, open the request under **Signature requests** and press **Resend link** beside the signer.
+
+        ### Cancel a signature request
+
+        Open the request under **Signature requests**, type a **Reason**, and press **Void**. The links stop working and reminders end. The signers aren't told and don't see the reason, so let them know yourself. The reason goes on the matter's timeline.
+
+        You can't change a request after you send it. Void it and send a new one. "Everyone has signed, so it can't be voided." means it's finished. A link expires after 30 days by default. After that, send the document again.
+
+        ### Set up a DocuSeal template for staff to send
+
+        1. Make the template in DocuSeal, with a role for each signer.
+        2. As an admin, open **Signature requests** in the sidebar, then the **DocuSeal templates** tab.
+        3. Click the template. Type the **Name staff see** and tick **Staff can send it**.
+        4. Tick the practice areas it's for, or none to offer it on every matter.
+        5. For each DocuSeal role, pick who signs: **The client**, **Another contact on the matter**, or **A firm user**.
+        6. For each field, pick what fills it, such as the client's name or the case number, or **Leave for the signer**.
+        7. Press **Save**.
+
+        If a template isn't offered on a matter, it isn't mapped, or it's limited to another practice area.
+
+        ### Endpoints for agents
+
+        Under /m/lawpay-docuseal/api/, listed in openapi.json: GET /api/templates, GET and POST /api/template-maps, GET /api/send-options, GET /api/signable-files, GET and PUT /api/layouts/{file_id}, GET /api/files/{file_id}/pages, GET and POST /api/requests, GET /api/requests/{id}, POST /api/requests/{id}/void, and POST /api/requests/{id}/signers/{signer_id}/resend.
 events:
   - fee_agreement.updated
   - file.background_authorized
